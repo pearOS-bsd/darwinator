@@ -72,6 +72,7 @@ darwin_wq_dump_deliveries(void)
 #define	PTHREAD_PRIORITY_EVENT_MANAGER	0x02000000
 #define	WQ_FLAG_THREAD_WORKLOOP		0x00400000
 #define	WQ_FLAG_THREAD_TSD_BASE_SET	0x00200000
+#define	WQ_FLAG_THREAD_COOPERATIVE	0x01000000	/* a thread of the cooperative pool: libpthread's _pthread_wqthread (26.7.2, decompiled) turns it into _PTHREAD_PRIORITY_COOPERATIVE_FLAG (0x08000000), so libdispatch drains the cooperative root queue */
 
 #define	WQ_STACK_SIZE		(512 * 1024)		/* PTH_DEFAULT_STACKSIZE */
 #define	WQ_KEVENT_LIST_LEN	16
@@ -103,6 +104,9 @@ struct wqp {
 	int		mgr;			/* an event manager thread is out */
 	int		want_oc;		/* the same for the requests with the overcommit flag (libdispatch has separate root queues for them: the thread must say that it is for them) */
 	int		wantqos_oc;
+	int		want_co, want_co_q[8];	/* the requests of the cooperative pool (WQOPS_QUEUE_REQTHREADS2, Swift concurrency's root queues): libdispatch counts a request as pending (dgq_pending) until a thread
+						 * of the same root queue starts, so a request served by a thread of another root queue stopped every later request of both (a cooperative request read as priority 0 started
+						 * user-initiated threads: that root queue's count went to -8, the cooperative one stayed at 1 and its work, then the Metal completion queue behind it, never ran) */
 	int		want_q[8], want_oc_q[8];	/* the requests by QoS: each thread starts at the QoS that was asked for, because libdispatch drains the root queue of that QoS (with one QoS
 						 * for all, two requests at different QoS sent both threads to the last one, and the work on the other root queue waited forever: a dispatch_sync
 						 * of CoreImage that never got its queue) */
@@ -153,6 +157,21 @@ wq_get(struct proc *p, bool create)
 	return (wqs[reuse]);
 }
 
+/* debugging: the last thread-request operations on workloops (kern.darwinator.wl_dump prints them): A add, a add found stale (ignored), D delete, d delete found stale (ESTALE),
+ * S served to a thread, X dropped as stale when about to be served, E events of a workloop handed out without a request */
+static struct { pid_t pid; lwpid_t tid; char op; int64_t id; uint64_t qs, mask, val; int ticks; } trlog[512];
+static volatile u_int trlog_n;
+void darwin_trlog(struct thread *td, char op, int64_t id, uint64_t qs, uint64_t mask, uint64_t val);
+void
+darwin_trlog(struct thread *td, char op, int64_t id, uint64_t qs, uint64_t mask, uint64_t val)
+{
+	u_int i = atomic_fetchadd_int(&trlog_n, 1) % nitems(trlog);
+
+	trlog[i].pid = td->td_proc->p_pid; trlog[i].tid = td->td_tid; trlog[i].op = op; trlog[i].id = id; trlog[i].qs = qs; trlog[i].mask = mask; trlog[i].val = val; trlog[i].ticks = ticks;
+}
+static int trlog_pid;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, trlog_pid, CTLFLAG_RW, &trlog_pid, 0, "wl_dump prints the thread-request log of this process (0: none)");
+
 /* debugging: the thread requests that wait and the workloops that threads work for (sysctl kern.darwinator.wl_dump), with the state word of each queue read now */
 void
 darwin_wq_dump_all(void)
@@ -163,6 +182,7 @@ darwin_wq_dump_all(void)
 	mtx_lock(&wq_mtx);
 	for (i = 0; i < (int)nitems(wqs) && n < 60; i++) {
 		if (wqs[i] == NULL || wqs[i]->p == NULL) continue;
+		if (trlog_pid != 0 && wqs[i]->pid != trlog_pid) continue;	/* only the process whose log is asked for (the snapshot has room for 62) */
 		for (k = 0; k < WQ_NREQ && n < 62; k++)
 			if (wqs[i]->req[k].id != 0) { snap[n].p = wqs[i]->p; snap[n].pid = wqs[i]->pid; snap[n].id = wqs[i]->req[k].id; snap[n].ea = wqs[i]->req[k].eaddr; snap[n].em = wqs[i]->req[k].emask; snap[n].ev = wqs[i]->req[k].evalue; snap[n].tid = 0; n++; }
 		printf("darwinator: wq pid %d: threads %d, wanted %d (qos %d) overcommit %d (qos %d), manager out %d\n", wqs[i]->pid, wqs[i]->nthreads, wqs[i]->want, wqs[i]->wantqos, wqs[i]->want_oc, wqs[i]->wantqos_oc, wqs[i]->mgr);
@@ -174,6 +194,16 @@ darwin_wq_dump_all(void)
 			if (wqs[i]->wl[k].id != 0 && wqs[i]->wl[k].tid != 0) {		/* (a released slot keeps its id with tid 0: not shown) */ snap[n].p = wqs[i]->p; snap[n].pid = wqs[i]->pid; snap[n].id = wqs[i]->wl[k].id; snap[n].ea = 0; snap[n].em = 0; snap[n].ev = 0; snap[n].tid = wqs[i]->wl[k].tid; n++; }
 	}
 	mtx_unlock(&wq_mtx);
+	if (trlog_pid != 0) {
+		u_int e = trlog_n, j;
+
+		for (j = e > nitems(trlog) ? e - nitems(trlog) : 0; j < e; j++) {
+			u_int x = j % nitems(trlog);
+
+			if (trlog[x].pid == trlog_pid)
+				printf("darwinator: tr %c tid %d wl %#lx state %#lx mask %#lx value %#lx ticks %d\n", trlog[x].op, trlog[x].tid, (u_long)trlog[x].id, (u_long)trlog[x].qs, (u_long)trlog[x].mask, (u_long)trlog[x].val, trlog[x].ticks);
+		}
+	}
 	for (i = 0; i < n; i++) {
 		uint64_t qs = 0;
 		struct proc *p = pfind(snap[i].pid);
@@ -253,7 +283,7 @@ wq_initthr(struct thread *td, void *thunk)
 		wq_set_regs(td, ws->t, ws->wqstart, ws->t->self - (uint64_t)WQ_KEVENT_LIST_LEN * WQ_KEVENT_SIZE, WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | WQ_FLAG_THREAD_TSD_BASE_SET | WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_EVENT_MANAGER | (uint32_t)ws->qos, 0,
 		    (ws->t->self - (uint64_t)WQ_KEVENT_LIST_LEN * WQ_KEVENT_SIZE - 16 - WQ_KEVENT_DATA_SIZE) & ~0xfULL);
 	else
-		wq_set_regs(td, ws->t, ws->wqstart, 0, WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | WQ_FLAG_THREAD_TSD_BASE_SET | ((ws->qos & 0x100) ? WQ_FLAG_THREAD_OVERCOMMIT : 0) | (uint32_t)(ws->qos & 0xf), 0, (ws->t->self - 64) & ~0xfULL);
+		wq_set_regs(td, ws->t, ws->wqstart, 0, WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | WQ_FLAG_THREAD_TSD_BASE_SET | ((ws->qos & 0x100) ? WQ_FLAG_THREAD_OVERCOMMIT : 0) | ((ws->qos & 0x200) ? WQ_FLAG_THREAD_COOPERATIVE : 0) | (uint32_t)(ws->qos & 0xf), 0, (ws->t->self - 64) & ~0xfULL);
 	return (0);
 }
 
@@ -348,24 +378,29 @@ wl_release(struct wqp *w, int64_t id)
 }
 
 /* takes one request for a thread (the lock is held): the overcommit ones first, then by QoS from the highest, as XNU serves them; the QoS, or -1 when there is none */
+/* kind: 0 a plain request, 1 overcommit, 2 cooperative */
 static int
-wq_take(struct wqp *w, bool *oc)
+wq_take(struct wqp *w, int *kind)
 {
 	int q;
 
 	for (q = 7; q >= 0; q--)
-		if (w->want_oc_q[q] > 0) { w->want_oc_q[q]--; w->want_oc--; *oc = true; return (q); }
+		if (w->want_oc_q[q] > 0) { w->want_oc_q[q]--; w->want_oc--; *kind = 1; return (q); }
 	for (q = 7; q >= 0; q--)
-		if (w->want_q[q] > 0) { w->want_q[q]--; w->want--; *oc = false; return (q); }
-	w->want = w->want_oc = 0;
+		if (w->want_q[q] > 0) { w->want_q[q]--; w->want--; *kind = 0; return (q); }
+	for (q = 7; q >= 0; q--)
+		if (w->want_co_q[q] > 0) { w->want_co_q[q]--; w->want_co--; *kind = 2; return (q); }
+	w->want = w->want_oc = w->want_co = 0;
 	return (-1);
 }
+static uint32_t wq_kind_flags(int kind) { return (kind == 1 ? WQ_FLAG_THREAD_OVERCOMMIT : kind == 2 ? WQ_FLAG_THREAD_COOPERATIVE : 0); }
+static const char *wq_kind_name(int kind) { return (kind == 1 ? " overcommit" : kind == 2 ? " cooperative" : ""); }
 
 /* gives a request back (a thread could not be made for it) */
 static void
-wq_untake(struct wqp *w, int q, bool oc)
+wq_untake(struct wqp *w, int q, int kind)
 {
-	if (oc) { w->want_oc_q[q]++; w->want_oc++; } else { w->want_q[q]++; w->want++; }
+	if (kind == 1) { w->want_oc_q[q]++; w->want_oc++; } else if (kind == 2) { w->want_co_q[q]++; w->want_co++; } else { w->want_q[q]++; w->want++; }
 }
 
 /* the thread of the pool that comes back: it parks until there is work, and then starts again at the entry (the lock is not held) */
@@ -412,16 +447,16 @@ wq_park(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, int ne
 	for (;;) {
 		/* work that was asked for */
 		mtx_lock(&wq_mtx);
-		if (w->want > 0 || w->want_oc > 0) {
-			bool oc = false;
-			int qos = wq_take(w, &oc);
+		if (w->want > 0 || w->want_oc > 0 || w->want_co > 0) {
+			int kind = 0;
+			int qos = wq_take(w, &kind);
 
 			if (qos < 0) { mtx_unlock(&wq_mtx); goto nowant; }
 			if (darwin_wq_trace)
-				printf("darwinator: %s[%d] tid %d: takes a request: qos %d%s (left %d / %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, td->td_tid, qos, oc ? " overcommit" : "", w->want, w->want_oc);
+				printf("darwinator: %s[%d] tid %d: takes a request: qos %d%s (left %d / %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, td->td_tid, qos, wq_kind_name(kind), w->want, w->want_oc);
 			t->parked = 0;
 			mtx_unlock(&wq_mtx);
-			wq_set_regs(td, t, wqstart, 0, (base_flags & ~WQ_FLAG_THREAD_KEVENT & ~0xfu) | (oc ? WQ_FLAG_THREAD_OVERCOMMIT : 0) | (uint32_t)qos, 0, (t->self - 64) & ~0xfULL);
+			wq_set_regs(td, t, wqstart, 0, (base_flags & ~WQ_FLAG_THREAD_KEVENT & ~0xfu) | wq_kind_flags(kind) | (uint32_t)qos, 0, (t->self - 64) & ~0xfULL);
 			return (EJUSTRETURN);
 		}
 		mtx_unlock(&wq_mtx);
@@ -443,6 +478,7 @@ nowant:
 				if (qs != 0 && (qs & em & ~0x700000000ULL) != (ev & em & ~0x700000000ULL)) {
 					if (darwin_debug >= 2)
 						printf("darwinator: %s[%d]: the request of the workloop %#lx is stale (state %#lx mask %#lx want %#lx)\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)w->req[k].id, (u_long)qs, (u_long)em, (u_long)ev);
+					darwin_trlog(td, 'X', w->req[k].id, qs, em, ev);
 					mtx_lock(&wq_mtx);
 					if (w->req[k].eaddr == ea) w->req[k].id = 0;
 					continue;
@@ -457,6 +493,7 @@ nowant:
 
 				w->req[k].id = 0;
 				t->parked = 0;
+				darwin_trlog(td, 'S', rid, 0, w->req[k].emask, w->req[k].evalue);
 				if (darwin_debug >= 2) {
 					uint64_t qs2 = 0;
 
@@ -505,6 +542,7 @@ nowant:
 			if (error == 0 && count > 0) {
 				uint64_t kqid = (uint64_t)ids[k];
 				t->parked = 0;
+				darwin_trlog(td, 'E', ids[k], 0, 0, (uint64_t)count);
 
 				if (darwin_debug >= 2)
 					printf("darwinator: %s[%d]: a thread serves %d event(s) of the workloop %#lx (no thread request)\n", td->td_proc->p_comm, td->td_proc->p_pid, count, (u_long)kqid);
@@ -624,8 +662,11 @@ darwin_workq_kernreturn(struct thread *td, struct darwin_args *uap)
 		return (0);
 	case WQOPS_QUEUE_REQTHREADS:
 	case WQOPS_QUEUE_REQTHREADS2: {
+		/* XNU's workq_kernreturn: REQTHREADS2 is the request of the cooperative pool (libpthread's _pthread_workqueue_add_cooperativethreads, 26.7.2: __workq_kernreturn(0x30, NULL, count, priority)),
+		 * with the same arguments as REQTHREADS: the count in arg2, the priority in arg3 (it was read from the item, NULL: priority 0) */
 		int n = arg2 > 0 ? arg2 : 0;
-		uint32_t pri = options == WQOPS_QUEUE_REQTHREADS2 ? (uint32_t)uap->a[1] : arg3;
+		bool coop = options == WQOPS_QUEUE_REQTHREADS2;
+		uint32_t pri = arg3;
 		int qos = qos_of_priority(pri);
 
 		if ((pri & PTHREAD_PRIORITY_EVENT_MANAGER) != 0) {	/* libdispatch asks for its event manager: one thread that comes out as such */
@@ -648,8 +689,15 @@ darwin_workq_kernreturn(struct thread *td, struct darwin_args *uap)
 		if (qos < 0 || qos > 7)
 			qos = 4;
 		if (darwin_wq_trace)
-			printf("darwinator: %s[%d] tid %d: asks for %d thread(s): priority %#x qos %d%s (wanted %d / %d, threads %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, td->td_tid, n, pri, qos, (pri & 0x80000000u) ? " overcommit" : "", w->want, w->want_oc, w->nthreads);
-		if ((pri & 0x80000000u) != 0) {			/* _PTHREAD_PRIORITY_OVERCOMMIT_FLAG */
+			printf("darwinator: %s[%d] tid %d: asks for %d thread(s): priority %#x qos %d%s (wanted %d / %d, threads %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, td->td_tid, n, pri, qos, coop ? " cooperative" : (pri & 0x80000000u) ? " overcommit" : "", w->want, w->want_oc, w->nthreads);
+		if ((pri & 0x003fff00) == 0 && (pri & PTHREAD_PRIORITY_EVENT_MANAGER) == 0) {	/* no QoS: XNU's workq_reqthreads answers EINVAL (a thread of a QoS made up here would be counted by a root queue that did not ask) */
+			mtx_unlock(&wq_mtx);
+			return (EINVAL);
+		}
+		if (coop) {
+			n = MIN(n, WQ_MAX_THREADS - w->want_co_q[qos]);
+			w->want_co_q[qos] += n; w->want_co += n;
+		} else if ((pri & 0x80000000u) != 0) {			/* _PTHREAD_PRIORITY_OVERCOMMIT_FLAG */
 			n = MIN(n, WQ_MAX_THREADS - w->want_oc_q[qos]);
 			w->want_oc_q[qos] += n; w->want_oc += n; w->wantqos_oc = qos;
 		} else {
@@ -665,16 +713,16 @@ darwin_workq_kernreturn(struct thread *td, struct darwin_args *uap)
 					idle++;
 				}
 			/* a new thread only for the requests that no parked thread takes (idle counted every thread of the pool: each request made a new thread until the pool was full) */
-			while ((w->want > 0 || w->want_oc > 0) && w->nthreads < WQ_MAX_THREADS && w->want + w->want_oc > idle) {
-				bool oc = false;
-				int tq = wq_take(w, &oc);		/* the new thread starts with this request */
+			while ((w->want > 0 || w->want_oc > 0 || w->want_co > 0) && w->nthreads < WQ_MAX_THREADS && w->want + w->want_oc + w->want_co > idle) {
+				int kind = 0;
+				int tq = wq_take(w, &kind);		/* the new thread starts with this request */
 
 				if (tq < 0)
 					break;
-				error = wq_spawn(td, w, oc ? (tq | 0x100) : tq, false);
+				error = wq_spawn(td, w, tq | (kind == 1 ? 0x100 : kind == 2 ? 0x200 : 0), false);
 				if (darwin_wq_trace)
-					printf("darwinator: %s[%d]: a new thread for a request: qos %d%s: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, tq, oc ? " overcommit" : "", error);
-				if (error != 0) { wq_untake(w, tq, oc); break; }
+					printf("darwinator: %s[%d]: a new thread for a request: qos %d%s: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, tq, wq_kind_name(kind), error);
+				if (error != 0) { wq_untake(w, tq, kind); break; }
 			}
 		}
 		mtx_unlock(&wq_mtx);

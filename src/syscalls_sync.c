@@ -51,6 +51,23 @@ SYSCTL_INT(_kern_darwinator, OID_AUTO, ps_trace, CTLFLAG_RW, &darwin_ps_trace, 0
 #define	PS_TRACE(what, td, e, a1, a2) do { if (darwin_ps_trace == 1) printf("darwinator: %s[%d] tid %d: %s %#lx gen %#lx %#lx: waiters %d tokens %d\n", (td)->td_proc->p_comm, (td)->td_proc->p_pid, (td)->td_tid, what, (u_long)uap->a[0], (u_long)(a1), (u_long)(a2), (e) ? (e)->waiters : -1, (e) ? (e)->tokens : -1); } while (0)
 static struct ps_ent ps_tab[PS_N];
 static struct sx ps_sx;
+/* sysctl kern.darwinator.ps_dump=PID: the psynch entries of a process (address, waiters, tickets) in the kernel log, for a program that hangs in psynch */
+static int
+ps_dump_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int pid = 0, error, i;
+
+	error = sysctl_handle_int(oidp, &pid, 0, req);
+	if (error != 0 || req->newptr == NULL || pid <= 0)
+		return (error);
+	sx_xlock(&ps_sx);
+	for (i = 0; i < PS_N; i++)
+		if (ps_tab[i].used && ps_tab[i].pid == pid)
+			printf("darwinator: psynch pid %d %#lx: waiters %d tokens %d next %ju served %ju cancelled %d\n", pid, (u_long)ps_tab[i].addr, ps_tab[i].waiters, ps_tab[i].tokens, (uintmax_t)ps_tab[i].next, (uintmax_t)ps_tab[i].served, ps_tab[i].cancelled);
+	sx_xunlock(&ps_sx);
+	return (0);
+}
+SYSCTL_PROC(_kern_darwinator, OID_AUTO, ps_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, NULL, 0, ps_dump_sysctl, "I", "write a pid: its psynch entries go to the kernel log");
 SX_SYSINIT(darwin_ps, &ps_sx, "darwin psynch");
 
 static struct ps_ent *
@@ -242,10 +259,15 @@ darwin_psynch_cvbroad(struct thread *td, struct darwin_args *uap)
 	uint32_t lgen = (uint32_t)uap->a[1], sgen = (uint32_t)(uap->a[1] >> 32);
 	int announced = (int)(((lgen & 0xffffff00u) - (sgen & 0xffffff00u)) >> 8);
 
-	if (announced < 0 || announced > PS_MAX_TOKENS)
-		announced = 0;
+	if (announced <= 0 || announced > PS_MAX_TOKENS) {
+		/* libpthread calls cvbroad only when L != S (somebody counted itself as a waiter): a count read as 0 or out of range is a race of the words, not "nobody".  Dropping the
+		 * broadcast then lost the wake of a waiter on its way into psynch_cvwait (the Metal driver's reply condition: the main thread slept for ever with L == S in user space) */
+		if (darwin_debug >= 1)
+			printf("darwinator: %s[%d]: cvbroad %#lx with L %#x S %#x: one waiter assumed\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)uap->a[0], lgen, sgen);
+		announced = 1;
+	}
 	sx_xlock(&ps_sx);
-	if ((cv = ps_find(td->td_proc, uap->a[0], announced > 0)) != NULL)
+	if ((cv = ps_find(td->td_proc, uap->a[0], true)) != NULL)
 		ps_release(cv, MAX(ps_unserved(cv), announced), announced > cv->waiters);
 	PS_TRACE("cvbroad", td, cv, uap->a[1], uap->a[2]);
 	sx_xunlock(&ps_sx);

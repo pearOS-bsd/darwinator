@@ -24,6 +24,7 @@
 #include <sys/lock.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
+#include <sys/sx.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/mutex.h>
@@ -82,6 +83,11 @@ darwin_mknod(struct thread *td, struct darwin_args *uap)
 
 SYSCTL_DECL(_kern_darwinator);
 int darwin_wl_stale_check = 1;
+/* the check of a thread request against the queue's state and the change of the request are one step (XNU does both under the workloop's lock): a delete checked while the queue was idle
+ * and applied after another thread had enqueued it again took away the new request (the Metal completion queue: ENQUEUED, no thread, the program without drawables) */
+static struct sx wl_tr_sx;
+SX_SYSINIT(darwin_wl_tr, &wl_tr_sx, "darwin wl thread requests");
+void darwin_trlog(struct thread *td, char op, int64_t id, uint64_t qs, uint64_t mask, uint64_t val);
 #define	DA_CMNEXT_SUPPORTED	0x7fcu		/* ATTR_CMNEXT_: relpath 4, privatesize 8, linkid 0x10, nofirmlinkpath 0x20, realdevid 0x40, realfsid 0x80, cloneid 0x100, ext flags 0x200, recursive gencount 0x400 */
 int darwin_two_volumes = 1;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, two_volumes, CTLFLAG_RW, &darwin_two_volumes, 0, "getfsstat shows the root as a system and a data volume");
@@ -163,6 +169,8 @@ struct dkev_arg {
 	int	nout;			/* the events that were really given in that mode */
 	struct { uint64_t ident, udata; int16_t filter; uint16_t flags; } chg[64];	/* the changes of this call as they were given: an error comes back with the flags of its change (libdispatch looks for EV_DELETE in it before it touches the udata of a note that it has freed already) */
 	int nchg;
+	struct { uint64_t fake, ident, udata; uint16_t flags; } est[16];	/* thread requests of workloops refused as stale (XNU: ESTALE): the placeholder change and the change it stands for */
+	int nest;
 	uint64_t dout, davail;		/* kevent_qos: the buffer in which the events of Mach ports bring their messages, and what is left of it */
 };
 
@@ -323,6 +331,8 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 	int i, error;
 
 	for (i = 0; i < count; i++) {
+		uint64_t wl_estale = 0;		/* this change is a stale thread request that gets ESTALE back */
+
 		memset(&d, 0, sizeof(d));
 		if (a->size == 72) {			/* kevent_qos_s: ident 0, filter 8, flags 10, qos 12, udata 16, fflags 24, xflags 28, data 32, ext[4] 40 */
 			char raw[72];
@@ -380,14 +390,24 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 		{
 			/* XNU checks the state of the queue (ext: address of dq_state, mask, expected value) before it takes a request: when the queue has been taken by a thread already the request is stale */
 			uint64_t qs = 0;
-			bool stale = darwin_wl_stale_check && (d.flags & EV_DELETE) == 0 && d.ext[1] != 0 && d.ext[2] != 0 && copyin((void *)(uintptr_t)d.ext[1], &qs, 8) == 0 && (qs & d.ext[2] & ~0x700000000ULL) != (d.ext[3] & d.ext[2] & ~0x700000000ULL);	/* (the QoS bits are not part of staleness: a queue that got an override is still the one that the request was made for; dropping it lost the request and the sync waiters of the queue waited for ever) */
+			sx_xlock(&wl_tr_sx);
+			/* XNU (filt_wlupdate) checks the state for the deletes too: libdispatch's ASYNC_LEAVE (EV_DELETE without NOTE_WL_IGNORE_ESTALE) expects ESTALE when the queue was enqueued again since, and then
+			 * asks again; deleting anyway took away the new request of a queue that had work (dq_state ENQUEUED | DIRTY, no thread ever came: the Metal completion queue of a CAMetalLayer program stopped) */
+			bool stale = darwin_wl_stale_check && d.ext[1] != 0 && d.ext[2] != 0 && copyin((void *)(uintptr_t)d.ext[1], &qs, 8) == 0 && (qs & d.ext[2] & ~0x700000000ULL) != (d.ext[3] & d.ext[2] & ~0x700000000ULL);	/* (the QoS bits are not part of staleness: a queue that got an override is still the one that the request was made for; dropping it lost the request and the sync waiters of the queue waited for ever) */
 
 			if (darwin_debug >= 2)
 				printf("darwinator: wl request %s %#lx fflags %#x flags %#x: ext addr %#lx mask %#lx want %#lx state %#lx\n", (d.flags & EV_DELETE) ? "delete" : "add", (u_long)d.ident, d.fflags, d.flags, (u_long)d.ext[1], (u_long)d.ext[2], (u_long)d.ext[3], (u_long)qs);
 			if (stale && darwin_debug >= 2)
 				printf("darwinator: stale thread request for the workloop %#lx: state %#lx mask %#lx want %#lx\n", (u_long)d.ident, (u_long)qs, (u_long)d.ext[2], (u_long)d.ext[3]);
+			darwin_trlog(curthread, (d.flags & EV_DELETE) ? (stale ? 'd' : 'D') : (stale ? 'a' : 'A'), (int64_t)d.ident, qs, d.ext[2], d.ext[3]);
 			if (!stale)
 				darwin_wq_request(curthread, (int64_t)d.ident, d.udata, 0, (d.flags & EV_DELETE) == 0, d.ext[1], d.ext[2], d.ext[3]);
+			else if ((d.fflags & 0x100 /* NOTE_WL_IGNORE_ESTALE */) == 0 && a->nest < (int)nitems(a->est)) {	/* the error comes back: a delete of a placeholder that is not there, turned into ESTALE on the way out */
+				wl_estale = 0x57fffffd00000000ULL | (uint64_t)a->nest;
+				a->est[a->nest].fake = wl_estale; a->est[a->nest].ident = d.ident; a->est[a->nest].udata = d.udata; a->est[a->nest].flags = d.flags;
+				a->nest++;
+			}
+			sx_xunlock(&wl_tr_sx);
 		}
 		if (d.filter == -17 && (d.fflags & (NOTE_WL_SYNC_WAIT | NOTE_WL_SYNC_WAKE)) != 0) {		/* the synchronisation of a workloop: done here (it may sleep); the kqueue gets a change that has no effect */
 			int serr = darwin_wl_sync(d.ident, d.fflags, d.flags, d.ext[1], d.udata);
@@ -398,6 +418,13 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 			kevp[i].filter = EVFILT_USER;
 			kevp[i].ident = serr == 0 ? 0x57ffffff00000000ULL : 0x57fffffe00000000ULL;
 			kevp[i].flags = (serr == 0 ? EV_ADD | EV_DISABLE : EV_DELETE) | (a->errors_only ? EV_RECEIPT : 0);	/* ENOENT: deleting what is not there gives it back as the error */
+			kevp[i].fflags = 0;
+			kevp[i].data = 0;
+		} else
+		if (d.filter == -17 && wl_estale != 0) {
+			kevp[i].filter = EVFILT_USER;
+			kevp[i].ident = wl_estale;
+			kevp[i].flags = EV_DELETE | (a->errors_only ? EV_RECEIPT : 0);
 			kevp[i].fflags = 0;
 			kevp[i].data = 0;
 		} else
@@ -458,6 +485,15 @@ darwin_kev_copyout(void *argp, struct kevent *kevp, int count)
 		d.udata = (uint64_t)kevp[i].udata;
 		d.ext[0] = kevp[i].ext[0];
 		d.ext[1] = kevp[i].ext[1];
+		if ((kevp[i].flags & EV_ERROR) != 0 && kevp[i].filter == EVFILT_USER && (kevp[i].ident >> 32) == 0x57fffffdULL) {	/* a stale thread request of a workloop: ESTALE on the change as it was given */
+			int q;
+
+			for (q = 0; q < a->nest; q++)
+				if (a->est[q].fake == kevp[i].ident) {
+					d.ident = a->est[q].ident; d.filter = -17; d.flags = a->est[q].flags | EV_ERROR; d.data = 70 /* ESTALE */; d.udata = a->est[q].udata;
+					break;
+				}
+		} else
 		if ((kevp[i].flags & EV_ERROR) != 0) {		/* an error: the flags of the change that failed, with EV_ERROR (as XNU gives it) */
 			int q;
 
