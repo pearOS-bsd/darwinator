@@ -15,7 +15,9 @@ struct proc;
 #define IOSURF_CREATE_SIZE	0xc68
 #define IOSURF_LIMITS_SIZE	40
 
-#define IOSURF_TRAP_LOCK	2	/* iokit_user_client_trap indices of IOSurfaceRoot */
+#define IOSURF_TRAP_USE_INC	0	/* iokit_user_client_trap indices of IOSurfaceRoot: use count + / - (id, category) */
+#define IOSURF_TRAP_USE_DEC	1
+#define IOSURF_TRAP_LOCK	2
 #define IOSURF_TRAP_UNLOCK	3
 #define IOSURF_TRAP_RELEASE	5
 

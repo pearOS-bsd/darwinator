@@ -15,6 +15,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mutex.h>
+#include <sys/rwlock.h>
 #include <sys/proc.h>
 #include <sys/sysent.h>
 #include <sys/conf.h>
@@ -28,6 +29,9 @@
 #include <vm/vm_map.h>
 #include <vm/vm_object.h>
 #include <vm/vm_extern.h>
+#include <vm/vm_page.h>
+#include <vm/vm_param.h>
+#include <vm/vm_pager.h>
 #include "darwinator.h"
 #include "iosurface.h"
 #include "iosurface_dev.h"
@@ -42,8 +46,17 @@
 #define IOS_USERS	16
 /* a surface and its users: as in IOSurfaceRootUserClient on the Mac, each process that made or looked up a surface has one client of it with a use count (create and lookup add one, the release trap takes
  * one away); when the count of a process goes to 0 the memory is unmapped from it, and when no process uses the surface any more the surface goes.  A process that exits loses its uses. */
-struct ios_user { pid_t pid; uint32_t uses; vm_offset_t va, iva; };
-static struct iosurf { bool used, global; uint32_t id, w, h, row, fmt, bpe; uint64_t alloc; uid_t uid; struct shmfd *shm; struct vm_object *obj; struct ios_user u[IOS_USERS]; } iosurfs[IOS_MAX];
+struct ios_user { pid_t pid; uint32_t uses; vm_offset_t va, iva; uint8_t cats; };	/* cats: the use-count categories (bit 0, bit 1) this client counts in the surface's state */
+static struct iosurf { bool used, global; uint32_t id, w, h, row, fmt, bpe; uint64_t alloc; uid_t uid; struct shmfd *shm; struct vm_object *obj; struct vm_object *st; vm_page_t stm; struct ios_user u[IOS_USERS]; } iosurfs[IOS_MAX];
+/* The state of a surface that every client reads (IOSurface 26.7.2, decompiled): the create / lookup reply's pointer at +8 is iva + 0x4e0, and from there
+ * +0x0c u32 seed (IOSurfaceGetSeed, the lock trap's seed), +0x18 u32 / +0x1c u32 the use count of category 0 / 1 across all clients (IOSurfaceIsInUse reads
+ * them, never the kernel).  So the first page of every client region is one physical page per surface (st), the same in every process; the other 15 stay the client's own. */
+#define IOS_ST_SEED	(0x4e0 + 0x0c)
+#define IOS_ST_USE0	(0x4e0 + 0x18)
+static volatile uint32_t *ios_st(struct iosurf *sf, int off) { return (sf->stm != NULL ? (volatile uint32_t *)(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(sf->stm)) + off) : NULL); }
+/* a client leaves: the categories it counted are taken out of the state.  ios_mtx held */
+static void ios_user_uncount(struct iosurf *sf, struct ios_user *u) { volatile uint32_t *c = ios_st(sf, IOS_ST_USE0); int k; for (k = 0; k < 2; k++) if ((u->cats & (1 << k)) && c != NULL && c[k] > 0) atomic_subtract_32(&c[k], 1); u->cats = 0; }
+
 /* the table owns one reference to the shared memory of each surface (shm); the shm owns the VM object; every mapping and every descriptor of /dev/iosurface holds its own reference */
 static uint32_t iosurf_next = 1, iosurf_counter = 0x494;
 static struct mtx ios_mtx;
@@ -269,6 +282,14 @@ ios_fill(struct thread *td, struct iosurf *sf, vm_offset_t va, uint8_t *out, vm_
 	io = vm_object_allocate(OBJT_DEFAULT, 16);			/* the region that the kernel keeps for the client (the state of the surface: locks, seeds): zero pages */
 	rv = ios_map(td->td_proc, io, 16 * PAGE_SIZE, &iva);
 	vm_object_deallocate(io);
+	if (rv == IOS_KERN_SUCCESS && sf->st != NULL) {		/* its first page is the surface's shared state */
+		struct vm_map *map = &td->td_proc->p_vmspace->vm_map;
+
+		vm_map_remove(map, iva, iva + PAGE_SIZE);
+		vm_object_reference(sf->st);
+		if (vm_map_fixed(map, sf->st, 0, iva, PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, MAP_INHERIT_SHARE) != KERN_SUCCESS)
+			vm_object_deallocate(sf->st);
+	}
 	*ivap = rv == IOS_KERN_SUCCESS ? iva : 0;
 	ios_fill_addrs(sf, va, *ivap, out);
 	return (0);
@@ -289,6 +310,8 @@ ios_user_of(struct iosurf *sf, pid_t pid, bool add)
 	return (NULL);
 }
 
+static struct vm_object *ios_st_dead[IOS_MAX]; static int ios_st_ndead;	/* state objects to deallocate outside ios_mtx (ios_st_reap) */
+static void ios_st_reap(void) { struct vm_object *d[IOS_MAX]; int n, i; mtx_lock(&ios_mtx); n = ios_st_ndead > IOS_MAX ? IOS_MAX : ios_st_ndead; memcpy(d, ios_st_dead, n * sizeof(d[0])); ios_st_ndead = 0; mtx_unlock(&ios_mtx); for (i = 0; i < n; i++) vm_object_deallocate(d[i]); }
 /* no process uses sf any more: the slot is free and the table's reference to the memory goes (the pages go with the last mapping).  ios_mtx held; the object to deallocate (outside the lock) is returned */
 static struct shmfd *
 ios_drop_if_unused(struct iosurf *sf)
@@ -300,6 +323,10 @@ ios_drop_if_unused(struct iosurf *sf)
 		if (sf->u[i].uses != 0)
 			return (NULL);
 	o = sf->shm;
+	if (sf->st != NULL) {				/* the shared state page goes with the surface (its last mapping holds its own reference) */
+		if (sf->stm != NULL) { VM_OBJECT_WLOCK(sf->st); vm_page_unwire_noq(sf->stm); VM_OBJECT_WUNLOCK(sf->st); }
+		ios_st_dead[ios_st_ndead++ % IOS_MAX] = sf->st;
+	}
 	if (darwin_debug >= 1)
 		printf("darwinator: IOSurface %u freed (%ju bytes)\n", sf->id, (uintmax_t)sf->alloc);
 	memset(sf, 0, sizeof(*sf));
@@ -319,6 +346,7 @@ iosurface_proc_exit(struct proc *p)
 
 		if (!iosurfs[i].used || (u = ios_user_of(&iosurfs[i], p->p_pid, false)) == NULL)
 			continue;
+		ios_user_uncount(&iosurfs[i], u);
 		u->uses = 0;
 		if ((drop[n] = ios_drop_if_unused(&iosurfs[i])) != NULL)
 			n++;
@@ -326,6 +354,7 @@ iosurface_proc_exit(struct proc *p)
 	mtx_unlock(&ios_mtx);
 	for (j = 0; j < n; j++)
 		shm_drop(drop[j]);
+	ios_st_reap();
 }
 
 int
@@ -359,8 +388,18 @@ iosurface_create(struct thread *td, const uint8_t *props, size_t len, uint8_t *o
 		if (!iosurfs[i].used) { sf = &iosurfs[i]; break; }
 	if (sf != NULL) { memset(sf, 0, sizeof(*sf)); sf->used = true; sf->id = iosurf_next++; }
 	mtx_unlock(&ios_mtx);
-	if (sf == NULL)
+	if (sf == NULL) {
+		if (darwin_debug >= 1) {
+			int pid_n[8] = { 0 }; pid_t pids[8] = { 0 }; int k, q;
+			mtx_lock(&ios_mtx);
+			for (k = 0; k < IOS_MAX; k++) for (q = 0; q < IOS_USERS; q++) if (iosurfs[k].u[q].uses) { int z; for (z = 0; z < 8 && pids[z] && pids[z] != iosurfs[k].u[q].pid; z++) ; if (z < 8) { pids[z] = iosurfs[k].u[q].pid; pid_n[z]++; } }
+			mtx_unlock(&ios_mtx);
+			printf("darwinator: IOSurface not made: the table of %d is full; users:", IOS_MAX);
+			for (k = 0; k < 8 && pids[k]; k++) printf(" pid %d x%d", pids[k], pid_n[k]);
+			printf("\n");
+		}
 		return (IOS_NORESOURCES);
+	}
 	sf->w = (uint32_t)w; sf->h = (uint32_t)h; sf->row = (uint32_t)row; sf->fmt = (uint32_t)fmt; sf->bpe = (uint32_t)bpe; sf->alloc = alloc; sf->global = ios_dict_true(props, len, "IOSurfaceIsGlobal");
 	sf->uid = td->td_ucred->cr_uid;
 	sf->shm = shm_alloc(td->td_ucred, 0600, false);
@@ -378,6 +417,12 @@ iosurface_create(struct thread *td, const uint8_t *props, size_t len, uint8_t *o
 		sf->used = false;
 		return (IOS_NORESOURCES);
 	}
+	sf->st = vm_pager_allocate(OBJT_PHYS, NULL, PAGE_SIZE, VM_PROT_ALL, 0, td->td_ucred);	/* the shared state page (zero: seed 0, no uses); through the pager, which sets the phys pager's operations (vm_object_allocate leaves them NULL: panic in vm_object_terminate) */
+	VM_OBJECT_WLOCK(sf->st);
+	sf->stm = vm_page_grab(sf->st, 0, VM_ALLOC_NORMAL | VM_ALLOC_ZERO | VM_ALLOC_WIRED | VM_ALLOC_NOBUSY);
+	if (sf->stm != NULL)
+		vm_page_valid(sf->stm);
+	VM_OBJECT_WUNLOCK(sf->st);
 	if (ios_fill(td, sf, va, out, &iva) != 0)
 		return (IOS_NORESOURCES);
 	mtx_lock(&ios_mtx);
@@ -439,16 +484,51 @@ iosurface_port_unref(uint32_t id)
 	mtx_unlock(&ios_mtx);
 	if (o != NULL)
 		shm_drop(o);
+	ios_st_reap();
 }
 
-/* lock (id, options, *seed), unlock (id, options, *seed), release (id): a surface is not locked against anybody here, the seed stays 0 */
+/* the fast traps (IOSurface 26.7.2, decompiled): 0 increment / 1 decrement the use count (id, category 0 or 1): the client calls them only when its own count of
+ * that category goes 0 -> 1 / 1 -> 0, and the kernel keeps in the shared state how many clients count in each category (IOSurfaceIsInUse reads it);
+ * 2 lock / 3 unlock (id, options, *seed): nobody is locked out here; the seed of the state is copied out, and an unlock moves it on (a write may have happened);
+ * 5 release (id) */
+static struct iosurf *ios_find(uint64_t id) { int i; for (i = 0; i < IOS_MAX; i++) if (iosurfs[i].used && iosurfs[i].id == id) return (&iosurfs[i]); return (NULL); }
 int
 iosurface_trap(struct thread *td, uint32_t index, uint64_t id, uint64_t options, uint64_t seed_user_addr)
 {
 	uint32_t seed = 0;
 
-	(void)options;
+	if (index == IOSURF_TRAP_USE_INC || index == IOSURF_TRAP_USE_DEC) {
+		struct iosurf *sf;
+		struct ios_user *u;
+		volatile uint32_t *c;
+		uint32_t cat = (uint32_t)options;
+		int rv = IOS_NOTBADARG;
+
+		if (cat > 1)
+			return (IOS_NOTBADARG);
+		mtx_lock(&ios_mtx);
+		if ((sf = ios_find(id)) != NULL && (u = ios_user_of(sf, td->td_proc->p_pid, false)) != NULL) {
+			rv = 0;
+			c = ios_st(sf, IOS_ST_USE0);
+			if (index == IOSURF_TRAP_USE_INC && !(u->cats & (1 << cat))) { u->cats |= 1 << cat; if (c != NULL) atomic_add_32(&c[cat], 1); }
+			else if (index == IOSURF_TRAP_USE_DEC && (u->cats & (1 << cat))) { u->cats &= ~(1 << cat); if (c != NULL && c[cat] > 0) atomic_subtract_32(&c[cat], 1); }
+		}
+		mtx_unlock(&ios_mtx);
+		if (darwin_debug >= 2)
+			printf("darwinator: %s[%d]: IOSurface %ju use count %s, category %u: %d\n", td->td_proc->p_comm, td->td_proc->p_pid, (uintmax_t)id, index == IOSURF_TRAP_USE_INC ? "+" : "-", cat, rv);
+		return (rv);
+	}
 	if (index == IOSURF_TRAP_LOCK || index == IOSURF_TRAP_UNLOCK) {
+		struct iosurf *sf;
+		volatile uint32_t *sp;
+
+		mtx_lock(&ios_mtx);
+		if ((sf = ios_find(id)) != NULL && (sp = ios_st(sf, IOS_ST_SEED)) != NULL) {
+			if (index == IOSURF_TRAP_UNLOCK && !(options & 1 /* kIOSurfaceLockReadOnly */))
+				atomic_add_32(sp, 1);
+			seed = *sp;
+		}
+		mtx_unlock(&ios_mtx);
 		if (seed_user_addr != 0 && copyout(&seed, (void *)seed_user_addr, sizeof(seed)) != 0)
 			return (IOS_KERN_INVALID_ADDRESS);
 		return (0);
@@ -468,6 +548,8 @@ iosurface_trap(struct thread *td, uint32_t index, uint64_t id, uint64_t options,
 				continue;
 			if ((u = ios_user_of(&iosurfs[i], td->td_proc->p_pid, false)) != NULL) {
 				rv = 0;
+				if (u->uses == 1)
+					ios_user_uncount(&iosurfs[i], u);
 				if (--u->uses == 0) {		/* the client of this process goes: its mappings go (IOSurfaceClient on the Mac releases its memory map) */
 					va = u->va; iva = u->iva; size = iosurfs[i].alloc;
 					o = ios_drop_if_unused(&iosurfs[i]);
@@ -482,6 +564,7 @@ iosurface_trap(struct thread *td, uint32_t index, uint64_t id, uint64_t options,
 			vm_map_remove(map, iva, iva + 16 * PAGE_SIZE);
 		if (o != NULL)
 			shm_drop(o);
+		ios_st_reap();
 		return (rv);
 	}
 	return (IOS_UNSUPPORTED);
