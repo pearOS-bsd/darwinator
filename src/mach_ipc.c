@@ -3337,10 +3337,15 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 					printf("darwinator: %s[%d]: memory entry (named create) of %#lx bytes\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)size);
 			} else {
 			{	/* memory that was allocated but never touched has no object yet (FreeBSD makes it at the first fault; XNU makes the entry of untouched memory all the
-				 * same: coreservicesd shares its "universe" this way before writing it): vm_map_lookup backs an anonymous entry with an object */
+				 * same: coreservicesd shares its "universe" this way before writing it): vm_map_lookup backs an anonymous entry with an object.  A private
+				 * anonymous mapping is copy-on-write (MAP_ENTRY_NEEDS_COPY) until its first write: a read lookup would give an object that the next write of the
+				 * owner shadows, and the owner would write into the shadow while the entry kept the old pages (the client saw an empty universe).  A write
+				 * lookup does that copy now, so the entry and the owner share the one object from here on, as on XNU. */
 				vm_map_t lm = map; vm_map_entry_t le; vm_object_t lo; vm_pindex_t lpi; vm_prot_t lpr; boolean_t lw;
 
-				if (vm_map_lookup(&lm, (vm_offset_t)off, VM_PROT_READ, &le, &lo, &lpi, &lpr, &lw) == KERN_SUCCESS)
+				if (vm_map_lookup(&lm, (vm_offset_t)off, VM_PROT_READ | VM_PROT_WRITE, &le, &lo, &lpi, &lpr, &lw) == KERN_SUCCESS)
+					vm_map_lookup_done(lm, le);
+				else if ((lm = map, vm_map_lookup(&lm, (vm_offset_t)off, VM_PROT_READ, &le, &lo, &lpi, &lpr, &lw)) == KERN_SUCCESS)
 					vm_map_lookup_done(lm, le);
 			}
 			vm_map_lock_read(map);

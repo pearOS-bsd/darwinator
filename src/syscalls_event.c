@@ -71,13 +71,20 @@ darwin_from_dev(dev_t d)
 		return (16777225);
 	{	/* the data volume: pearOS mounts its root again at /System/Volumes/Data (nullfs), where a Mac mounts the data volume; its files are on the same volume as
 		 * those of "/" (CarbonCore keys a volume by this number: a different one left _NSURLVolumeIDKey nil and LaunchServices could not register a bundle) */
-		static dev_t data_dev = NODEV; static int data_checked;
-		if (data_dev == NODEV && (int)(ticks - data_checked) >= hz) {
+		static dev_t data_dev = NODEV; static int data_checked; static bool data_once;
+		if (data_dev == NODEV && (!data_once || (int)(ticks - data_checked) >= hz)) {	/* (ticks starts near INT_MAX and wraps: a first check from 0 never came) */
+			data_once = true;
 			struct stat sb;
 
 			data_checked = ticks;
-			if (root_known && kern_statat(curthread, 0, AT_FDCWD, "/System/Volumes/Data", UIO_SYSSPACE, &sb) == 0 && sb.st_dev != root_dev)
-				data_dev = sb.st_dev;
+			{
+				int se = root_known ? kern_statat(curthread, 0, AT_FDCWD, "/System/Volumes/Data", UIO_SYSSPACE, &sb) : -1;
+
+				if (se == 0 && sb.st_dev != root_dev)
+					data_dev = sb.st_dev;
+				if (darwin_debug >= 1)
+					printf("darwinator: data volume check: error %d dev %#jx (root %#jx)\n", se, se == 0 ? (uintmax_t)sb.st_dev : 0, (uintmax_t)root_dev);
+			}
 		}
 		if (data_dev != NODEV && d == data_dev)
 			return (16777225);
@@ -105,6 +112,16 @@ void darwin_trlog(struct thread *td, char op, int64_t id, uint64_t qs, uint64_t 
 int darwin_two_volumes = 1;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, two_volumes, CTLFLAG_RW, &darwin_two_volumes, 0, "getfsstat shows the root as a system and a data volume");
 
+/* mounts a Mac program must not see: the msdosfs ones (the EFI partition), the root mounted again at /System/Volumes/Data (the data volume is listed from
+ * the root instead), and FreeBSD's Linux compatibility mounts under /compat (a Mac has none; coreservicesd took each for a volume with the root's UUID, and
+ * the last one replaced the data volume in its FileIDTree) */
+static bool
+darwin_mount_hidden(const struct statfs *f)
+{
+	return (strcmp(f->f_fstypename, "msdosfs") == 0 || (strcmp(f->f_fstypename, "nullfs") == 0 && strcmp(f->f_mntonname, "/System/Volumes/Data") == 0) ||
+	    strncmp(f->f_mntonname, "/compat/", 8) == 0);
+}
+
 static int
 darwin_getfsstat64(struct thread *td, struct darwin_args *uap)
 {
@@ -123,7 +140,7 @@ darwin_getfsstat64(struct thread *td, struct darwin_args *uap)
 
 			if (kern_getfsstat(td, &sb2, count * sizeof(struct statfs), &n2, UIO_SYSSPACE, MNT_NOWAIT) == 0) {
 				for (k = 0; k < n2; k++)
-					if (strcmp(sb2[k].f_fstypename, "msdosfs") == 0 || (strcmp(sb2[k].f_fstypename, "nullfs") == 0 && strcmp(sb2[k].f_mntonname, "/System/Volumes/Data") == 0)) drop++;
+					if (darwin_mount_hidden(&sb2[k])) drop++;
 				free(sb2, M_STATFS);
 			}
 			count -= drop;
@@ -142,9 +159,7 @@ darwin_getfsstat64(struct thread *td, struct darwin_args *uap)
 
 			if (j >= maxn)
 				break;
-			if (darwin_two_volumes && strcmp(sb[i].f_fstypename, "nullfs") == 0 && strcmp(sb[i].f_mntonname, "/System/Volumes/Data") == 0)
-				continue;		/* the root mounted again where a Mac has its data volume: the data volume is in the list already (below) */
-			if (darwin_two_volumes && strcmp(sb[i].f_fstypename, "msdosfs") == 0)
+			if (darwin_two_volumes && darwin_mount_hidden(&sb[i]))
 				continue;
 			error = darwin_statfs_out_vol(&sb[i], ubuf + j++ * sizeof(struct darwin_statfs64), two ? 1 : 0);
 			if (two && darwin_two_volumes) {		/* the other volumes of the container, in the order of a Mac: Preboot, VM, Update, Data, Update/mnt1 */
