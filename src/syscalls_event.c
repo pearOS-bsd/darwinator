@@ -1010,6 +1010,7 @@ struct darwin_attrlist {
 #define	DA_CMN_MODTIME		0x00000400
 #define	DA_CMN_CHGTIME		0x00000800
 #define	DA_CMN_ACCTIME		0x00001000
+#define	DA_CMN_BKUPTIME		0x00002000	/* the backup time: APFS keeps none, a Mac answers 0 */
 #define	DA_CMN_FNDRINFO		0x00004000
 #define	DA_CMN_OWNERID		0x00008000
 #define	DA_CMN_GRPID		0x00010000
@@ -1017,7 +1018,7 @@ struct darwin_attrlist {
 #define	DA_CMN_FLAGS		0x00040000
 #define	DA_CMN_FILEID		0x02000000
 #define	DA_CMN_SUPPORTED	(DA_CMN_NAME | DA_CMN_DEVID | DA_CMN_FSID | DA_CMN_OBJTYPE | DA_CMN_OBJTAG | DA_CMN_OBJID | DA_CMN_PAROBJID | DA_CMN_SCRIPT | DA_CMN_FNDRINFO | DA_CMN_PARENTID | \
-	DA_CMN_CRTIME | DA_CMN_MODTIME | DA_CMN_CHGTIME | DA_CMN_ACCTIME | DA_CMN_OWNERID | DA_CMN_GRPID | \
+	DA_CMN_CRTIME | DA_CMN_MODTIME | DA_CMN_CHGTIME | DA_CMN_ACCTIME | DA_CMN_BKUPTIME | DA_CMN_OWNERID | DA_CMN_GRPID | \
 	DA_CMN_ACCESSMASK | DA_CMN_FLAGS | DA_CMN_FILEID)
 #define	DA_CMN_GENCOUNT		0x00080000
 #define	DA_CMN_DOCID		0x00100000
@@ -1308,6 +1309,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_MODTIME)	PUTTS(sb.st_mtim);
 		if (cmn & DA_CMN_CHGTIME)	PUTTS(sb.st_ctim);
 		if (cmn & DA_CMN_ACCTIME)	PUTTS(sb.st_atim);
+		if (cmn & DA_CMN_BKUPTIME)	{ PUT64(0); PUT64(0); }		/* (CarbonCore's FSGetVolumeInfo asks for it with the volume attributes: without it the whole call was EINVAL, -50) */
 		if (cmn & DA_CMN_FNDRINFO)	{ memset(p, 0, 32); p += 32; }		/* the Finder info: 32 bytes, nothing set */
 		if (cmn & DA_CMN_OWNERID)	PUT32(sb.st_uid);
 		if (cmn & DA_CMN_GRPID)		PUT32(sb.st_gid);
