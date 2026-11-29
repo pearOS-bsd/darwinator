@@ -136,6 +136,9 @@ struct kport {
 struct kcarry { struct kport *port; int disp; uint32_t nameoff; };	/* a right in a message; nameoff: where its name goes in the data */
 struct kool { uint8_t *data; uint32_t size; uint32_t off; int type; int disp; uint32_t count; struct kport **ports; };
 
+/* the port descriptors a message may carry.  8 was too few: a CoreAnimation commit of a window with text sends one memory entry for each image of its layer tree (the menu-bar
+ * images of AppKit, 1280 x 30 with a title in each layer: 9 ports + the stream), and the send failed with MACH_SEND_INVALID_DATA, so the window server never got those layers */
+#define	KMSG_MAXCARRY	64
 struct kmsg {
 	TAILQ_ENTRY(kmsg)	link;
 	uint32_t		size;
@@ -144,7 +147,7 @@ struct kmsg {
 	int32_t			sasid;			/* the audit session of the sender: 100000 + its real uid, the id getaudit_addr gives */
 	struct kcarry		reply;		/* the local port of the header: the reply right */
 	int			ncarry;
-	struct kcarry		carry[8];
+	struct kcarry		carry[KMSG_MAXCARRY];
 	int			nool;
 	struct kool		ool[32];
 };
@@ -1472,7 +1475,7 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size)
 			if (off + 12 > size) goto bad_data;
 			type = d[off + 11];
 			if (type == 0) {					/* a port */
-				if (m->ncarry == 8) goto bad_data;
+				if (m->ncarry == KMSG_MAXCARRY) goto bad_data;
 				if ((kr = right_out(t, rd32(d, off), d[off + 10], &m->carry[m->ncarry])) != 0) { kp_unref(dp); sx_xunlock(&km_sx); m->ncarry++; kmsg_free(m); return (MACH_SEND_INVALID_RIGHT); }
 				m->carry[m->ncarry].nameoff = off;
 				m->ncarry++;
