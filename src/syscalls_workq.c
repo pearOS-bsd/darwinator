@@ -404,6 +404,33 @@ wq_untake(struct wqp *w, int q, int kind)
 }
 
 /* the thread of the pool that comes back: it parks until there is work, and then starts again at the entry (the lock is not held) */
+/* A thread of the pool leaves the park with work: when no other thread of the pool is parked any more, a new one is made, so that there is always one that
+ * looks at the kqueues.  XNU asks for a thread when an event comes (kqworkq_request_thread); here the events are found by the parked threads that poll,
+ * so with every thread of the pool busy (bound to a workloop and blocked in user space, as coreservicesd's reader of a notify pipe and its waiter on a
+ * condition) the messages of its clients came and nobody took them: coreservicesd stopped answering, and every program that asked it hung. */
+static int darwin_wq_spare = 1;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, wq_spare, CTLFLAG_RW, &darwin_wq_spare, 0, "keep one parked thread in every workqueue pool (0: only for tests)");
+
+static void
+wq_keep_spare(struct thread *td, struct wqp *w, struct wqthr *self)
+{
+	int i, parked = 0;
+
+	if (!darwin_wq_spare)
+		return;
+	mtx_lock(&wq_mtx);
+	for (i = 0; i < WQ_MAX_THREADS; i++)
+		if (&w->thr[i] != self && w->thr[i].used && w->thr[i].parked)
+			parked++;
+	if (parked == 0 && w->nthreads < WQ_MAX_THREADS && w->wqstart != 0) {
+		int error = wq_spawn(td, w, 5, false);
+
+		if (darwin_wq_trace)
+			printf("darwinator: %s[%d]: no parked thread left: a spare one (error %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, error);
+	}
+	mtx_unlock(&wq_mtx);
+}
+
 static int
 wq_park(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, int nevents, bool kevent_return)
 {
@@ -457,6 +484,7 @@ wq_park(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, int ne
 			t->parked = 0;
 			mtx_unlock(&wq_mtx);
 			wq_set_regs(td, t, wqstart, 0, (base_flags & ~WQ_FLAG_THREAD_KEVENT & ~0xfu) | wq_kind_flags(kind) | (uint32_t)qos, 0, (t->self - 64) & ~0xfULL);
+			wq_keep_spare(td, w, t);
 			return (EJUSTRETURN);
 		}
 		mtx_unlock(&wq_mtx);
@@ -523,7 +551,8 @@ nowant:
 				t->bound = rid;
 				top = (data_buf + davail) & ~0xfULL;
 				wq_set_regs(td, t, wqstart, kevent_list, base_flags | WQ_FLAG_THREAD_WORKLOOP, (uint32_t)(count + 1), top);
-				return (EJUSTRETURN);
+				wq_keep_spare(td, w, t);
+			return (EJUSTRETURN);
 			}
 		}
 		mtx_unlock(&wq_mtx);
@@ -550,7 +579,8 @@ nowant:
 				t->bound = ids[k];
 				top = (data_buf + davail) & ~0xfULL;
 				wq_set_regs(td, t, wqstart, kevent_list, base_flags | WQ_FLAG_THREAD_WORKLOOP, (uint32_t)count, top);
-				return (EJUSTRETURN);
+				wq_keep_spare(td, w, t);
+			return (EJUSTRETURN);
 			}
 			mtx_lock(&wq_mtx);
 			wl_release(w, ids[k]);
@@ -609,6 +639,7 @@ nowant:
 				mtx_unlock(&wq_mtx);
 				wq_set_regs(td, t, wqstart, kevent_list, base_flags | (only_mach ? 0 : WQ_FLAG_THREAD_EVENT_MANAGER), (uint32_t)count, top);
 			}
+			wq_keep_spare(td, w, t);
 			return (EJUSTRETURN);
 		}
 		/* a thread beyond the first two that was idle for long sleeps for long (a request for threads wakes it): the first two look at the kqueues.  A thread does not end here: libpthread keeps
@@ -724,6 +755,14 @@ darwin_workq_kernreturn(struct thread *td, struct darwin_args *uap)
 					printf("darwinator: %s[%d]: a new thread for a request: qos %d%s: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, tq, wq_kind_name(kind), error);
 				if (error != 0) { wq_untake(w, tq, kind); break; }
 			}
+			{	/* the new threads go to their requests at once: one stays parked for the events that come next (wq_keep_spare) */
+				int parked = 0;
+
+				for (i = 0; i < WQ_MAX_THREADS; i++)
+					if (w->thr[i].used && w->thr[i].parked) parked++;
+				if (darwin_wq_spare && parked == 0 && w->nthreads < WQ_MAX_THREADS && w->nthreads > 0)
+					(void)wq_spawn(td, w, 5, false);
+			}
 		}
 		mtx_unlock(&wq_mtx);
 		return (error == EAGAIN ? 0 : error);
@@ -797,8 +836,10 @@ darwin_wq_note(struct thread *td)
 	struct wqp *w;
 	uint64_t wqstart, pthsize;
 
-	if (!darwin_pth_info(td->td_proc, &wqstart, &pthsize))
+	if (!darwin_pth_info(td->td_proc, &wqstart, &pthsize)) {
+		printf("darwinator: %s[%d]: sources of the workqueue but no pthread workqueue information: no thread of the pool will look at them\n", td->td_proc->p_comm, td->td_proc->p_pid);
 		return;
+	}
 	mtx_lock(&wq_mtx);
 	w = wq_get(td->td_proc, true);
 	if (w != NULL && w->nthreads == 0) {

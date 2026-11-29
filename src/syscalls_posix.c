@@ -7,6 +7,7 @@
  *   - thread_selfid, __pthread_kill (by thread id), csops, shared_region_check_np (there is no shared region: ENOMEM).
  */
 #include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/extattr.h>
@@ -554,6 +555,21 @@ darwin_pth_info(struct proc *p, uint64_t *wqstart, uint64_t *pthsize)
 	mtx_unlock(&pth_mtx);
 	return (found);
 }
+
+/* debugging: how many registrations are kept (sysctl kern.darwinator.pth_used; a slot that leaks would, once the table is full, evict a live process) */
+static int
+pth_used_sysctl(SYSCTL_HANDLER_ARGS)
+{
+	int i, n = 0;
+
+	mtx_lock(&pth_mtx);
+	for (i = 0; i < (int)nitems(pth_reg); i++)
+		if (pth_reg[i].p != NULL) n++;
+	mtx_unlock(&pth_mtx);
+	return (sysctl_handle_int(oidp, &n, 0, req));
+}
+SYSCTL_DECL(_kern_darwinator);
+SYSCTL_PROC(_kern_darwinator, OID_AUTO, pth_used, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, NULL, 0, pth_used_sysctl, "I", "registrations of libpthread kept");
 
 /* the process is gone: its registration of libpthread is forgotten */
 void
