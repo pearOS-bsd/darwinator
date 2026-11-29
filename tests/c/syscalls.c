@@ -514,7 +514,11 @@ int cmain(void)
 	      kr = dmach7(31, (i64)rcv, 2 | 0x100, 0, 64, pn, 20, 0); check("mach_msg receive of an empty port with a timeout is MACH_RCV_TIMED_OUT", kr == 0x10004003, kr);
 	      msg[2] = 0x5555; kr = dmach7(31, (i64)msg, 1, 40, 0, 0, 0, 0); check("mach_msg send to a name that is no port is MACH_SEND_INVALID_DEST", kr == 0x10000003, kr);
 	      msg[2] = pn; dmach7(31, (i64)msg, 1, 40, 0, 0, 0, 0);
-	      kr = dmach7(31, (i64)rcv, 2, 0, 16, pn, 0, 0); check("mach_msg receive with a buffer that is too small is MACH_RCV_TOO_LARGE", kr == 0x10004004, kr); }
+	      kr = dmach7(31, (i64)rcv, 2, 0, 16, pn, 0, 0); check("mach_msg receive with a buffer that is too small is MACH_RCV_TOO_LARGE", kr == 0x10004004, kr);
+	      kr = dmach7(31, (i64)rcv, 2 | 0x100, 0, 64, pn, 20, 0); check("  without MACH_RCV_LARGE the message is destroyed (the port is empty after it)", kr == 0x10004003, kr);
+	      dmach7(31, (i64)msg, 1, 40, 0, 0, 0, 0);
+	      kr = dmach7(31, (i64)rcv, 2 | 4, 0, 16, pn, 0, 0); check("mach_msg receive with MACH_RCV_LARGE and a small buffer is MACH_RCV_TOO_LARGE, with the size in msgh_size", kr == 0x10004004 && rcv[1] == 40, kr);
+	      kr = dmach7(31, (i64)rcv, 2, 0, 64, pn, 0, 0); check("  and the message stays queued for a receive with a buffer that fits", kr == 0 && rcv[5] == 77, kr); }
 	    kr = dmach(19, (i64)task, pn, 1, -1, 0, 0); check("mach_port_mod_refs (receive, -1) destroys the port", kr == 0, kr);
 	  /* between processes: the special port 4 (bootstrap) is set by a message to the task port, the child gets it at fork and sends through it */
 	  { unsigned P = 0, rp2, req[13], rcv2[16]; i64 kr2; int k;

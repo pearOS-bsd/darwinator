@@ -1636,6 +1636,15 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 			uint32_t need = m->size;
 
 			(void)copyout(&need, (void *)(uaddr + 4), sizeof(need));
+		} else {					/* no MACH_RCV_LARGE: XNU takes the message off the queue and destroys it (ipc_mqueue_select_on_thread dequeues it, then the receive fails); left queued, it would block the port (and a set: every port behind it) for ever */
+			int xi;
+
+			TAILQ_REMOVE(&srcp->q, m, link);
+			srcp->qn--;
+			if (srcp->set != NULL && srcp->set->qn > 0)
+				srcp->set->qn--;
+			for (xi = 0; xi < 3; xi++) if (srcp->xset[xi] != NULL && srcp->xset[xi]->qn > 0) srcp->xset[xi]->qn--;
+			kmsg_free(m);
 		}
 		kp_unref(rp);
 		sx_xunlock(&km_sx);
