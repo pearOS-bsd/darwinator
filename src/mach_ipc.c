@@ -100,7 +100,7 @@
 
 MALLOC_DEFINE(M_DARWIN_IPC, "darwin_ipc", "Mach ports and messages");
 
-enum { KP_PORT, KP_TASK, KP_HOST, KP_THREAD, KP_SET, KP_SEM, KP_FILE, KP_CLOCK, KP_BOOTSTRAP, KP_MEMENT, KP_IOKIT, KP_IOOBJ, KP_IOSURF };	/* KP_IOSURF: a port of an IOSurface (IOSurfaceCreateMachPort), kpid is the surface's id */
+enum { KP_PORT, KP_TASK, KP_HOST, KP_THREAD, KP_SET, KP_SEM, KP_FILE, KP_CLOCK, KP_BOOTSTRAP, KP_MEMENT, KP_IOKIT, KP_IOOBJ, KP_IOSURF, KP_TOKEN };	/* KP_TOKEN: a task identity token (task_create_identity_token), kp/kpid name the task */	/* KP_IOSURF: a port of an IOSurface (IOSurfaceCreateMachPort), kpid is the surface's id */
 
 struct kmsg;
 struct kport {
@@ -3278,6 +3278,32 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		io_serve(t, dest, m, id);
 		return;
 	}
+	/* task identity tokens (XNU 21+): task_create_identity_token(task) 3457 gives a port that names the task without being its control port; a server that got
+	 * the token from a client asks task_identity_token_get_task_port(token, flavor) 3458 for the task's port (coreservicesd does, to map its shared "universe"
+	 * into the client: CarbonCore aborts when it cannot).  Ids read from the stubs of libsystem_kernel on the Mac (0xd81, 0xd82). */
+	if (dest->kind == KP_TASK && id == 3457) {
+		struct proc *tp = dest->kp != NULL ? dest->kp : td->td_proc;
+		struct kport *tok = kp_new(KP_TOKEN);
+
+		tok->kp = tp; tok->kpid = tp->p_pid;
+		mig_reply(t, m, id, 0, tok, NULL, 0, NULL, 0);
+		kp_unref(tok);
+		return;
+	}
+	if (dest->kind == KP_TOKEN) {
+		struct ktask *tt; struct kent *te;
+
+		if (id != 3458) { mig_reply(t, m, id, 0x10000 - 303, NULL, NULL, 0, NULL, 0); return; }
+		struct proc *pp = pfind(dest->kpid);			/* by pid: the process the token names may be gone (its proc structure with it) */
+
+		if (pp != NULL) PROC_UNLOCK(pp);
+		if (pp == NULL || pp != dest->kp || (tt = kt_task(pp)) == NULL || (te = ent_by_name(tt, NAME_TASK_SELF)) == NULL) {
+			mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
+			return;
+		}
+		mig_reply(t, m, id, 0, te->port, NULL, 0, NULL, 0);
+		return;
+	}
 	if (dest->kind != KP_TASK && !(dest->kind == KP_HOST && id == 206)) {
 		mig_reply(t, m, id, 0x10000 /* MIG_BAD_ID-like */ - 303, NULL, NULL, 0, NULL, 0);
 		return;
@@ -3310,6 +3336,13 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				if (darwin_debug >= 1)
 					printf("darwinator: %s[%d]: memory entry (named create) of %#lx bytes\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)size);
 			} else {
+			{	/* memory that was allocated but never touched has no object yet (FreeBSD makes it at the first fault; XNU makes the entry of untouched memory all the
+				 * same: coreservicesd shares its "universe" this way before writing it): vm_map_lookup backs an anonymous entry with an object */
+				vm_map_t lm = map; vm_map_entry_t le; vm_object_t lo; vm_pindex_t lpi; vm_prot_t lpr; boolean_t lw;
+
+				if (vm_map_lookup(&lm, (vm_offset_t)off, VM_PROT_READ, &le, &lo, &lpi, &lpr, &lw) == KERN_SUCCESS)
+					vm_map_lookup_done(lm, le);
+			}
 			vm_map_lock_read(map);
 			if (!vm_map_lookup_entry(map, (vm_offset_t)off, &e) || (e->eflags & MAP_ENTRY_IS_SUB_MAP) != 0 || e->object.vm_object == NULL ||
 			    off + size > e->end) {
