@@ -653,11 +653,13 @@ nowant:
 
 			PROC_LOCK(td->td_proc);
 			leaving = (td->td_proc->p_flag & (P_WEXIT | P_SINGLE_EXIT | P_WKILLED)) != 0;
+			/* a stop (single threading for exec or fork, SIGSTOP, a debugger): suspend here, as at the user boundary.  thread_suspend_check wants the process lock
+			 * (without it the kernel panicked: page fault in __mtx_unlock_sleep) */
+			if (!leaving)
+				(void)thread_suspend_check(0);
 			PROC_UNLOCK(td->td_proc);
 			if (leaving)
 				break;
-			/* a stop (single threading for exec or fork, SIGSTOP, a debugger): suspend here, as at the user boundary */
-			(void)thread_suspend_check(0);
 			continue;
 		}
 		if (error != 0 && error != EWOULDBLOCK)
