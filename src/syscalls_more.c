@@ -714,6 +714,8 @@ static const struct darwin_sysctl {
 	{ "kern.hostname",	1, 10,	K_HOST, NULL, 0 },
 	{ "kern.argmax",	1, 8,	K_INT, NULL, 1 },
 	{ "kern.osversion",	1, 65,	K_STR, "23G0", 0 },
+	{ "kern.osproductversion",	-1, -1,	K_STR, "26.7.2", 0 },	/* the macOS release whose frameworks the owner's cache disk carries (SystemVersion.plist of iso/build.sh): Launch Services compares an application's minimum version with it */
+	{ "kern.iossupportversion",	-1, -1,	K_STR, "26.7", 0 },
 	{ "hw.machine",		6, 1,	K_STR, DARWIN_MACHINE, 0 },
 	{ "hw.model",		6, 2,	K_STR, "pearOS", 0 },
 	{ "hw.ncpu",		6, 3,	K_INT, NULL, 2 },
@@ -835,6 +837,36 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 	return (error);
 }
 
+#define	DARWIN_CTL_NAMED	110	/* a first level that neither system uses: the entries of the table that have no number of their own */
+
+static int
+darwin_sysctl_name2oid(struct darwin_args *uap)
+{
+	char name[64];
+	size_t len = (size_t)uap->a[5], room;
+	int oid[2], error;
+	u_int i;
+
+	if (len == 0 || len >= sizeof(name))
+		return (ENOENT);
+	if ((error = copyin((void *)uap->a[4], name, len)) != 0 || (error = copyin((void *)uap->a[3], &room, sizeof(room))) != 0)
+		return (error);
+	name[len] = '\0';
+	for (i = 0; i < nitems(darwin_sysctls); i++)
+		if (strcmp(darwin_sysctls[i].name, name) == 0)
+			break;
+	if (i == nitems(darwin_sysctls))
+		return (ENOENT);
+	oid[0] = darwin_sysctls[i].mib0 >= 0 ? darwin_sysctls[i].mib0 : DARWIN_CTL_NAMED;
+	oid[1] = darwin_sysctls[i].mib0 >= 0 ? darwin_sysctls[i].mib1 : (int)i;
+	if (room < sizeof(oid))
+		return (ENOMEM);
+	room = sizeof(oid);
+	if ((error = copyout(oid, (void *)uap->a[2], sizeof(oid))) != 0)
+		return (error);
+	return (copyout(&room, (void *)uap->a[3], sizeof(room)));
+}
+
 static int
 darwin_sysctl(struct thread *td, struct darwin_args *uap)
 {
@@ -850,10 +882,14 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 		return (darwin_sysctl_proc(td, mib, namelen, (void *)uap->a[2], (void *)uap->a[3], uap->a[4] != 0 && uap->a[5] != 0));
 	if (mib[0] == 1 && mib[1] == 49 && namelen == 3)	/* KERN_PROCARGS2 */
 		return (darwin_sysctl_procargs2(td, mib[2], (void *)uap->a[2], (void *)uap->a[3]));
+	/* name to number (sysctlnametomib: what the sysctlbyname of libc does first).  The name arrives as the "new" value, so this comes before the check for writes: with the order the other way
+	 * round every sysctlbyname of a Mac program failed with EPERM (tests/c/sysctlname.c).  A name without a number of its own gets { DARWIN_CTL_NAMED, its place in the table }. */
+	if (mib[0] == 0 && mib[1] == 3 && namelen == 2)
+		return (darwin_sysctl_name2oid(uap));
 	if (uap->a[4] != 0 && uap->a[5] != 0)
 		return (EPERM);			/* read-only */
-	if (mib[0] == 0 && mib[1] == 3)
-		return (ENOENT);		/* name to number: programs use sysctlbyname */
+	if (mib[0] == DARWIN_CTL_NAMED && namelen == 2 && mib[1] >= 0 && (u_int)mib[1] < nitems(darwin_sysctls))
+		return (darwin_sysctl_value(td, &darwin_sysctls[mib[1]], (void *)uap->a[2], NULL, 1, (void *)uap->a[3]));
 	for (i = 0; i < nitems(darwin_sysctls); i++)
 		if (darwin_sysctls[i].mib0 == mib[0] && darwin_sysctls[i].mib1 == mib[1] && namelen == 2)
 			return (darwin_sysctl_value(td, &darwin_sysctls[i], (void *)uap->a[2], NULL, 1,
