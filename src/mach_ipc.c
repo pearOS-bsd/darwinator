@@ -91,7 +91,8 @@
 #define	MACH_RCV_INVALID_NAME	0x10004002
 #define	MACH_RCV_TIMED_OUT	0x10004003
 #define	MACH_RCV_TOO_LARGE	0x10004004
-#define	MACH_MSG_MAXSIZE	(1 << 20)
+#define	MACH_MSG_MAXSIZE	(1 << 20)		/* the message itself */
+#define	MACH_OOL_MAXSIZE	(128u << 20)		/* one out-of-line region: XNU takes them as large as memory allows (virtual copy); CoreAnimation sends the pixels of a large window so (tests/c/oolbig.c) */
 
 #define	KERN_TERMINATED		7
 #define	KERN_OPERATION_TIMED_OUT 49
@@ -1505,7 +1506,7 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size)
 				addr = rd64(d, off); sz = rd32(d, off + 12);
 				o = &m->ool[m->nool];
 				o->type = 1; o->off = off; o->size = sz;
-				if (sz > MACH_MSG_MAXSIZE) goto bad_data;
+				if (sz > MACH_OOL_MAXSIZE) goto bad_data;
 				o->data = malloc(MAX(sz, 1), M_DARWIN_IPC, M_WAITOK);
 				m->nool++;
 				if (sz > 0 && copyin((void *)(uintptr_t)addr, o->data, sz) != 0) goto bad_data;
