@@ -1225,10 +1225,8 @@ da_mntpoint(const char *path)		/* the path is the root of a volume of the table 
 	return (0);
 }
 
-static size_t attr_last_len;			/* the length of what the last attr_fill produced (for getattrlistbulk) */
-
 static int
-attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, const char *path)
+attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, const char *path, size_t *outlen)	/* *outlen (if asked): the length of the whole record, for getattrlistbulk */
 {
 	struct darwin_attrlist al;
 	struct stat sb = *sbp;
@@ -1448,7 +1446,8 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 
 		memcpy(out, &total, 4);
 	}
-	attr_last_len = len;
+	if (outlen != NULL)
+		*outlen = len;
 	copy = len < bufsize ? len : bufsize;
 	error = copyout(out, (void *)uap->a[2], copy);
 	free(out, M_DARWIN);
@@ -1511,9 +1510,8 @@ darwin_getattrlistbulk(struct thread *td, struct darwin_args *uap)
 				continue;
 			a = *uap;
 			a.a[0] = 0; a.a[1] = uap->a[1]; a.a[2] = uap->a[2] + used; a.a[3] = bufsize - used; a.a[4] = uap->a[4];
-			attr_last_len = 0;
-			error = attr_fill(td, &a, &sb, path);
-			elen = attr_last_len;
+			elen = 0;		/* (the caller's own variable: other processes list directories at the same time) */
+			error = attr_fill(td, &a, &sb, path, &elen);
 			if (error != 0)
 				goto out;
 			if (elen > bufsize - used) {			/* does not fit: this entry is for the next call (the position goes back to it) */
@@ -1546,7 +1544,7 @@ darwin_getattrlist(struct thread *td, struct darwin_args *uap)
 	if (error != 0)
 		return (error);
 	error = kern_statat(td, ((uint32_t)uap->a[4] & 1) ? AT_SYMLINK_NOFOLLOW : 0, AT_FDCWD, path, UIO_SYSSPACE, &sb);
-	return (error != 0 ? error : attr_fill(td, uap, &sb, path));
+	return (error != 0 ? error : attr_fill(td, uap, &sb, path, NULL));
 }
 
 /* getattrlistat(fd, path, alist, buffer, size, options): relative to a directory */
@@ -1562,7 +1560,7 @@ darwin_getattrlistat(struct thread *td, struct darwin_args *uap)
 		return (error);
 	a.a[1] = uap->a[2]; a.a[2] = uap->a[3]; a.a[3] = uap->a[4]; a.a[4] = uap->a[5];
 	error = kern_statat(td, ((uint32_t)uap->a[5] & 1) ? AT_SYMLINK_NOFOLLOW : 0, (int)uap->a[0] == -2 ? AT_FDCWD : (int)uap->a[0], path, UIO_SYSSPACE, &sb);
-	return (error != 0 ? error : attr_fill(td, &a, &sb, path));
+	return (error != 0 ? error : attr_fill(td, &a, &sb, path, NULL));
 }
 
 /* fgetattrlist(fd, alist, buffer, size, options): the name comes from the path of the vnode when the kernel knows one */
@@ -1589,7 +1587,7 @@ darwin_fgetattrlist(struct thread *td, struct darwin_args *uap)
 		fdrop(fp, td);
 	}
 	a.a[0] = 0; a.a[1] = uap->a[1]; a.a[2] = uap->a[2]; a.a[3] = uap->a[3]; a.a[4] = uap->a[4];
-	return (error != 0 ? error : attr_fill(td, &a, &sb, fpath));
+	return (error != 0 ? error : attr_fill(td, &a, &sb, fpath, NULL));
 }
 /* sendto to an AF_INET6 address: the family byte of the program's sockaddr is 30; it is FreeBSD's 28 for the duration of the call (and put back) */
 static int
