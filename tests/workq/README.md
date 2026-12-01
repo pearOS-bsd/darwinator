@@ -7,3 +7,5 @@ On the Mac and on darwinator (with `kern.darwinator.wq_spare=1`, the default) th
 Build on a Mac: `clang -arch x86_64 -o busypool busypool.c`.
 
 Run: `./busypool -2` (also `1`, `3`, `6`). Exit status 0 means handled, 1 means not handled.
+
+`parksig.c`: the pool's threads are parked while the main thread blocks a signal that the process then sends to itself, with a fork each round. On the Mac a parked thread never comes back to user space; darwinator returned `EINTR` from `workq_kernreturn`, libpthread ran into the `ud2` after `_pthread_wqthread` and the process died of signal 4 (3 of 3 runs on 2026-12-01; the Dock at some boots, same address). Fixed by blocking signals while parked. Prints `parksig: ok` and exits 0.

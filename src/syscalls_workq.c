@@ -432,7 +432,7 @@ wq_keep_spare(struct thread *td, struct wqp *w, struct wqthr *self)
 }
 
 static int
-wq_park(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, int nevents, bool kevent_return)
+wq_park_loop(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, int nevents, bool kevent_return)
 {
 	uint64_t kevent_list, data_buf, davail, top;
 	int64_t ids[WQ_NREQ], first_kq;
@@ -647,20 +647,38 @@ nowant:
 		quiet++;
 		error = tsleep(t, PCATCH, "wqpark", (t - w->thr) >= 2 ? hz : WQ_POLL * (1 + MIN(quiet / 100, 9)));	/* the poll backs off while nothing comes (up to 20 ms): launchservicesd has 16 workloops and two threads that looked at all of them 500 times a second used 1.5 CPUs */
 		if (error == EINTR || error == ERESTART) {
-			/* a stop for the debugger (lldb attaches with a signal) wakes the sleep with nothing to deliver; libpthread takes an error here as a fault and aborts, so the thread goes on parking */
-			bool deliver;
+			/* A parked thread never goes back to user space for a signal or a stop: libpthread takes a return from workq_kernreturn as a fault (ud2 in start_wqthread, "died of signal 4":
+			 * the Dock at some boots).  It goes on parking; only the end of the process takes it out. */
+			bool leaving;
 
 			PROC_LOCK(td->td_proc);
-			deliver = (td->td_proc->p_flag & P_TRACED) == 0 || SIGPENDING(td) || (td->td_proc->p_flag & (P_WEXIT | P_SINGLE_EXIT | P_STOPPED_SINGLE | P_SINGLE_BOUNDARY | P_WKILLED)) != 0;	/* only a process that is being debugged goes on (anything else would spin here when the sleep returns at once) */
+			leaving = (td->td_proc->p_flag & (P_WEXIT | P_SINGLE_EXIT | P_WKILLED)) != 0;
 			PROC_UNLOCK(td->td_proc);
-			if (!deliver) {
-				continue;
-			}
+			if (leaving)
+				break;
+			/* a stop (single threading for exec or fork, SIGSTOP, a debugger): suspend here, as at the user boundary */
+			(void)thread_suspend_check(0);
+			continue;
 		}
 		if (error != 0 && error != EWOULDBLOCK)
 			break;
 	}
 	return (error == ERESTART ? EINTR : error);
+}
+
+/* The signals are blocked while a thread is parked (the kernel gives a signal of the process to another thread), and the thread's mask comes back when it leaves with work to do. */
+static int
+wq_park(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, int nevents, bool kevent_return)
+{
+	sigset_t all, old;
+	int error;
+
+	SIGFILLSET(all);
+	SIG_CANTMASK(all);
+	(void)kern_sigprocmask(td, SIG_SETMASK, &all, &old, 0);
+	error = wq_park_loop(td, w, t, item, nevents, kevent_return);
+	(void)kern_sigprocmask(td, SIG_SETMASK, &old, NULL, 0);
+	return (error);
 }
 
 int
