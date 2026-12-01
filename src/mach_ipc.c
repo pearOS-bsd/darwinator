@@ -25,6 +25,8 @@
 #include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mount.h>
+#include <sys/vnode.h>
 #include <sys/mman.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
@@ -2761,51 +2763,163 @@ static void ios_w32(struct ioser *s, uint32_t v) { memcpy(s->b + s->n, &v, 4); s
 static void
 ios_str(struct ioser *s, uint32_t type, const char *str, bool last)
 {
-	size_t l = strlen(str) + 1;
+	size_t l = strlen(str) + (type == 0x08000000u ? 1 : 0);	/* the length counts the NUL of a symbol (a key), not of a string (IOCFUnserializeBinary) */
 
 	ios_w32(s, type | (uint32_t)l | (last ? 0x80000000u : 0));
-	memset(s->b + s->n, 0, roundup2(l, 4)); memcpy(s->b + s->n, str, l - 1); s->n += roundup2(l, 4);
+	memset(s->b + s->n, 0, roundup2(l + 1, 4)); memcpy(s->b + s->n, str, strlen(str)); s->n += roundup2(l, 4);
 }
 static void ios_bool(struct ioser *s, bool v, bool last) { ios_w32(s, 0x0b000000u | (v ? 1 : 0) | (last ? 0x80000000u : 0)); }
+static void ios_num(struct ioser *s, uint64_t v, bool last) { ios_w32(s, 0x04000000u | 64 | (last ? 0x80000000u : 0)); memcpy(s->b + s->n, &v, 8); s->n += 8; }
 static void ios_dict(struct ioser *s, uint32_t count, bool last) { ios_w32(s, 0x01000000u | count | (last ? 0x80000000u : 0)); }
+
+/*
+ * The media of the disk of the table above: the device numbers are the ones that statfs gives for their mount points (16777231 = 1,15 for "/", see syscalls_event.c), the content GUIDs the ones of
+ * the GPT partition types (APFS container, APFS volume, EFI system partition).  DiskArbitration needs every one of these properties to make a disk of an IOMedia.
+ */
+static const struct io_media { const char *bsd; int minor; const char *content; } io_media_of[] = {
+	{ "disk3", 4, "EF57347C-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s4s1", 15, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s1", 9, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s2", 10, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "efiesp", 2, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" },
+	{ "disk3s3", 11, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s4", 12, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s5", 14, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s6", 13, "41504653-0000-11AA-AA11-00306543ECAC" },
+};
+
+/* the size of every volume is the one of the root file system (the volumes of a Mac share their container) */
+static uint64_t
+io_media_size(void)
+{
+	struct mount *mp = rootvnode != NULL ? rootvnode->v_mount : NULL;
+
+	return (mp != NULL ? (uint64_t)mp->mnt_stat.f_blocks * mp->mnt_stat.f_bsize : 0);
+}
+
+/* the value of one property of a node into s; false when the node has no such property */
+static bool
+io_property_value(struct ioser *s, int node, const char *key, bool last)
+{
+	const struct io_media *md = NULL;
+	bool whole;
+	int i;
+
+	for (i = 0; io_nodes[node].bsd != NULL && i < (int)nitems(io_media_of); i++)
+		if (strcmp(io_media_of[i].bsd, io_nodes[node].bsd) == 0) md = &io_media_of[i];
+	whole = md != NULL && strcmp(md->bsd, "disk3") == 0;
+	if (strcmp(io_nodes[node].cls, "IOAccelerator") == 0) {
+		if (strcmp(key, "MetalPluginName") == 0) ios_str(s, 0x09000000u, "PearMetalDriver", last);
+		else if (strcmp(key, "MetalPluginClassName") == 0) ios_str(s, 0x09000000u, "PearMTLDevice", last);
+		else return (false);
+	} else if (strcmp(key, "Removable") == 0 || strcmp(key, "Ejectable") == 0 || strcmp(key, "Open") == 0 || strcmp(key, "Removable-Media") == 0) {
+		if (md == NULL) return (false);
+		ios_bool(s, false, last);
+	} else if (strcmp(key, "Writable") == 0) {
+		if (md == NULL) return (false);
+		ios_bool(s, true, last);
+	} else if (strcmp(key, "Leaf") == 0) {
+		if (md == NULL) return (false);
+		ios_bool(s, !whole, last);
+	} else if (strcmp(key, "Whole") == 0) {
+		if (md == NULL) return (false);
+		ios_bool(s, whole, last);
+	} else if (strcmp(key, "BSD Name") == 0) {
+		if (md == NULL) return (false);
+		ios_str(s, 0x09000000u, md->bsd, last);
+	} else if (strcmp(key, "BSD Major") == 0) {
+		if (md == NULL) return (false);
+		ios_num(s, 1, last);
+	} else if (strcmp(key, "BSD Minor") == 0) {
+		if (md == NULL) return (false);
+		ios_num(s, md->minor, last);
+	} else if (strcmp(key, "BSD Unit") == 0) {
+		if (md == NULL) return (false);
+		ios_num(s, 3, last);
+	} else if (strcmp(key, "Content") == 0) {
+		if (md == NULL) return (false);
+		ios_str(s, 0x09000000u, md->content, last);
+	} else if (strcmp(key, "Preferred Block Size") == 0) {
+		if (md == NULL) return (false);
+		ios_num(s, 4096, last);
+	} else if (strcmp(key, "Size") == 0) {
+		if (md == NULL) return (false);
+		ios_num(s, io_media_size(), last);
+	} else if (strcmp(key, "Protocol Characteristics") == 0) {
+		ios_dict(s, 2, last);
+		ios_str(s, 0x08000000u, "Physical Interconnect", false); ios_str(s, 0x09000000u, "Virtual Interface", false);
+		ios_str(s, 0x08000000u, "Physical Interconnect Location", false); ios_str(s, 0x09000000u, "Internal", true);
+	} else if (strcmp(key, "Device Characteristics") == 0) {
+		if (strcmp(io_nodes[node].cls, "IOBlockStorageDevice") != 0) return (false);
+		ios_dict(s, 1, last);
+		ios_str(s, 0x08000000u, "Product Name", false); ios_str(s, 0x09000000u, io_nodes[node].name, true);
+	} else if (strcmp(key, "IOMediaIcon") == 0) {
+		ios_dict(s, 2, last);
+		ios_str(s, 0x08000000u, "CFBundleIdentifier", false); ios_str(s, 0x09000000u, "com.apple.iokit.IOStorageFamily", false);
+		ios_str(s, 0x08000000u, "IOBundleResourceFile", false); ios_str(s, 0x09000000u, "Internal.icns", true);
+	} else
+		return (false);
+	return (true);
+}
 
 static size_t
 io_property_bin(int node, const char *key, uint8_t *out)
 {
 	struct ioser s = { out, 0 };
-	bool media = io_nodes[node].bsd != NULL;
 
 	ios_w32(&s, 0xd3);
-	if (strcmp(io_nodes[node].cls, "IOAccelerator") == 0) {
-		if (strcmp(key, "MetalPluginName") == 0) ios_str(&s, 0x09000000u, "PearMetalDriver", true);
-		else if (strcmp(key, "MetalPluginClassName") == 0) ios_str(&s, 0x09000000u, "PearMTLDevice", true);
-		else return (0);
-	} else if (strcmp(key, "Removable") == 0 || strcmp(key, "Ejectable") == 0 || strcmp(key, "Open") == 0 || strcmp(key, "Removable-Media") == 0) {
-		if (!media) return (0);
-		ios_bool(&s, false, true);
-	} else if (strcmp(key, "Writable") == 0 || strcmp(key, "Leaf") == 0) {
-		if (!media) return (0);
-		ios_bool(&s, true, true);
-	} else if (strcmp(key, "Whole") == 0) {
-		if (!media) return (0);
-		ios_bool(&s, strcmp(io_nodes[node].bsd, "disk3") == 0, true);
-	} else if (strcmp(key, "BSD Name") == 0) {
-		if (!media) return (0);
-		ios_str(&s, 0x09000000u, io_nodes[node].bsd, true);
-	} else if (strcmp(key, "Protocol Characteristics") == 0) {
-		ios_dict(&s, 2, true);
-		ios_str(&s, 0x08000000u, "Physical Interconnect", false); ios_str(&s, 0x09000000u, "Virtual Interface", false);
-		ios_str(&s, 0x08000000u, "Physical Interconnect Location", false); ios_str(&s, 0x09000000u, "Internal", true);
-	} else if (strcmp(key, "IOMediaIcon") == 0) {
-		ios_dict(&s, 2, true);
-		ios_str(&s, 0x08000000u, "CFBundleIdentifier", false); ios_str(&s, 0x09000000u, "com.apple.iokit.IOStorageFamily", false);
-		ios_str(&s, 0x08000000u, "IOBundleResourceFile", false); ios_str(&s, 0x09000000u, "Internal.icns", true);
-	} else
-		return (0);
+	return (io_property_value(&s, node, key, true) ? s.n : 0);
+}
+
+/* all the properties of a node as one dictionary (io_registry_entry_get_properties); out has room for 2048 bytes */
+static size_t
+io_properties_bin(int node, uint8_t *out)
+{
+	static const char *const media_keys[] = { "BSD Name", "BSD Major", "BSD Minor", "BSD Unit", "Content", "Preferred Block Size", "Size", "Removable", "Ejectable", "Writable", "Leaf", "Whole", "Open" };
+	static const char *const device_keys[] = { "Protocol Characteristics", "Device Characteristics" };
+	static const char *const gpu_keys[] = { "MetalPluginName", "MetalPluginClassName" };
+	const char *const *keys = NULL;
+	struct ioser s = { out, 0 };
+	int i, n = 0;
+
+	if (io_nodes[node].bsd != NULL) { keys = media_keys; n = nitems(media_keys); }
+	else if (strcmp(io_nodes[node].cls, "IOBlockStorageDevice") == 0) { keys = device_keys; n = nitems(device_keys); }
+	else if (strcmp(io_nodes[node].cls, "IOAccelerator") == 0) { keys = gpu_keys; n = nitems(gpu_keys); }
+	ios_w32(&s, 0xd3);
+	ios_dict(&s, n, true);
+	for (i = 0; i < n; i++) {
+		ios_str(&s, 0x08000000u, keys[i], false);
+		(void)io_property_value(&s, node, keys[i], i == n - 1);
+	}
 	return (s.n);
 }
 
 
+
+/* the reply of the _bin_buf routines (2888, 2889): the value goes into the buffer of the caller, the message has an out-of-line descriptor of no bytes and the length */
+static void
+io_reply_in_buffer(struct ktask *t, struct kmsg *m, int id, const uint8_t *val, size_t len, uint64_t ubuf)
+{
+	struct kmsg *r;
+	uint8_t *rd;
+	int error;
+
+	error = t->p == curproc ? copyout(val, (void *)(uintptr_t)ubuf, len) : (proc_writemem(curthread, t->p, (vm_offset_t)ubuf, __DECONST(void *, val), len) == (ssize_t)len ? 0 : EFAULT);
+	if (error != 0) { mig_reply(t, m, id, (int)0xe00002c2 /* kIOReturnBadArgument */, NULL, NULL, 0, NULL, 0); return; }
+	if (m->reply.port == NULL || m->reply.port->dead) return;
+	r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->data = rd = malloc(72, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->size = 64;
+	wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+	wr32(rd, 4, 64); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+	r->ool[0].type = 1; r->ool[0].off = 28; r->ool[0].size = 0; r->ool[0].data = NULL; r->nool = 1;
+	rd[28 + 11] = 1;				/* an out-of-line descriptor of no bytes: the value is in the buffer of the caller */
+	wr32(rd, 52, 0);				/* the return code */
+	{ uint64_t l64 = len; memcpy(rd + 56, &l64, 8); }	/* bufsize: the length of the value */
+	TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
+	m->reply.port->qn++; kq_post(m->reply.port);
+	wakeup(m->reply.port);
+}
 
 /* IOSurfaceRoot user client: the request of io_connect_method as MIG packs it (iosurface.c does the work) */
 static void
@@ -2972,15 +3086,28 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		kp_unref(np);
 		return;
 	}
+	case 2888: {					/* io_registry_entry_get_properties_bin_buf(entry, buf, *bufsize, *properties): all the properties as one dictionary, like 2889 */
+		uint8_t *all;
+		size_t len;
+		uint64_t ubuf, usize;
+
+		if (node < 0 || m->size < 48) break;
+		ubuf = rd64(m->data, 32); usize = rd64(m->data, 40);
+		all = malloc(2048, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+		len = io_properties_bin(node, all);
+		if (len > usize || ubuf == 0)
+			mig_reply(t, m, id, (int)0xe00002bc /* kIOReturnNoSpace */, NULL, NULL, 0, NULL, 0);
+		else
+			io_reply_in_buffer(t, m, id, all, len, ubuf);
+		free(all, M_DARWIN_IPC);
+		return;
+	}
 	case 2889: {					/* io_registry_entry_get_property_bin_buf(entry, plane, name, options, buf, *bufsize, *properties): the serialized value is written to buf (or the reply says it does not fit) */
 		uint8_t val[512];
 		char key[128];
 		size_t len;
 		uint32_t at, cnt, bsz_off;
 		uint64_t ubuf, usize;
-		struct kmsg *r;
-		uint8_t *rd;
-		int error;
 
 		if (node < 0 || m->size < 56) break;
 		at = 32; cnt = rd32(m->data, at + 4); at += 8 + roundup2(cnt, 4);		/* the plane */
@@ -2997,21 +3124,7 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 			printf("darwinator: IOKit: property \"%s\" of %s: %s (%zu bytes, buffer %lu)\n", key, io_nodes[node].name, len ? "known" : "not found", len, (u_long)usize);
 		if (len == 0) { mig_reply(t, m, id, (int)0xe00002f0 /* kIOReturnNotFound */, NULL, NULL, 0, NULL, 0); return; }
 		if (len > usize || ubuf == 0) { mig_reply(t, m, id, (int)0xe00002bc /* kIOReturnNoSpace */, NULL, NULL, 0, NULL, 0); return; }
-		error = t->p == curproc ? copyout(val, (void *)(uintptr_t)ubuf, len) : (proc_writemem(curthread, t->p, (vm_offset_t)ubuf, val, len) == (ssize_t)len ? 0 : EFAULT);
-		if (error != 0) { mig_reply(t, m, id, (int)0xe00002c2 /* kIOReturnBadArgument */, NULL, NULL, 0, NULL, 0); return; }
-		if (m->reply.port == NULL || m->reply.port->dead) return;
-		r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
-		r->data = rd = malloc(72, M_DARWIN_IPC, M_WAITOK | M_ZERO);
-		r->size = 64;
-		wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
-		wr32(rd, 4, 64); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
-		r->ool[0].type = 1; r->ool[0].off = 28; r->ool[0].size = 0; r->ool[0].data = NULL; r->nool = 1;
-		rd[28 + 11] = 1;				/* an out-of-line descriptor of no bytes: the value is in the buffer of the caller */
-		wr32(rd, 52, 0);				/* the return code */
-		{ uint64_t l64 = len; memcpy(rd + 56, &l64, 8); }	/* bufsize: the length of the value */
-		TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
-		m->reply.port->qn++; kq_post(m->reply.port);
-		wakeup(m->reply.port);
+		io_reply_in_buffer(t, m, id, val, len, ubuf);
 		return;
 	}
 	case 2832: case 2890:				/* io_service_wait_quiet(service, wait_time): nothing is busy */
