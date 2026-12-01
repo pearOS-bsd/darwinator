@@ -196,6 +196,7 @@ kp_new(int kind)
 }
 
 static void kmsg_free(struct kmsg *m);
+static void kmsg_discard(struct kmsg *m);
 static void kq_post(struct kport *p);
 static void kq_post_set(struct kport *set);
 static void set_leave(struct kport *p);
@@ -211,7 +212,7 @@ kp_unref(struct kport *p)
 	if (p->ns_port != NULL) { struct kport *n = p->ns_port; p->ns_port = NULL; kp_unref(n); }
 	while ((m = TAILQ_FIRST(&p->q)) != NULL) {
 		TAILQ_REMOVE(&p->q, m, link);
-		kmsg_free(m);
+		kmsg_discard(m);
 	}
 	if (p->fp != NULL)
 		(void)fdrop(p->fp, curthread);
@@ -247,6 +248,20 @@ kmsg_free(struct kmsg *m)
 	}
 	free(m->data, M_DARWIN_IPC);
 	free(m, M_DARWIN_IPC);
+}
+
+static void sonce_destroyed(struct kport *p, int n);
+
+/*
+ * A message that was queued on a port and is thrown away unread (the port died): XNU destroys the rights it carries, and a send-once reply right that is destroyed tells its port
+ * (MACH_NOTIFY_SEND_ONCE), so that a sender waiting for the answer gets an error instead of waiting for ever (tests/c/portdie.c; a request to a daemon that was being replaced).
+ */
+static void
+kmsg_discard(struct kmsg *m)
+{
+	if (m->reply.port != NULL && (m->reply.disp == MM_MOVE_SEND_ONCE || m->reply.disp == MM_MAKE_SEND_ONCE))
+		sonce_destroyed(m->reply.port, 1);
+	kmsg_free(m);
 }
 
 static struct ktask *
@@ -376,7 +391,7 @@ port_die(struct kport *p)
 	wakeup(p);
 	while ((m = TAILQ_FIRST(&p->q)) != NULL) {
 		TAILQ_REMOVE(&p->q, m, link);
-		kmsg_free(m);
+		kmsg_discard(m);
 	}
 	p->qn = 0;
 	wakeup(p);
