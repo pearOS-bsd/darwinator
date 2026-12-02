@@ -833,6 +833,23 @@ darwin_vm_purgable_control(struct thread *td, struct darwin_args *uap)
 }
 static int darwin_self_task(struct thread *td, struct darwin_args *uap __unused) { return (self_port(td, NAME_TASK_SELF)); }
 static int darwin_self_host(struct thread *td, struct darwin_args *uap __unused) { return (self_port(td, NAME_HOST_SELF)); }
+/* The thread id behind a thread port name of the calling task (mach_thread_self, the name libpthread keeps in the thread's TSD and gives to __pthread_kill), or -1.
+ * Apple's abort() ends with pthread_kill(pthread_self(), SIGABRT) = __pthread_kill(name, SIGABRT): taking the name for a thread id made it fail with ESRCH, abort() went on
+ * to its trap instruction and every abort of a Mach program (an assertion, an uncaught exception, HIToolbox's "is damaged ... Aborting") ended as "died of signal 4". */
+long
+darwin_thread_port_tid(struct thread *td, uint32_t name)
+{
+	struct ktask *t;
+	struct kent *e;
+	long tid = -1;
+
+	sx_xlock(&km_sx);
+	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, name)) != NULL && e->port->kind == KP_THREAD && e->port->kp == td->td_proc)
+		tid = e->port->kpid != 0 ? (long)e->port->kpid : (long)td->td_tid;
+	sx_xunlock(&km_sx);
+	return (tid);
+}
+
 /* thread_self_trap: every thread has a name of its own (libdispatch and libpthread take the name as the id of the thread: with one name for all, dispatch_sync took the owner of a queue for itself) */
 static int
 darwin_self_thread(struct thread *td, struct darwin_args *uap __unused)

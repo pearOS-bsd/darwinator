@@ -480,7 +480,10 @@ static int
 darwin_pthread_kill(struct thread *td, struct darwin_args *uap)	/* the "thread port" is the thread id here (thread_selfid) */
 {
 	struct thr_kill_args a = { .id = (long)uap->a[0], .sig = (int)uap->a[1] };
+	long tid = darwin_thread_port_tid(td, (uint32_t)uap->a[0]);		/* libpthread passes the thread's port name (mach_thread_self), thread_selfid's id also works */
 
+	if (tid >= 0)
+		a.id = tid;
 	return (sys_thr_kill(td, &a));
 }
 
