@@ -648,11 +648,15 @@ nowant:
 		error = tsleep(t, PCATCH, "wqpark", (t - w->thr) >= 2 ? hz : WQ_POLL * (1 + MIN(quiet / 100, 9)));	/* the poll backs off while nothing comes (up to 20 ms): launchservicesd has 16 workloops and two threads that looked at all of them 500 times a second used 1.5 CPUs */
 		if (error == EINTR || error == ERESTART) {
 			/* A parked thread never goes back to user space for a signal or a stop: libpthread takes a return from workq_kernreturn as a fault (ud2 in start_wqthread, "died of signal 4":
-			 * the Dock at some boots).  It goes on parking; only the end of the process takes it out. */
+			 * the Dock at some boots).  It goes on parking; only the end of the process takes it out.  The end of the process includes a SIGKILL that is pending for it: kill(2) does not
+			 * set P_WKILLED (only killproc() does), the signal ends the process when a thread that it picked returns to user space, and FreeBSD picks the oldest thread that is left,
+			 * which is a parked thread of the pool once the main thread has gone (dispatch_main).  Without this the thread went round the loop with tsleep giving ERESTART at once
+			 * (the signal stays pending), at 50 to 100 % CPU, and the process could never be killed: every killed Mach daemon of the session ended so (load 45, 6 FPS). */
 			bool leaving;
 
+			leaving = curproc_sigkilled();
 			PROC_LOCK(td->td_proc);
-			leaving = (td->td_proc->p_flag & (P_WEXIT | P_SINGLE_EXIT | P_WKILLED)) != 0;
+			leaving = leaving || (td->td_proc->p_flag & (P_WEXIT | P_SINGLE_EXIT | P_WKILLED)) != 0;
 			/* a stop (single threading for exec or fork, SIGSTOP, a debugger): suspend here, as at the user boundary.  thread_suspend_check wants the process lock
 			 * (without it the kernel panicked: page fault in __mtx_unlock_sleep) */
 			if (!leaving)
