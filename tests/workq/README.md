@@ -16,3 +16,7 @@ Prints `sigkill: ok` and exits 0 (six processes, every second one stopped before
 
 `../c/wqkill.c`: the same with raw Darwin system calls only (`bsdthread_register`, `workq_kernreturn`, `bsdthread_terminate`): no Apple file is needed, so `tests/run.sh` (CI) runs it; x86-64 only. 6 of 6 rounds fail without the fix and pass with it.
 
+
+Evidence (Apple open source, bsd/pthread/pthread_workqueue.c, read 2026-12-02): `workq_unpark_continue` ends a parked thread whose wait was interrupted (`THREAD_INTERRUPTED`: it is marked `UT_WORKQ_DYING` and goes to `workq_unpark_for_death_and_unlock`), so on the Mac no signal makes a parked thread run user code, and a SIGKILL ends the process. darwinator keeps its threads on a signal that does not end the process (libpthread keeps every thread in its list and the memory of a thread that ended is reused), and leaves the park only for the end of the process.
+
+Roll-out of the fix to a VM that already has the wedged processes: they sit inside the module, so `kldunload` fails and only a reboot ends them. Install the fixed module and reboot: `scp darwinator.ko root@VM:/boot/modules/darwinator.ko; ssh root@VM 'sync; reboot'` (the module is built against the sources of the running release: `make SYSDIR=/usr/src/sys`, as `iso/build.sh` does). Check afterwards: `top -H` shows no thread of a Mach daemon above a few percent, and after `pkill -9` of a daemon `ps -ax` no longer lists it.

@@ -651,7 +651,8 @@ nowant:
 			 * the Dock at some boots).  It goes on parking; only the end of the process takes it out.  The end of the process includes a SIGKILL that is pending for it: kill(2) does not
 			 * set P_WKILLED (only killproc() does), the signal ends the process when a thread that it picked returns to user space, and FreeBSD picks the oldest thread that is left,
 			 * which is a parked thread of the pool once the main thread has gone (dispatch_main).  Without this the thread went round the loop with tsleep giving ERESTART at once
-			 * (the signal stays pending), at 50 to 100 % CPU, and the process could never be killed: every killed Mach daemon of the session ended so (load 45, 6 FPS). */
+			 * (the signal stays pending), at 50 to 100 % CPU, and the process could never be killed: every killed Mach daemon of the session ended so (load 45, 6 FPS).  XNU (workq_unpark_continue, Apple open source) ends a parked thread whose wait is interrupted (THREAD_INTERRUPTED: UT_WORKQ_DYING, workq_unpark_for_death_and_unlock) and
+			 * never lets it return to user space; here only the end of the process takes a thread out. */
 			bool leaving;
 
 			leaving = curproc_sigkilled();
