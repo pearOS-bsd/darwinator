@@ -47,6 +47,13 @@ if sh tests/build-c.sh $T/spawn "" tests/c/spawn.c; then
 	[ $st -eq 0 ] && echo "ok   spawn (posix_spawn)" || { echo "FAIL spawn: $st failure(s)"; fail=1; }
 else echo "FAIL building spawn"; fail=1; fi
 
+# a process with parked threads of the workqueue pool is ended by SIGKILL (a parked thread that took the signal spun in the kernel for ever; x86-64 only)
+if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
+	out="$($T/wqkill 2>&1)"; st=$?
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   wqkill (SIGKILL of a process with parked workqueue threads)" || { echo "FAIL wqkill: $st failure(s)"; fail=1; }
+else echo "FAIL building wqkill"; fail=1; fi
+
 # getrlimit / sysconf / fopen through the Mac's libc (needs the dyld of a Mac and its cache; skipped without them)
 if [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
 	sysctl kern.darwinator.dyld=1 >/dev/null
