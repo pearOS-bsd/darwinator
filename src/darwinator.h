@@ -31,7 +31,7 @@ void darwin_wq_exit(struct proc *p);
 int darwin_workq_open(struct thread *, struct darwin_args *);
 int darwin_workq_kernreturn(struct thread *, struct darwin_args *);
 int darwin_pth_info(struct proc *p, uint64_t *wqstart, uint64_t *pthsize);
-int darwin_wq_kq_ids(struct proc *p, int64_t *ids, int max);
+int darwin_wq_kq_ids(struct thread *td, int64_t *ids, int max, uint32_t *cursor, bool all);
 long darwin_thread_port_tid(struct thread *td, uint32_t name);
 int darwin_wq_kevent(struct thread *td, int64_t kqid, uint64_t in, int nin, uint64_t out, int nout, uint64_t dout, uint64_t *davail, int *count);
 void darwin_wq_note(struct thread *td);

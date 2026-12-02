@@ -15,6 +15,8 @@
 #include <sys/dirent.h>
 #include <sys/unistd.h>
 #include <sys/event.h>
+#include <sys/selinfo.h>
+#include <sys/eventvar.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/sysctl.h>
@@ -620,56 +622,145 @@ darwin_kevent64(struct thread *td, struct darwin_args *uap)
 
 /* kevent_qos(fd, changelist, nchanges, eventlist, nevents, data_out, data_available, flags) and kevent_id(id, ... same): the events are 72 bytes; fd -1 and the ids of workloops are
  * kqueues of the process that are made when first used (a descriptor that the program does not know of).  There is no timeout: KEVENT_FLAG_IMMEDIATE (1) asks not to wait. */
-static struct { struct proc *p; pid_t pid; int64_t id; int fd; } kq_tab[1024];
-static int kq_hi;			/* the slots in use are all below this: the scans stop there (a thread of the pool looks at them at every wake-up) */
+/*
+ * The kqueues of a process, by id (-1: the one of the workqueue; any other number: the address of a workloop that libdispatch made).  Each process has its own table without a limit: it was one table
+ * of 1024 slots for the whole system, and a session of the desktop (every app and daemon makes a kqueue for each workloop that it ever used, CoreImage and AppKit make many) filled it up: kevent_id
+ * then failed with EMFILE and libdispatch aborted ("Unexpected error from kevent", errno 24: the Cocoa Finder died of SIGILL at _dispatch_kq_poll once in half an hour).  The kqueue of an id is made
+ * once: a thread that finds another one making it waits for it (it was made after the lock was dropped, so two threads that used a new id at the same time each made one, the second replaced the
+ * first, and the knotes of the first went into a kqueue that nobody knew any more: a source that stood for one of them never fired).
+ */
+struct kqent {
+	LIST_ENTRY(kqent) link;
+	int64_t	id;
+	int	fd;		/* -1: being made by a thread */
+	int	use;		/* the threads in a call that uses fd, and those that wait for it to be made */
+	bool	dead;		/* making it failed: left the table, freed by the last that waits */
+};
+#define	KQ_BUCKETS	64
+struct kqproc {
+	LIST_ENTRY(kqproc) link;
+	struct proc *p;
+	pid_t	pid;
+	int	n;
+	LIST_HEAD(, kqent) b[KQ_BUCKETS];
+};
+static LIST_HEAD(, kqproc) kq_procs = LIST_HEAD_INITIALIZER(kq_procs);
 static struct mtx kq_mtx;
 MTX_SYSINIT(darwin_kq, &kq_mtx, "darwin kq", MTX_DEF);
+static MALLOC_DEFINE(M_DARWIN_KQ, "darwin_kq", "darwinator kqueues of workloops");
 
+static struct kqproc *
+kqp_find(struct proc *p, bool create)
+{
+	struct kqproc *kp;
+	int i;
+
+	LIST_FOREACH(kp, &kq_procs, link)
+		if (kp->p == p && kp->pid == p->p_pid)
+			return (kp);
+	if (!create)
+		return (NULL);
+	if ((kp = malloc(sizeof(*kp), M_DARWIN_KQ, M_NOWAIT | M_ZERO)) == NULL)
+		return (NULL);
+	kp->p = p; kp->pid = p->p_pid;
+	for (i = 0; i < KQ_BUCKETS; i++)
+		LIST_INIT(&kp->b[i]);
+	LIST_INSERT_HEAD(&kq_procs, kp, link);
+	return (kp);
+}
+
+static struct kqent *
+kqe_find(struct kqproc *kp, int64_t id)
+{
+	struct kqent *e;
+
+	LIST_FOREACH(e, &kp->b[((uint64_t)id >> 4) % KQ_BUCKETS], link)
+		if (e->id == id)
+			return (e);
+	return (NULL);
+}
+
+/* the kqueue of the id, made when it is first used; with the call that uses fd counted in e->use (kq_done ends it).  ENOMEM is what libdispatch retries. */
 static int
-kq_for(struct thread *td, int64_t id, int *fdp)
+kq_for(struct thread *td, int64_t id, struct kqent **ep)
 {
 	struct proc *p = td->td_proc;
-	int i, free_i = -1, error;
+	struct kqproc *kp;
+	struct kqent *e;
 	struct kqueue_args ka;
+	int error;
 
 	mtx_lock(&kq_mtx);
-	for (i = 0; i < kq_hi; i++) {
-		if (kq_tab[i].p == p && kq_tab[i].pid == p->p_pid && kq_tab[i].id == id) {
-			*fdp = kq_tab[i].fd;
+	for (;;) {
+		if ((kp = kqp_find(p, true)) == NULL) {
+			mtx_unlock(&kq_mtx);
+			return (ENOMEM);
+		}
+		if ((e = kqe_find(kp, id)) == NULL)
+			break;
+		e->use++;
+		if (e->fd >= 0) {
+			*ep = e;
 			mtx_unlock(&kq_mtx);
 			return (0);
 		}
-		if (kq_tab[i].p == NULL && free_i < 0)
-			free_i = i;
+		(void)msleep(e, &kq_mtx, 0, "darwkq", 0);		/* another thread is making it */
+		e->use--;
+		if (e->dead && e->use == 0)
+			free(e, M_DARWIN_KQ);
 	}
-	if (free_i < 0 && kq_hi < (int)nitems(kq_tab))
-		free_i = kq_hi;
+	if ((e = malloc(sizeof(*e), M_DARWIN_KQ, M_NOWAIT | M_ZERO)) == NULL) {
+		mtx_unlock(&kq_mtx);
+		return (ENOMEM);
+	}
+	e->id = id; e->fd = -1;
+	LIST_INSERT_HEAD(&kp->b[((uint64_t)id >> 4) % KQ_BUCKETS], e, link);
+	kp->n++;
 	mtx_unlock(&kq_mtx);
-	if (free_i < 0)
-		return (EMFILE);
-	if ((error = sys_kqueue(td, &ka)) != 0)
-		return (error);
+	error = sys_kqueue(td, &ka);
 	mtx_lock(&kq_mtx);
-	kq_tab[free_i].p = p; kq_tab[free_i].pid = p->p_pid; kq_tab[free_i].id = id; kq_tab[free_i].fd = td->td_retval[0];
-	if (free_i >= kq_hi)
-		kq_hi = free_i + 1;
-	*fdp = td->td_retval[0];
+	if (error == 0) {
+		e->fd = td->td_retval[0];
+		e->use++;
+		*ep = e;
+	} else {
+		LIST_REMOVE(e, link);
+		kp->n--;
+		e->dead = true;
+	}
+	wakeup(e);
+	if (error != 0 && e->use == 0)
+		free(e, M_DARWIN_KQ);
 	mtx_unlock(&kq_mtx);
-	return (0);
+	return (error);
 }
 
-/* the process is gone: its kqueues (closed by the exit) are forgotten; without this the 64 slots fill up after 64 processes and kevent_qos fails with EMFILE */
+static void
+kq_done(struct kqent *e)
+{
+	mtx_lock(&kq_mtx);
+	e->use--;
+	mtx_unlock(&kq_mtx);
+}
+
+/* the process is gone: its kqueues (closed by the exit) are forgotten */
 void
 darwin_kq_exit(struct proc *p)
 {
+	struct kqproc *kp;
+	struct kqent *e;
 	int i;
 
 	mtx_lock(&kq_mtx);
-	for (i = 0; i < kq_hi; i++)
-		if (kq_tab[i].p == p)
-			memset(&kq_tab[i], 0, sizeof(kq_tab[i]));
-	while (kq_hi > 0 && kq_tab[kq_hi - 1].p == NULL)
-		kq_hi--;
+	if ((kp = kqp_find(p, false)) != NULL) {
+		LIST_REMOVE(kp, link);
+		for (i = 0; i < KQ_BUCKETS; i++)
+			while ((e = LIST_FIRST(&kp->b[i])) != NULL) {
+				LIST_REMOVE(e, link);
+				free(e, M_DARWIN_KQ);
+			}
+		free(kp, M_DARWIN_KQ);
+	}
 	mtx_unlock(&kq_mtx);
 }
 
@@ -677,6 +768,7 @@ static int
 darwin_kevent_qos_common(struct thread *td, struct darwin_args *uap, bool byid)
 {
 	int fd = byid ? 0 : (int)uap->a[0], error;
+	struct kqent *ke = NULL;
 	uint32_t flags = (uint32_t)uap->a[7];
 	struct timespec zero = { 0, 0 };
 	struct dkev_arg a = { .in = (char *)uap->a[1], .out = (char *)uap->a[3], .size = 72 };
@@ -699,8 +791,12 @@ darwin_kevent_qos_common(struct thread *td, struct darwin_args *uap, bool byid)
 		}
 	}
 	if (byid || fd == -1) {
-		if ((error = kq_for(td, byid ? (int64_t)uap->a[0] : -1, &fd)) != 0)
+		if ((error = kq_for(td, byid ? (int64_t)uap->a[0] : -1, &ke)) != 0) {
+			if (error != ENOMEM || darwin_debug >= 1)
+				printf("darwinator: %s[%d]: kevent_%s: no kqueue for the id %#lx: %d\n", td->td_proc->p_comm, td->td_proc->p_pid, byid ? "id" : "qos", (u_long)uap->a[0], error);
 			return (error);
+		}
+		fd = ke->fd;
 	}
 	if (uap->a[5] != 0 && uap->a[6] != 0 && copyin((void *)uap->a[6], &davail0, sizeof(davail0)) == 0) {
 		a.dout = uap->a[5]; a.davail = davail0;
@@ -711,6 +807,8 @@ darwin_kevent_qos_common(struct thread *td, struct darwin_args *uap, bool byid)
 	if (a.errors_only)
 		nev = MAX(nev, (int)uap->a[2]);		/* room for a receipt of each change; the calls that bring only errors do not wait */
 	error = kern_kevent(td, fd, (int)uap->a[2], nev, &ops, (flags & 1) || a.errors_only ? &zero : NULL);
+	if (ke != NULL)
+		kq_done(ke);
 	if (error == 0 && a.errors_only)
 		td->td_retval[0] = a.nout;
 	if (a.dout != 0 && a.davail != davail0)
@@ -729,28 +827,70 @@ darwin_wq_kevent(struct thread *td, int64_t kqid, uint64_t in, int nin, uint64_t
 	struct timespec zero = { 0, 0 };
 	struct dkev_arg a = { .in = (char *)in, .out = (char *)out, .size = 72, .dout = dout, .davail = *davail };
 	struct kevent_copyops ops = { .arg = &a, .k_copyout = darwin_kev_copyout, .k_copyin = darwin_kev_copyin, .kevent_size = sizeof(struct kevent) };
-	int fd, error;
+	struct kqent *ke;
+	int error;
 
 	*count = 0;
-	if ((error = kq_for(td, kqid, &fd)) != 0)
+	if ((error = kq_for(td, kqid, &ke)) != 0)
 		return (error);
-	error = kern_kevent(td, fd, nin, nout, &ops, &zero);
+	error = kern_kevent(td, ke->fd, nin, nout, &ops, &zero);
+	kq_done(ke);
 	if (error == 0)
 		*count = td->td_retval[0];
 	*davail = a.davail;
 	return (error);
 }
 
-/* the ids of the workloops (kqueues made with kevent_id) of the process, for the threads of the pool that look for events */
+/* The ids of the workloops (kqueues made with kevent_id) of the process that have events now, for the threads of the pool that look for them: up to max, starting after *cursor (so that a
+ * process with more than max of them gets all looked at in turn).  Without all, a kqueue with no event pending (the count that its lock protects, read here without it: a change that
+ * comes just now is seen by the next look, the threads of the pool poll) is passed over: a process has hundreds of workloops (the Finder, NotificationCenter, ControlCenter) and
+ * the threads looked at all of them every few milliseconds.  The caller asks for all of them now and then. */
 int
-darwin_wq_kq_ids(struct proc *p, int64_t *ids, int max)
+darwin_wq_kq_ids(struct thread *td, int64_t *ids, int max, uint32_t *cursor, bool all)
 {
+	struct kqproc *kp;
+	struct kqent *e;
 	int i, n = 0;
+	uint32_t pos = 0, start = *cursor;
 
 	mtx_lock(&kq_mtx);
-	for (i = 0; i < kq_hi && n < max; i++)
-		if (kq_tab[i].p == p && kq_tab[i].pid == p->p_pid && kq_tab[i].id != -1)
-			ids[n++] = kq_tab[i].id;
+	if ((kp = kqp_find(td->td_proc, false)) == NULL) {
+		mtx_unlock(&kq_mtx);
+		return (0);
+	}
+	/* two passes over the table: the entries from the cursor on, then the ones before it */
+	for (i = 0; i < 2 && n < max; i++) {
+		int b;
+
+		pos = 0;
+		for (b = 0; b < KQ_BUCKETS && n < max; b++)
+			LIST_FOREACH(e, &kp->b[b], link) {
+				bool in_range = i == 0 ? pos >= start : pos < start;
+
+				pos++;
+				if (!in_range || e->fd < 0 || e->id == -1)
+					continue;
+				if (!all) {
+					struct file *fp;
+
+					if (fget_unlocked(td, e->fd, &cap_no_rights, &fp) != 0)
+						continue;
+					if (fp->f_type == DTYPE_KQUEUE && ((struct kqueue *)fp->f_data)->kq_count == 0) {
+						fdrop(fp, td);
+						continue;
+					}
+					fdrop(fp, td);
+				}
+				if (n < max) {
+					ids[n++] = e->id;
+					*cursor = pos;
+				}
+				if (n >= max)
+					break;
+			}
+	}
+	if (n < max)
+		*cursor = 0;
 	mtx_unlock(&kq_mtx);
 	return (n);
 }

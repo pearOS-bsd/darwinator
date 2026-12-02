@@ -54,6 +54,13 @@ if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
 	[ $st -eq 0 ] && echo "ok   wqkill (SIGKILL of a process with parked workqueue threads)" || { echo "FAIL wqkill: $st failure(s)"; fail=1; }
 else echo "FAIL building wqkill"; fail=1; fi
 
+# the kqueues of workloops (kevent_id): one process with more than 1024 of them, the same new workloop used by four threads at once, and the events of the 200th workloop reaching a thread of the pool (x86-64 only)
+if sh tests/build-c.sh $T/kqid "" tests/c/kqid.c; then
+	out="$($T/kqid 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   kqid (kqueues of workloops)" || { echo "FAIL kqid: $st failure(s)"; fail=1; }
+else echo "FAIL building kqid"; fail=1; fi
+
 # getrlimit / sysconf / fopen through the Mac's libc (needs the dyld of a Mac and its cache; skipped without them)
 if [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
 	sysctl kern.darwinator.dyld=1 >/dev/null

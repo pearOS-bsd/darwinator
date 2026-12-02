@@ -437,6 +437,7 @@ wq_park_loop(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, i
 	uint64_t kevent_list, data_buf, davail, top;
 	int64_t ids[WQ_NREQ], first_kq;
 	int count, error, n, k, quiet = 0;
+	uint32_t kqcursor = 0;
 	uint64_t wqstart;
 	const uint32_t base_flags = WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | WQ_FLAG_THREAD_REUSE | WQ_FLAG_THREAD_TSD_BASE_SET | WQ_FLAG_THREAD_KEVENT | 5;
 
@@ -557,7 +558,7 @@ nowant:
 		}
 		mtx_unlock(&wq_mtx);
 		/* events of the workloops: the thread works for the first that has some (and nobody else works for) */
-		n = darwin_wq_kq_ids(td->td_proc, ids, WQ_NREQ);
+		n = darwin_wq_kq_ids(td, ids, WQ_NREQ, &kqcursor, (quiet % 32) == 31);	/* the ones with an event pending; every 32nd look at all of them (a pending count that is read without the lock is a hint) */
 		for (k = 0; k < n; k++) {
 			bool got;
 
