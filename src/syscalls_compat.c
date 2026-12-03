@@ -529,6 +529,35 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 			(void)copyout(&all, (void *)(uintptr_t)a.out, sizeof(all));
 		}
 	}
+	if ((long)uap->a[1] == 5 || (long)uap->a[1] == 6) {
+		/* Sandbox extensions (libsystem_sandbox: sandbox_extension_issue_file / _consume, decompiled from macOS 26.7.2): the kernel's Seatbelt policy hands out a token for a file and takes it
+		 * back.  Issue (5): args {u64 class (char *), type, path (char *), flags, buffer (0x3ff0 bytes, receives the token string), ...}; consume (6): {token (char *), length, u64 *handle}.
+		 * With no policy the call succeeded and left the buffer empty: pboard then stored an empty token, CoreFoundation's CFPasteboardConsumeSandboxExtensionData passed NULL
+		 * (CFDataGetBytePtr of an empty data) to sandbox_extension_consume, which crashed in strcmp: every read of a file URL from the drag pasteboard killed the Finder.  The token
+		 * here is a plain string that names the class and the path (not secret: nothing is enforced); consume gives a handle. */
+		static volatile u_long ext_handle;
+		uint64_t a[7];
+
+		memset(pol, 0, sizeof(pol));
+		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "Sandbox") == 0 && copyin((void *)uap->a[2], a, (long)uap->a[1] == 5 ? sizeof(a) : 3 * sizeof(a[0])) == 0) {
+			if ((long)uap->a[1] == 5 && a[4] != 0) {
+				char cls[96], path[512], tok[640];
+				size_t n;
+
+				memset(cls, 0, sizeof(cls)); memset(path, 0, sizeof(path));
+				if (a[0] != 0) (void)copyinstr((void *)(uintptr_t)a[0], cls, sizeof(cls), NULL);
+				if (a[2] != 0) (void)copyinstr((void *)(uintptr_t)a[2], path, sizeof(path), NULL);
+				n = snprintf(tok, sizeof(tok), "pearos-ext;%s;%s", cls, path) + 1;
+				if (n > sizeof(tok)) n = sizeof(tok);
+				tok[sizeof(tok) - 1] = '\0';
+				(void)copyout(tok, (void *)(uintptr_t)a[4], n);
+			} else if ((long)uap->a[1] == 6 && a[2] != 0) {
+				uint64_t h = (uint64_t)atomic_fetchadd_long(&ext_handle, 1) + 1;
+
+				(void)copyout(&h, (void *)(uintptr_t)a[2], sizeof(h));
+			}
+		}
+	}
 	td->td_retval[0] = 0;
 	return (0);
 }
