@@ -156,17 +156,24 @@ struct kmsg {
 };
 
 struct kent { bool used, recv; int send, sonce; uint32_t name; struct kport *port; };
-#define	KE_N	1024
+/* the names of a task: chunks of KC_SZ entries that are made when the names run out and never move (a pointer to an entry stays good while others are added).  A fixed table of 1024 names
+ * made every receive after the 1024th right fail: carender-stub (one port per CAContext, per fence, per image) could not take the memory entries of a commit after about nine
+ * menu openings of the Finder, the rows of the menu came without their text.  XNU has no such limit. */
+#define	KC_SZ	1024
+#define	KC_N	256
 #define	KT_N	256
 struct ktask {
 	bool		used;
 	struct proc	*p;
 	pid_t		pid;
 	uint32_t	next;
-	struct kent	e[KE_N];
+	struct kent	*ch[KC_N];
+	uint32_t	nch;
 	struct kport	*special[8];
 	struct kport	*reg[3];
 };
+#define	KE_CNT(t)	((t)->nch * KC_SZ)
+#define	KENT(t, i)	(&(t)->ch[(i) / KC_SZ][(i) % KC_SZ])
 static struct ktask *kt_tab[KT_N];
 static int thsusp[256];			/* a thread that suspended itself (thread_suspend on its own port) sleeps while its slot (tid & 255) is set */
 static uint32_t rd32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return (v); }
@@ -280,8 +287,11 @@ kt_get(struct proc *p, bool create)
 	if (!create || freei < 0)
 		return (NULL);
 	if (kt_tab[freei] == NULL)
-		kt_tab[freei] = malloc(sizeof(**kt_tab), M_DARWIN_IPC, M_WAITOK);
+		kt_tab[freei] = malloc(sizeof(**kt_tab), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 	t = kt_tab[freei];
+	for (i = 0; i < KC_N; i++)
+		if (t->ch[i] != NULL)
+			free(t->ch[i], M_DARWIN_IPC);
 	memset(t, 0, sizeof(*t));
 	t->used = true; t->p = p; t->pid = p->p_pid; t->next = 0x10;
 	return (t);
@@ -292,9 +302,9 @@ ent_by_name(struct ktask *t, uint32_t name)
 {
 	int i;
 
-	for (i = 0; i < KE_N; i++)
-		if (t->e[i].used && t->e[i].name == name)
-			return (&t->e[i]);
+	for (i = 0; i < KE_CNT(t); i++)
+		if (KENT(t, i)->used && KENT(t, i)->name == name)
+			return (KENT(t, i));
 	return (NULL);
 }
 
@@ -303,9 +313,9 @@ ent_by_port(struct ktask *t, struct kport *p)
 {
 	int i;
 
-	for (i = 0; i < KE_N; i++)
-		if (t->e[i].used && t->e[i].port == p)
-			return (&t->e[i]);
+	for (i = 0; i < KE_CNT(t); i++)
+		if (KENT(t, i)->used && KENT(t, i)->port == p)
+			return (KENT(t, i));
 	return (NULL);
 }
 
@@ -317,11 +327,15 @@ ent_add(struct ktask *t, struct kport *p, int right_kind)
 	int i;
 
 	if (e == NULL) {
-		for (i = 0; i < KE_N && t->e[i].used; i++)
+		for (i = 0; i < KE_CNT(t) && KENT(t, i)->used; i++)
 			;
-		if (i == KE_N)
-			return (NULL);
-		e = &t->e[i];
+		if (i == KE_CNT(t)) {
+			if (t->nch == KC_N)
+				return (NULL);
+			t->ch[t->nch] = malloc(KC_SZ * sizeof(struct kent), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			t->nch++;
+		}
+		e = KENT(t, i);
 		memset(e, 0, sizeof(*e));
 		e->used = true; e->port = p; p->refs++;
 		e->name = (t->next++ << 8) | 3;
@@ -861,8 +875,8 @@ darwin_self_thread(struct thread *td, struct darwin_args *uap __unused)
 
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL) {
-		for (i = 0; i < KE_N; i++)
-			if (t->e[i].used && t->e[i].port->kind == KP_THREAD && t->e[i].port->kpid == (pid_t)td->td_tid && t->e[i].port->kp == td->td_proc) { e = &t->e[i]; break; }
+		for (i = 0; i < KE_CNT(t); i++)
+			if (KENT(t, i)->used && KENT(t, i)->port->kind == KP_THREAD && KENT(t, i)->port->kpid == (pid_t)td->td_tid && KENT(t, i)->port->kp == td->td_proc) { e = KENT(t, i); break; }
 		if (e == NULL) {
 			struct kport *th = kp_new(KP_THREAD);
 
@@ -1645,8 +1659,8 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 			int k;
 
 			src = NULL;
-			for (k = 0; k < KE_N; k++)
-				if (t->e[k].used && pset_has(t->e[k].port, rp) && !TAILQ_EMPTY(&t->e[k].port->q)) { src = t->e[k].port; rname = t->e[k].name; break; }
+			for (k = 0; k < KE_CNT(t); k++)
+				if (KENT(t, k)->used && pset_has(KENT(t, k)->port, rp) && !TAILQ_EMPTY(&KENT(t, k)->port->q)) { src = KENT(t, k)->port; rname = KENT(t, k)->name; break; }
 		}
 		if (src != NULL && (m = TAILQ_FIRST(&src->q)) != NULL) { srcp = src; break; }
 		m = NULL;
@@ -1967,9 +1981,9 @@ ns_sends(struct kport *p)
 	for (i = 0; i < KT_N; i++) {
 		if (kt_tab[i] == NULL || !kt_tab[i]->used)
 			continue;
-		for (j = 0; j < KE_N; j++)
-			if (kt_tab[i]->e[j].used && kt_tab[i]->e[j].port == p)
-				n += kt_tab[i]->e[j].send;
+		for (j = 0; j < KE_CNT(kt_tab[i]); j++)
+			if (KENT(kt_tab[i], j)->used && KENT(kt_tab[i], j)->port == p)
+				n += KENT(kt_tab[i], j)->send;
 	}
 	return (n);
 }
@@ -3741,10 +3755,10 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 
 			if (rp == NULL || rp->dead)
 				break;
-			nm = malloc(KE_N * 4, M_DARWIN_IPC, M_WAITOK | M_ZERO);
-			ty = malloc(KE_N * 4, M_DARWIN_IPC, M_WAITOK | M_ZERO);
-			for (i = 0; i < KE_N; i++)
-				if (t->e[i].used) { nm[n] = t->e[i].name; ty[n] = entry_type(&t->e[i]); n++; }
+			nm = malloc(KE_CNT(t) * 4 + 4, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			ty = malloc(KE_CNT(t) * 4 + 4, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			for (i = 0; i < KE_CNT(t); i++)
+				if (KENT(t, i)->used) { nm[n] = KENT(t, i)->name; ty[n] = entry_type(KENT(t, i)); n++; }
 			r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 			r->data = rd = malloc(76, M_DARWIN_IPC, M_WAITOK | M_ZERO);
 			r->size = 76;
@@ -3901,16 +3915,19 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 
 	sx_xlock(&km_sx);
 	if ((t = kt_get(p, false)) != NULL) {
-		for (i = 0; i < KE_N; i++)
-			if (t->e[i].used) {
-				if (t->e[i].sonce > 0) sonce_destroyed(t->e[i].port, t->e[i].sonce);
-				if (t->e[i].recv) port_die(t->e[i].port);
-				kp_unref(t->e[i].port);
-				t->e[i].used = false;
+		for (i = 0; i < KE_CNT(t); i++)
+			if (KENT(t, i)->used) {
+				if (KENT(t, i)->sonce > 0) sonce_destroyed(KENT(t, i)->port, KENT(t, i)->sonce);
+				if (KENT(t, i)->recv) port_die(KENT(t, i)->port);
+				kp_unref(KENT(t, i)->port);
+				KENT(t, i)->used = false;
 			}
 		for (i = 0; i < 8; i++) { kp_unref(t->special[i]); t->special[i] = NULL; }
 		for (i = 0; i < 3; i++) { kp_unref(t->reg[i]); t->reg[i] = NULL; }
 		t->used = false;
+		for (i = 0; i < KC_N; i++)
+			if (t->ch[i] != NULL) { free(t->ch[i], M_DARWIN_IPC); t->ch[i] = NULL; }
+		t->nch = 0;
 		ns_check();
 	}
 	sx_xunlock(&km_sx);
