@@ -577,6 +577,60 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 	return (0);
 }
 
+/* __iopolicysys(cmd, struct _iopol_param_t *) (322): getiopolicy_np / setiopolicy_np.  struct {int scope (0 process, 1 thread, 2 darwin background); int iotype; int policy}; cmd 2 (IOPOL_CMD_SET) sets, 1 (IOPOL_CMD_GET) gets.
+ * Foundation's NSFileCoordinator sets IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES (3) for the thread to OFF (1) around every coordinated access, reads it back and asserts that it got what it set
+ * (__NSSetThreadSpecificMaterializationState: "materializationOffState == IOPOL_MATERIALIZE_DATALESS_FILES_OFF", NSFileCoordinator.m:1002): the call was a no-op, a get returned the caller's
+ * own uninitialised struct, and every coordinated read (Quick Look reads its item that way) killed the Finder with SIGILL.  A small table keeps what was set, per thread (scope 1) or per process
+ * (scope 0), for every iotype; a get returns the thread's value, else the process's, else 0 (IOPOL_DEFAULT), as xnu does for a thread that never set one. */
+#define IOP_SLOTS 256
+static struct iop_slot { int pid; int tid; int scope; int iotype; int policy; } iop_tab[IOP_SLOTS];
+static struct mtx iop_mtx;
+MTX_SYSINIT(darwin_iop, &iop_mtx, "darwinator iopolicy", MTX_DEF);
+
+static struct iop_slot *
+iop_find(int pid, int tid, int scope, int iotype, int create)
+{
+	unsigned h = ((unsigned)(scope ? tid : pid) * 2654435761u + (unsigned)iotype) % IOP_SLOTS, i, n;
+	struct iop_slot *free_ = NULL;
+
+	for (n = 0; n < IOP_SLOTS; n++) {
+		struct iop_slot *e;
+
+		i = (h + n) % IOP_SLOTS; e = &iop_tab[i];
+		if (e->pid == 0) { if (free_ == NULL) free_ = e; break; }
+		if (e->pid == pid && e->scope == scope && e->iotype == iotype && (scope == 0 || e->tid == tid)) return (e);
+	}
+	if (!create) return (NULL);
+	if (free_ == NULL) free_ = &iop_tab[h];		/* full: the oldest neighbour is overwritten */
+	free_->pid = pid; free_->tid = tid; free_->scope = scope; free_->iotype = iotype; free_->policy = 0;
+	return (free_);
+}
+
+static int
+darwin_iopolicysys(struct thread *td, struct darwin_args *uap)
+{
+	struct { int scope; int iotype; int policy; } p;
+	struct iop_slot *e;
+	int error, pid = td->td_proc->p_pid, tid = td->td_tid;
+
+	td->td_retval[0] = 0;
+	if ((error = copyin((void *)uap->a[1], &p, sizeof(p))) != 0) return (error);
+	if (darwin_debug >= 1) printf("darwinator: %s[%d] tid %d: iopolicysys(cmd %ld, scope %d, iotype %d, policy %d)\n", td->td_proc->p_comm, pid, tid, (long)uap->a[0], p.scope, p.iotype, p.policy);
+	mtx_lock(&iop_mtx);
+	if ((int)uap->a[0] == 2) {		/* IOPOL_CMD_SET */
+		e = iop_find(pid, tid, p.scope == 1 ? 1 : 0, p.iotype, 1);
+		e->policy = p.policy;
+		mtx_unlock(&iop_mtx);
+		return (0);
+	}
+	if ((int)uap->a[0] != 1) { mtx_unlock(&iop_mtx); return (0); }
+	e = iop_find(pid, tid, 1, p.iotype, 0);			/* IOPOL_CMD_GET */
+	if (e == NULL) e = iop_find(pid, tid, 0, p.iotype, 0);
+	p.policy = e != NULL ? e->policy : 0;
+	mtx_unlock(&iop_mtx);
+	return (copyout(&p, (void *)uap->a[1], sizeof(p)));
+}
+
 /* __pthread_canceled(action): action 0 asks whether the thread was cancelled (0 if it was, EINVAL if not: pthread_cancel is not implemented, so never); 1 and 2 only change the state.  libc calls it when a
  * cancellation point (sleep, nanosleep, ...) was interrupted: "0" for everything made every interrupted sleep end the thread (exit 0). */
 static int
@@ -774,7 +828,7 @@ static const struct {
 	E(179, 6, darwin_kdebug_trace,	"kdebug_trace64"),
 	E(180, 6, darwin_kdebug_trace,	"kdebug_trace"),
 	E(296, 1, darwin_ok,		"vm_pressure_monitor"),
-	E(322, 3, darwin_ok,		"iopolicysys"),
+	E(322, 3, darwin_iopolicysys,	"iopolicysys"),
 	E(323, 4, darwin_ok,		"process_policy"),
 	E(331, 1, darwin_ok,		"__disable_threadsignal"),
 	E(332, 1, darwin_ok,		"__pthread_markcancel"),
