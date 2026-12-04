@@ -78,6 +78,8 @@ int	darwin_msgflags_pub(int);
 void	darwin_event_syscalls_init(void);		/* syscalls_event.c */
 void	darwin_ipc_syscalls_init(void);		/* mach_ipc.c */
 void	darwin_mach_init(void);
+void	darwin_cpu_number_init(void);	/* the IDT limit of each CPU carries its number (what XNU does and _os_cpu_number reads) */
+void	darwin_cpu_number_fini(void);
 void	darwin_mach_fini(void);
 void	darwin_spawn_syscalls_init(void);		/* syscalls_spawn.c */
 void	darwin_sem_syscalls_init(void);		/* syscalls_sem.c */

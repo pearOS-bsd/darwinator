@@ -166,6 +166,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 	case MOD_LOAD:
 		darwin_sysvec_init();
 		darwin_mach_init();
+		darwin_cpu_number_init();
 		iosurface_dev_init();
 		error = exec_register(&macho_execsw);
 		if (error == 0)
@@ -177,6 +178,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
+			darwin_cpu_number_fini();
 			iosurface_dev_fini();
 			darwin_mach_fini();
 			darwin_dyld_syscalls_fini();

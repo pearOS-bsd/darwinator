@@ -341,3 +341,32 @@ darwin_stack_init(struct sysentvec *sv)
 	sv->sv_usrstack = 0x7ff7c0000000UL;
 	sv->sv_psstrings = sv->sv_usrstack - sizeof(struct ps_strings);
 }
+
+/*
+ * The CPU number of a Mach-O program on x86_64.  libplatform's _os_cpu_number() (inlined into libdispatch's continuation allocator, libmalloc's magazines and nano zone, libpthread's
+ * pthread_cpu_number_np, ...) is `sidt; return limit & 0xfff`: XNU encodes the number of the CPU in the limit of its IDT.  FreeBSD's limit is 0xfff on every CPU, so every program saw CPU 4095;
+ * libdispatch indexes its continuation heap with it without a modulo (heap[4095] is 32 GB past the heap: MallocScribble=1 crashed every program at its first dispatch_async, SIGSEGV in
+ * _dispatch_alloc_continuation_from_heap), and everything else only works because it takes the number modulo something.  Each CPU gets the limit 0x1000 | cpu (the gates are 256 * 16 bytes:
+ * the limit only has to be 0xfff or more).  Undone at unload.
+ */
+static void
+darwin_idt_limit_cb(void *arg)
+{
+	struct region_descriptor r;
+
+	__asm __volatile("sidt %0" : "=m" (r));
+	r.rd_limit = arg == NULL ? (0x1000 | (PCPU_GET(cpuid) & 0xfff)) : 0xfff;
+	lidt(&r);
+}
+
+void
+darwin_cpu_number_init(void)
+{
+	smp_rendezvous(NULL, darwin_idt_limit_cb, NULL, NULL);
+}
+
+void
+darwin_cpu_number_fini(void)
+{
+	smp_rendezvous(NULL, darwin_idt_limit_cb, NULL, (void *)1);
+}
