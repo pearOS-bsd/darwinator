@@ -73,6 +73,11 @@
 #define	MM_MAKE_SEND		20
 #define	MM_MAKE_SEND_ONCE	21
 #define	MACH_SEND_MSG		0x00000001
+#define	MACH_SEND_TIMEOUT	0x00000010
+#define	MACH_SEND_TIMED_OUT	0x10000004
+#define	MACH_SEND_INTERRUPTED	0x10000007
+#define	MQ_QLIMIT		64	/* messages a port holds (XNU: MACH_PORT_QLIMIT_DEFAULT 5, up to 16 by mach_port_set_attributes); a sender to a full port waits */
+#define	MQ_SEND_WAIT_MS		10000	/* the longest a send waits for room (XNU: for ever; a daemon of ours that stopped receiving must not freeze its senders for good) */
 #define	MACH_RCV_MSG		0x00000002
 #define	MACH_RCV_LARGE		0x00000004
 #define	MACH_SEND_TIMEOUT	0x00000010
@@ -410,6 +415,7 @@ port_die(struct kport *p)
 	}
 	p->qn = 0;
 	wakeup(p);
+	wakeup(&p->q);			/* the senders that wait for room in the queue */
 }
 
 /* ---- the traps of ports ---- */
@@ -1468,7 +1474,7 @@ static void mig_server(struct thread *td, struct ktask *t, struct kport *dest, s
 static void bootstrap_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m);
 
 static int
-send_msg(struct thread *td, uint64_t uaddr, uint32_t size)
+send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint32_t timeout_ms)
 {
 	struct ktask *t;
 	struct kmsg *m;
@@ -1500,6 +1506,26 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size)
 	if ((de = ent_by_name(t, rname)) == NULL) { if (darwin_debug >= 1) printf("darwinator: %s[%d]: send to the name %#x: no such name\n", td->td_proc->p_comm, td->td_proc->p_pid, rname); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_INVALID_DEST); }
 	dp = de->port;
 	if (dp->dead) { if (darwin_debug >= 1) printf("darwinator: %s[%d]: send to the name %#x: the port is dead\n", td->td_proc->p_comm, td->td_proc->p_pid, rname); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_INVALID_DEST); }
+	/* a send to a port whose queue is full waits for room, as XNU's ipc_mqueue_send does (MACH_SEND_TIMEOUT: up to the timeout, 0 fails at once with MACH_SEND_TIMED_OUT); a message whose destination is a
+	 * send-once right always goes in (the replies).  This used to drop the message and return MACH_SEND_NO_BUFFER, which the callers (MIG stubs, CoreAnimation, SkyLight) do not expect: with a slow
+	 * wsbridge the transactions of Notification Center (move, order out) were thrown away, the Edit Widgets gallery stayed on the screen and a dragged widget did not follow. */
+	if (dp->qn >= MQ_QLIMIT && rdisp != MM_MOVE_SEND_ONCE) {
+		int timo = MAX(1, (int)((int64_t)((option & MACH_SEND_TIMEOUT) ? MIN(timeout_ms, MQ_SEND_WAIT_MS) : MQ_SEND_WAIT_MS) * hz / 1000)), werr = 0;
+		static int nwait;
+
+		if (nwait++ < 20) printf("darwinator: %s[%d]: message id %#x to the name %#x: the queue of the port is full (%d): %s (%d so far)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), rname, dp->qn, (option & MACH_SEND_TIMEOUT) && timeout_ms == 0 ? "timed out" : "waits", nwait);
+		dp->refs++;
+		while (dp->qn >= MQ_QLIMIT && !dp->dead && werr == 0) {
+			if ((option & MACH_SEND_TIMEOUT) && timeout_ms == 0) { werr = EWOULDBLOCK; break; }
+			werr = sx_sleep(&dp->q, &km_sx, PCATCH, "machsnd", timo);
+		}
+		de = ent_by_name(t, rname);
+		if (werr != 0 || dp->dead || de == NULL || de->port != dp || dp->qn >= MQ_QLIMIT) {
+			kr = werr == EWOULDBLOCK ? MACH_SEND_TIMED_OUT : (werr == EINTR || werr == ERESTART) ? MACH_SEND_INTERRUPTED : (dp->dead || de == NULL || de->port != dp) ? MACH_SEND_INVALID_DEST : MACH_SEND_TIMED_OUT;
+			kp_unref(dp); sx_xunlock(&km_sx); kmsg_free(m); return (kr);
+		}
+		kp_unref(dp);
+	}
 	/* the destination right is used up (or only looked at) */
 	switch (rdisp) {
 	case MM_COPY_SEND: if (de->send < 1 && !de->recv) goto bad_right; break;
@@ -1591,7 +1617,11 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size)
 		kmsg_free(m);
 		return (KERN_SUCCESS);
 	}
-	if (dp->qn >= 64) { kp_unref(dp); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_NO_BUFFER); }
+	if (dp->qn >= 64) {
+		static int nfull;			/* the sender gets MACH_SEND_NO_BUFFER and mostly ignores it: say so (the first ones, then every 256th) */
+		if (nfull++ < 50 || (nfull & 255) == 0) printf("darwinator: %s[%d]: message id %#x to the name %#x: the queue of the port is full (%d), the message is dropped (%d so far)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), rname, dp->qn, nfull);
+		kp_unref(dp); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_NO_BUFFER);
+	}
 	TAILQ_INSERT_TAIL(&dp->q, m, link);
 	dp->qn++; kq_post(dp);
 	wakeup(dp);
@@ -1606,6 +1636,10 @@ bad_right:
 	kmsg_free(m);
 	return (MACH_SEND_INVALID_RIGHT);
 bad_data:
+	{
+		static int nbad;			/* a message that the kernel cannot take (more than KMSG_MAXCARRY ports, 32 out-of-line areas, a bad right or area): the sender sees MACH_SEND_INVALID_DATA, the receiver never gets it */
+		if (nbad++ < 50 || (nbad & 255) == 0) printf("darwinator: %s[%d]: message id %#x to the name %#x: invalid data (%d port descriptors, %d out-of-line, %u bytes), the message is dropped (%d so far)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), rname, m->ncarry, m->nool, size, nbad);
+	}
 	kp_unref(dp);
 	sx_xunlock(&km_sx);
 	kmsg_free(m);
@@ -1689,7 +1723,7 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 			int xi;
 
 			TAILQ_REMOVE(&srcp->q, m, link);
-			srcp->qn--;
+			srcp->qn--; wakeup(&srcp->q);
 			if (srcp->set != NULL && srcp->set->qn > 0)
 				srcp->set->qn--;
 			for (xi = 0; xi < 3; xi++) if (srcp->xset[xi] != NULL && srcp->xset[xi]->qn > 0) srcp->xset[xi]->qn--;
@@ -1701,7 +1735,7 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 	}
 	TAILQ_REMOVE(&srcp->q, m, link);
 	ctxv = srcp->context;
-	srcp->qn--;
+	srcp->qn--; wakeup(&srcp->q);
 	if (srcp->set != NULL && srcp->set->qn > 0)
 		srcp->set->qn--;
 	{ int xi; for (xi = 0; xi < 3; xi++) if (srcp->xset[xi] != NULL && srcp->xset[xi]->qn > 0) srcp->xset[xi]->qn--; }
@@ -1878,7 +1912,7 @@ darwin_mach_msg(struct thread *td, struct darwin_args *uap)	/* (msg, option, sen
 	uint32_t option = (uint32_t)uap->a[1], kr = KERN_SUCCESS;
 
 	if (option & MACH_SEND_MSG)
-		kr = (uint32_t)send_msg(td, uap->a[0], (uint32_t)uap->a[2]);
+		kr = (uint32_t)send_msg(td, uap->a[0], (uint32_t)uap->a[2], option, (uint32_t)uap->a[5]);
 	if (darwin_debug >= 2 && kr != KERN_SUCCESS)
 		printf("darwinator: mach_msg: the send failed: %#x\n", kr);
 	if (kr == KERN_SUCCESS && (option & MACH_RCV_MSG))
