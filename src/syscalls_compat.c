@@ -558,6 +558,21 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 			}
 		}
 	}
+	if ((long)uap->a[1] == 2) {
+		/* Sandbox check (libsystem_sandbox ___sandbox_ms("Sandbox", 2, args), decompiled from macOS 26.7.2 _sandbox_query_approval_policy_for_path): args {u64 *result (0 = allowed), pid, operation,
+		 * type 1 (path), path, flags 0x10000001, ..., char *buffer [8], u64 *length [9]}; the kernel writes the name of the TCC policy that guards the path into the buffer and its length.
+		 * With no policy the call left the length at its initial 0x80, so the caller took the empty buffer for a policy ("" : not on the lists of approved services) and QuickLookSupport's
+		 * +[QLURLCheck quickLookPermissionForFileAtURL:] answered "denied": QLPreviewPanel in the Finder showed "Preview not permitted." for every file.  No policy guards anything here:
+		 * length 0 = no approval policy, the caller returns NULL and the item is allowed. */
+		uint64_t a[10];
+
+		memset(pol, 0, sizeof(pol));
+		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "Sandbox") == 0 && copyin((void *)uap->a[2], a, sizeof(a)) == 0 && a[5] == 0x10000001 && a[8] != 0 && a[9] != 0) {
+			uint64_t zero = 0;
+
+			(void)copyout(&zero, (void *)(uintptr_t)a[9], sizeof(zero));
+		}
+	}
 	td->td_retval[0] = 0;
 	return (0);
 }
