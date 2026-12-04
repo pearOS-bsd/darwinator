@@ -149,6 +149,7 @@ struct kool { uint8_t *data; uint32_t size; uint32_t off; int type; int disp; ui
 #define	KMSG_MAXCARRY	64
 struct kmsg {
 	TAILQ_ENTRY(kmsg)	link;
+	uint64_t		seq;			/* arrival order over all ports (MQ_ENQ): a receive on a port set takes the port whose first message is the oldest */
 	uint32_t		size;
 	uint8_t			*data;
 	int32_t			spid, suid, sgid;	/* the sender (0: the kernel), for the trailer of the receiver */
@@ -159,6 +160,10 @@ struct kmsg {
 	int			nool;
 	struct kool		ool[32];
 };
+
+/* every queued message gets the next number: a port set is served in the order the messages arrived (XNU's port set wakes its members in the order they got a message), not by the position of the port's name */
+static uint64_t mq_seq;
+#define	MQ_ENQ(q, m)	do { (m)->seq = ++mq_seq; TAILQ_INSERT_TAIL((q), (m), link); } while (0)
 
 struct kent { bool used, recv; int send, sonce; uint32_t name; struct kport *port; };
 /* the names of a task: chunks of KC_SZ entries that are made when the names run out and never move (a pointer to an entry stays good while others are added).  A fixed table of 1024 names
@@ -990,7 +995,7 @@ mk_timer_fire(void *arg, int pending __unused)
 			r->size = 48;			/* mk_timer_expire_msg_t: the header and three 64-bit words, all zero (a Mac receives 48 bytes, seen with SwiftUI/tools/msgtrace.c): CoreAnimation's display timer reads the three words */
 			wr32(d, 0, MM_MOVE_SEND_ONCE);
 			wr32(d, 4, 48);
-			TAILQ_INSERT_TAIL(&p->q, r, link);
+			MQ_ENQ(&p->q, r);
 			p->qn++; kq_post(p);
 			wakeup(p);
 			if (p->set != NULL) wakeup(p->set);
@@ -1622,7 +1627,7 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 		if (nfull++ < 50 || (nfull & 255) == 0) printf("darwinator: %s[%d]: message id %#x to the name %#x: the queue of the port is full (%d), the message is dropped (%d so far)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), rname, dp->qn, nfull);
 		kp_unref(dp); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_NO_BUFFER);
 	}
-	TAILQ_INSERT_TAIL(&dp->q, m, link);
+	MQ_ENQ(&dp->q, m);
 	dp->qn++; kq_post(dp);
 	wakeup(dp);
 	if (dp->set != NULL)
@@ -1692,9 +1697,15 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 		if (rp->kind == KP_SET) {			/* a set: the first member that has a message */
 			int k;
 
+			uint64_t best = 0;
+
 			src = NULL;
 			for (k = 0; k < KE_CNT(t); k++)
-				if (KENT(t, k)->used && pset_has(KENT(t, k)->port, rp) && !TAILQ_EMPTY(&KENT(t, k)->port->q)) { src = KENT(t, k)->port; rname = KENT(t, k)->name; break; }
+				if (KENT(t, k)->used && pset_has(KENT(t, k)->port, rp) && !TAILQ_EMPTY(&KENT(t, k)->port->q)) {
+					uint64_t sq = TAILQ_FIRST(&KENT(t, k)->port->q)->seq;
+
+					if (src == NULL || sq < best) { src = KENT(t, k)->port; rname = KENT(t, k)->name; best = sq; }
+				}
 		}
 		if (src != NULL && (m = TAILQ_FIRST(&src->q)) != NULL) { srcp = src; break; }
 		m = NULL;
@@ -1969,7 +1980,7 @@ mig_reply(struct ktask *t, struct kmsg *req, int id, int kr, struct kport *give,
 	}
 	if (give == NULL && oolports == NULL)
 		wr32(d, 32, (uint32_t)kr);
-	TAILQ_INSERT_TAIL(&rp->q, r, link);
+	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
 	wakeup(rp);
 	(void)t;
@@ -1992,7 +2003,7 @@ notify_id(struct kport *to, int nid, uint32_t arg)
 	wr32(d, 4, 36);
 	wr32(d, 20, nid);
 	wr32(d, 32, arg);
-	TAILQ_INSERT_TAIL(&to->q, r, link);
+	MQ_ENQ(&to->q, r);
 	to->qn++; kq_post(to);
 	wakeup(to);
 }
@@ -2068,7 +2079,7 @@ mig_reply_data(struct kmsg *req, int id, int kr, const void *data, size_t datale
 	wr32(d, 32, (uint32_t)kr);
 	if (kr == 0 && datalen > 0)
 		memcpy(d + 36, data, datalen);
-	TAILQ_INSERT_TAIL(&rp->q, r, link);
+	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
 	wakeup(rp);
 }
@@ -2649,7 +2660,7 @@ bootstrap_server(struct thread *td, struct ktask *t, struct kport *dest, struct 
 		wr32(rd, 40, 0);
 	}
 	wr32(rd, 4, r->size);
-	TAILQ_INSERT_TAIL(&rp->q, r, link);
+	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
 	wakeup(rp);
 }
@@ -2813,7 +2824,7 @@ io_reply_null_port(struct kmsg *m, int id)
 	wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
 	wr32(rd, 4, 40); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
 	rd[28 + 10] = MM_MOVE_SEND_ONCE; rd[28 + 11] = 0;
-	TAILQ_INSERT_TAIL(&rp->q, r, link);
+	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
 	wakeup(rp);
 }
@@ -3804,7 +3815,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			wr32(rd, 28 + 12, n * 4); rd[28 + 11] = 1;
 			wr32(rd, 44 + 12, n * 4); rd[44 + 11] = 1;
 			wr32(rd, 68, n); wr32(rd, 72, n);
-			TAILQ_INSERT_TAIL(&rp->q, r, link);
+			MQ_ENQ(&rp->q, r);
 			rp->qn++; kq_post(rp);
 			wakeup(rp);
 		}
