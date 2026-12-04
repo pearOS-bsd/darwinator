@@ -833,10 +833,21 @@ darwin_wq_kevent(struct thread *td, int64_t kqid, uint64_t in, int nin, uint64_t
 	*count = 0;
 	if ((error = kq_for(td, kqid, &ke)) != 0)
 		return (error);
+	if (nin > 0 && nout == 0) {
+		/* The return of a thread that brings changes only (WQOPS_THREAD_KEVENT_RETURN: libdispatch's deferred EV_DELETE / EV_ENABLE of the notes it served, and its thread requests).
+		 * FreeBSD's kqueue_kevent ends the whole list at the first change that fails when there is no room for an error event (it returns the errno): the changes after it were never
+		 * made.  A note whose EV_DELETE was dropped so stays in the kqueue with the udata of a unote that libdispatch frees right after (it frees it once it has handed the delete over),
+		 * and the next event of that note (a change of the watched folder) writes into freed memory.  XNU gives every change its turn and has no use for the errors here: the list
+		 * is taken in the receipt mode (every change gets its receipt, only errors come back, the ones of notes that are gone already are not even that), the receipts go over the changes
+		 * that were read already (the position that they are written at never passes the one that is read) */
+		a.errors_only = true;
+		a.out = (char *)in;
+		nout = nin;
+	}
 	error = kern_kevent(td, ke->fd, nin, nout, &ops, &zero);
 	kq_done(ke);
-	if (error == 0)
-		*count = td->td_retval[0];
+	if (error == 0 && !a.errors_only)
+		*count = td->td_retval[0];		/* (in the receipt mode that is the number of receipts, not of events) */
 	*davail = a.davail;
 	return (error);
 }
