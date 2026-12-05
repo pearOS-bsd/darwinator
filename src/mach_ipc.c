@@ -76,6 +76,7 @@
 #define	MACH_SEND_TIMEOUT	0x00000010
 #define	MACH_SEND_TIMED_OUT	0x10000004
 #define	MACH_SEND_INTERRUPTED	0x10000007
+#define	NXSET			15	/* sets a port can be in besides the first (16 in all): a fifth mach_port_insert_member used to be refused without a word (tests/c/psetmany.c) */
 #define	MQ_QLIMIT		64	/* messages a port holds (XNU: MACH_PORT_QLIMIT_DEFAULT 5, up to 16 by mach_port_set_attributes); a sender to a full port waits */
 #define	MQ_SEND_WAIT_MS		10000	/* the longest a send waits for room (XNU: for ever; a daemon of ours that stopped receiving must not freeze its senders for good) */
 #define	MACH_RCV_MSG		0x00000002
@@ -120,7 +121,7 @@ struct kport {
 	int		qn, waiters;
 	TAILQ_HEAD(, kmsg) q;
 	struct kport	*set;			/* the port set that this port is a member of ... */
-	struct kport	*xset[3];		/* ... and the others (as in XNU a port can be in several sets: CFRunLoop puts its wakeup port in the set of every mode) */
+	struct kport	*xset[NXSET];		/* ... and the others (as in XNU a port can be in several sets: CFRunLoop puts the port of a source of kCFRunLoopCommonModes in the set of every mode: default, event tracking, modal panel, AppKit's and the program's own) */
 	int		count;			/* KP_SEM: the value */
 	struct kport	*dn_port;		/* a dead-name notification is sent here when this port dies (mach_port_request_notification) */
 	struct file	*fp;			/* KP_FILE: a fileport holds the open file */
@@ -448,7 +449,7 @@ pset_has(const struct kport *p, const struct kport *s)
 	int i;
 
 	if (p->set == s) return (true);
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < NXSET; i++)
 		if (p->xset[i] == s) return (true);
 	return (false);
 }
@@ -461,7 +462,7 @@ pset_add(struct kport *p, struct kport *s)
 
 	if (pset_has(p, s)) return (true);
 	if (p->set == NULL) { p->set = s; return (true); }
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < NXSET; i++)
 		if (p->xset[i] == NULL) { p->xset[i] = s; return (true); }
 	return (false);
 }
@@ -476,13 +477,13 @@ pset_del(struct kport *p, struct kport *s)
 		if (p->set->qn >= p->qn) p->set->qn -= p->qn;
 		p->set = NULL;
 	}
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < NXSET; i++)
 		if (p->xset[i] != NULL && (s == NULL || p->xset[i] == s)) {
 			if (p->xset[i]->qn >= p->qn) p->xset[i]->qn -= p->qn;
 			p->xset[i] = NULL;
 		}
 	if (p->set == NULL)			/* the first slot is the one that is looked at */
-		for (i = 0; i < 3; i++)
+		for (i = 0; i < NXSET; i++)
 			if (p->xset[i] != NULL) { p->set = p->xset[i]; p->xset[i] = NULL; break; }
 }
 
@@ -504,7 +505,7 @@ kq_post(struct kport *p)
 	{
 		int xi;
 
-		for (xi = 0; xi < 3; xi++)
+		for (xi = 0; xi < NXSET; xi++)
 			if (p->xset[xi] != NULL) {
 				p->xset[xi]->qn++;
 				KNOTE_UNLOCKED(&p->xset[xi]->kl, 0);
@@ -990,7 +991,11 @@ mk_timer_fire(void *arg, int pending __unused)
 		p->armed = false;
 		if (darwin_debug >= 3 && p->dbglong)
 			printf("darwinator: mk_timer fire (port %p, dead %d, late %jd us, queued %d)\n", p, (int)p->dead, (intmax_t)(((int64_t)uptime_ns() - (int64_t)p->deadline) / 1000), (int)p->qn);
-		if (!p->dead) {
+		/* one expiry message at a time, as XNU (mk_timer_expire sends the timer's one preallocated message; it can go out again only after the program received it): a run loop that re-arms its timer port
+		 * more often than it receives (CFRunLoop arms on every pass, the Dock's three 60 Hz timers) had a queue of 880 expiry messages in 10 s, and because a receive on a port set serves the oldest
+		 * message first, every other source of the loop (the event tap's data, the notifications) waited behind them: a click reached the Dock 5 to 13 s late (e2e s13), popups, drags and the
+		 * desktop click of the Finder came late or never within the harness's waits (tests/c/mktimer.c) */
+		if (!p->dead && p->qn == 0) {
 			r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 			r->data = d = malloc(48, M_DARWIN_IPC, M_WAITOK | M_ZERO);
 			r->size = 48;			/* mk_timer_expire_msg_t: the header and three 64-bit words, all zero (a Mac receives 48 bytes, seen with SwiftUI/tools/msgtrace.c): CoreAnimation's display timer reads the three words */
@@ -1000,7 +1005,7 @@ mk_timer_fire(void *arg, int pending __unused)
 			p->qn++; kq_post(p);
 			wakeup(p);
 			if (p->set != NULL) wakeup(p->set);
-			{ int xi; for (xi = 0; xi < 3; xi++) if (p->xset[xi] != NULL) wakeup(p->xset[xi]); }
+			{ int xi; for (xi = 0; xi < NXSET; xi++) if (p->xset[xi] != NULL) wakeup(p->xset[xi]); }
 		}
 		kp_unref(p);
 	}
@@ -1637,7 +1642,7 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 	wakeup(dp);
 	if (dp->set != NULL)
 		wakeup(dp->set);
-	{ int xi; for (xi = 0; xi < 3; xi++) if (dp->xset[xi] != NULL) wakeup(dp->xset[xi]); }
+	{ int xi; for (xi = 0; xi < NXSET; xi++) if (dp->xset[xi] != NULL) wakeup(dp->xset[xi]); }
 	kp_unref(dp);						/* the queue does not hold the port: the receive right does */
 	sx_xunlock(&km_sx);
 	return (KERN_SUCCESS);
@@ -1742,7 +1747,7 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 			srcp->qn--; wakeup(&srcp->q);
 			if (srcp->set != NULL && srcp->set->qn > 0)
 				srcp->set->qn--;
-			for (xi = 0; xi < 3; xi++) if (srcp->xset[xi] != NULL && srcp->xset[xi]->qn > 0) srcp->xset[xi]->qn--;
+			for (xi = 0; xi < NXSET; xi++) if (srcp->xset[xi] != NULL && srcp->xset[xi]->qn > 0) srcp->xset[xi]->qn--;
 			kmsg_free(m);
 		}
 		kp_unref(rp);
@@ -1754,7 +1759,7 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 	srcp->qn--; wakeup(&srcp->q);
 	if (srcp->set != NULL && srcp->set->qn > 0)
 		srcp->set->qn--;
-	{ int xi; for (xi = 0; xi < 3; xi++) if (srcp->xset[xi] != NULL && srcp->xset[xi]->qn > 0) srcp->xset[xi]->qn--; }
+	{ int xi; for (xi = 0; xi < NXSET; xi++) if (srcp->xset[xi] != NULL && srcp->xset[xi]->qn > 0) srcp->xset[xi]->qn--; }
 	d = m->data;
 	/* the header as the receiver sees it: the reply right as the remote port, the destination as the local port */
 	bits = rd32(d, 0);
