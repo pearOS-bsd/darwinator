@@ -487,14 +487,58 @@ darwin_pthread_kill(struct thread *td, struct darwin_args *uap)	/* the "thread p
 	return (sys_thr_kill(td, &a));
 }
 
-static int
-darwin_csops(struct thread *td, struct darwin_args *uap)	/* CS_OPS_STATUS (0): no flags; the rest: nothing to report */
+/* csops(pid, ops, useraddr, usersize) and csops_audittoken(pid, ops, useraddr, usersize, audittoken): what the kernel of the Mac knows of a process's code signature.  Nothing here is signed (the
+ * programs of a pearOS image carry no code signature in the kernel's sense), as an unsigned x86_64 program on a Mac with AMFI off: CS_OPS_STATUS 0, CS_OPS_PIDPATH the path of the executable,
+ * CS_OPS_PIDOFFSET 0, and ENOENT for everything that needs a signature blob (CDHASH, BLOB, IDENTITY, TEAMID, entitlements).  Security's SecCodeCopyGuestWithAttributes / SecCodeCopyPath
+ * (ViewBridge's view services ask for the path of their host: QuickLookUIService, the open and save panel service) read these. */
+int darwin_csops(struct thread *td, struct darwin_args *uap);
+int
+darwin_csops(struct thread *td, struct darwin_args *uap)
 {
+	int pid = (int)uap->a[0], ops = (int)uap->a[1];
+	void *ubuf = (void *)uap->a[2];
+	size_t usize = (size_t)uap->a[3];
 	uint32_t zero = 0;
+	int error = 0;
 
-	if (uap->a[2] != 0 && uap->a[3] >= sizeof(zero))
-		return (copyout(&zero, (void *)uap->a[2], sizeof(zero)));
-	return (0);
+	switch (ops) {
+	case 0:						/* CS_OPS_STATUS: the flags (uint32_t) */
+		if (ubuf != NULL && usize >= sizeof(zero))
+			error = copyout(&zero, ubuf, sizeof(zero));
+		break;
+	case 6: {					/* CS_OPS_PIDOFFSET: the offset of the program's slice in its file (off_t, 8 bytes: a 4 byte answer left the upper half of the caller's variable as it was and Security's pread of the image failed with EINVAL) */
+		uint64_t off = 0;
+
+		if (ubuf != NULL && usize >= sizeof(off))
+			error = copyout(&off, ubuf, sizeof(off));
+		break;
+	}
+	case 4: {					/* CS_OPS_PIDPATH */
+		char *path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK | M_ZERO);
+		size_t plen = MAXPATHLEN;
+		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, pid == 0 ? td->td_proc->p_pid : pid };
+
+		if (kernel_sysctl(td, mib, 4, path, &plen, NULL, 0, &plen, 0) != 0 || path[0] == 0)
+			error = ESRCH;
+		else if (ubuf == NULL || usize <= strlen(path))
+			error = ERANGE;
+		else
+			error = copyout(path, ubuf, strlen(path) + 1);
+		free(path, M_TEMP);
+		break;
+	}
+	case 5:						/* CS_OPS_CDHASH: no code signature in the kernel's sense: EBADEXEC (ubc_cs_getcdhash) */
+		error = DARWIN_ERRNO_RAW + DARWIN_EBADEXEC;
+		break;
+	case 1: case 2: case 3: case 8: case 9: case 12: case 13: case 15:	/* MARKINVALID, MARKHARD, MARKKILL, MARKRESTRICT, SET_STATUS, CLEARINSTALLER, CLEARPLATFORM, CLEAR_LV */
+		break;
+	default:					/* CDHASH, ENTITLEMENTS_BLOB, BLOB, IDENTITY, TEAMID, DER_ENTITLEMENTS_BLOB, VALIDATION_CATEGORY: no signature */
+		error = ENOENT;
+		break;
+	}
+	if (darwin_debug >= 2)
+		printf("darwinator: %s[%d]: csops pid %d op %d size %zu -> %d\n", td->td_proc->p_comm, td->td_proc->p_pid, pid, ops, usize, error);
+	return (error);
 }
 
 static int

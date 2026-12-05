@@ -24,6 +24,8 @@ MALLOC_DEFINE(M_DARWIN, "darwinator", "Mach-O loader and Darwin system call laye
 
 int darwin_debug;
 SYSCTL_NODE(_kern, OID_AUTO, darwinator, CTLFLAG_RD | CTLFLAG_MPSAFE, 0, "Darwin (Mach-O) support");
+int darwin_exit_dump;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, exit_dump, CTLFLAG_RW, &darwin_exit_dump, 0, "a Darwin process that exits with this status (not 0) gets the stack dump of a fatal signal: where it called exit (debug aid: which code path ends a program with a status such as 69)");
 SYSCTL_INT(_kern_darwinator, OID_AUTO, debug, CTLFLAG_RWTUN, &darwin_debug, 0, "1: log why a Mach-O file is refused and the system calls that are not implemented; 2: log every system call");
 int darwin_stop;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, stop, CTLFLAG_RWTUN, &darwin_stop, 0, "debugging: a Mach-O program stops (SIGSTOP) before its first instruction, so that a debugger can attach");
@@ -101,6 +103,8 @@ darwin_set_syscall_retval(struct thread *td, int error)
 		if (path[0] != 0)
 			printf("darwinator: %s[%d]: %s %u %s\n", td->td_proc->p_comm, td->td_proc->p_pid, error == ENOENT ? "ENOENT" : "ENOTDIR", c, path);
 	}
+	if (darwin_debug >= 3 && error > 0 && error != ENOENT && error != ENOTDIR && error != EAGAIN && td->td_proc->p_sysent == &darwin_sysvec)	/* the calls that fail for another reason: which call, which FreeBSD errno */
+		printf("darwinator: %s[%d]: syscall %#x (%s) failed, errno %d\n", td->td_proc->p_comm, td->td_proc->p_pid, td->td_sa.original_code, td->td_sa.code < (u_int)darwin_nsyscalls && darwin_syscallnames[td->td_sa.code] != NULL ? darwin_syscallnames[td->td_sa.code] : "?", error);
 	native_set_syscall_retval(td, error > 0 ? darwin_errno(error) : error);
 }
 

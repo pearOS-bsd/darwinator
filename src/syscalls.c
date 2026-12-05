@@ -43,7 +43,10 @@ darwin_errno(int e)
 	case ENOTCAPABLE:
 	case ECAPMODE:		return (EPERM);
 	case EINTEGRITY:	return (EIO);
-	default:		return (e);		/* the same number (up to 79, EAUTH, ENEEDAUTH, EOVERFLOW), or not an errno (ERESTART, EJUSTRETURN) */
+	default:
+		if (e >= DARWIN_ERRNO_RAW)	/* a Darwin errno that has no FreeBSD counterpart (EBADEXEC 85), handed over as DARWIN_ERRNO_RAW + number */
+			return (e - DARWIN_ERRNO_RAW);
+		return (e);		/* the same number (up to 79, EAUTH, ENEEDAUTH, EOVERFLOW), or not an errno (ERESTART, EJUSTRETURN) */
 	}
 }
 

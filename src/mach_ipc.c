@@ -3915,6 +3915,8 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 	sx_xunlock(&km_sx);
 }
 
+extern int darwin_exit_dump;
+
 static void
 darwin_mach_exit(void *arg __unused, struct proc *p)
 {
@@ -3924,7 +3926,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 	iosurface_proc_exit(p);		/* its uses of IOSurfaces go (the memory of a surface that nobody uses any more is freed) */
 	if (darwin_debug >= 1 && p->p_sysent == &darwin_sysvec && p->p_xsig == 0)
 		printf("darwinator: %s[%d] exited with status %d\n", p->p_comm, p->p_pid, (int)p->p_xexit);
-	if (p->p_sysent == &darwin_sysvec && (p->p_xsig == SIGILL || p->p_xsig == SIGSEGV || p->p_xsig == SIGBUS || p->p_xsig == SIGABRT || p->p_xsig == SIGTRAP)) {
+	if (p->p_sysent == &darwin_sysvec && ((darwin_exit_dump != 0 && p->p_xsig == 0 && (int)p->p_xexit == darwin_exit_dump) || p->p_xsig == SIGILL || p->p_xsig == SIGSEGV || p->p_xsig == SIGBUS || p->p_xsig == SIGABRT || p->p_xsig == SIGTRAP)) {
 		struct thread *tdp = curthread;
 
 		/* a Darwin process that dies of a signal of a fault: where (the thread that exits is the one that took it) */

@@ -640,6 +640,8 @@ darwin_pthread_canceled(struct thread *td, struct darwin_args *uap)
 	return ((int)uap->a[0] == 0 ? EINVAL : 0);
 }
 
+int darwin_csops(struct thread *td, struct darwin_args *uap);
+
 static int
 darwin_ok(struct thread *td, struct darwin_args *uap __unused)
 {
@@ -822,7 +824,7 @@ static const struct {
 	E(348, 1, darwin_pthread_chdir,	"__pthread_chdir"),
 	E(349, 1, darwin_pthread_fchdir, "__pthread_fchdir"),
 	/* hints that change nothing here */
-	E(170, 4, darwin_ok,		"csops_audittoken"),
+	E(170, 5, darwin_csops,	"csops_audittoken"),
 	E(177, 4, darwin_ok,		"kdebug_typefilter"),
 	E(178, 4, darwin_ok,		"kdebug_trace_string"),
 	E(179, 6, darwin_kdebug_trace,	"kdebug_trace64"),

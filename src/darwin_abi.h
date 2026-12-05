@@ -133,3 +133,7 @@ struct darwin_statfs64 {
 #define	DARWIN_SO_NOSIGPIPE	0x1022
 
 #endif
+
+/* an errno of Darwin that FreeBSD does not have (darwin_errno hands DARWIN_ERRNO_RAW + n over as n): EBADEXEC (85), the error of csops(CS_OPS_CDHASH) for a program with no code signature */
+#define	DARWIN_ERRNO_RAW	0x1000
+#define	DARWIN_EBADEXEC		85
