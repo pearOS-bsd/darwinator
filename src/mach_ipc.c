@@ -185,6 +185,7 @@ struct ktask {
 #define	KE_CNT(t)	((t)->nch * KC_SZ)
 #define	KENT(t, i)	(&(t)->ch[(i) / KC_SZ][(i) % KC_SZ])
 static struct ktask *kt_tab[KT_N];
+static pid_t port_receiver_pid(struct kport *p, int *inset);
 static int thsusp[256];			/* a thread that suspended itself (thread_suspend on its own port) sleeps while its slot (tid & 255) is set */
 static uint32_t rd32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return (v); }
 static void wr32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
@@ -1606,8 +1607,12 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 		for (ci = 0; ci < m->ncarry; ci++)
 			printf("darwinator: %s[%d]: message id %#x carries port %p kind %d (disposition %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), m->carry[ci].port, m->carry[ci].port ? m->carry[ci].port->kind : -1, m->carry[ci].disp);
 	}
-	if (darwin_debug >= 2)
-		printf("darwinator: %s[%d]: message id %#x to name %#x (port %p kind %d, %d queued)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), rname, dp, nd, dp->qn);
+	if (darwin_debug >= 2) {
+		int inset;
+		pid_t rpid = port_receiver_pid(dp, &inset);
+
+		printf("darwinator: %s[%d]: message id %#x to name %#x (port %p kind %d, %d queued, receiver pid %d%s)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), rname, dp, nd, dp->qn, (int)rpid, inset ? " in a set" : "");
+	}
 	if (nd == KP_BOOTSTRAP) {					/* the bootstrap port: the kernel answers as a launchd that has no services */
 		bootstrap_server(td, t, dp, m);
 		kp_unref(dp);
@@ -2017,6 +2022,27 @@ notify_dead_name(struct kport *to, uint32_t name)
 /* the ports that have a no-more-senders request (each holds a reference); checked whenever a send right goes away */
 #define	NS_N	32
 static struct kport *ns_list[NS_N];
+
+/* debugging (kern.darwinator.debug >= 2): the process that holds the receive right of a port (or of the set it is in), 0 when none */
+static pid_t
+port_receiver_pid(struct kport *p, int *inset)
+{
+	int i, j;
+	struct kport *want = p;
+
+	*inset = 0;
+	for (;;) {
+		for (i = 0; i < KT_N; i++) {
+			if (kt_tab[i] == NULL || !kt_tab[i]->used)
+				continue;
+			for (j = 0; j < KE_CNT(kt_tab[i]); j++)
+				if (KENT(kt_tab[i], j)->used && KENT(kt_tab[i], j)->recv && KENT(kt_tab[i], j)->port == want)
+					return (kt_tab[i]->pid);
+		}
+		if (want->set != NULL && want == p) { want = want->set; *inset = 1; continue; }
+		return (0);
+	}
+}
 
 static int
 ns_sends(struct kport *p)
