@@ -2,7 +2,7 @@
  * AttributeGraph (the graph of SwiftUI) grows its node table that way and goes on using pointers into the old region while a rule runs: a copy of the pages made the flag "the rule
  * has set its value" invisible to it ("attribute failed to set an initial value": the glass Finder aborted on its second window).  The cases: 1 MB into 4 MB, 4 MB into 16 MB, 16 MB
  * into 64 MB (the copying code refused more than 4 MB), the chain 1 MB -> 4 MB -> 16 MB (the second source is made of two entries), and a source that madvise(MADV_FREE_REUSABLE /
- * MADV_FREE_REUSE) went over a piece at a time, as AttributeGraph does (the FreeBSD NOCORE that these numbers were made a map entry of 32 KB each).
+ * MADV_FREE_REUSE) went over in pieces of 32 KB with gaps, as AttributeGraph does (the FreeBSD NOCORE that these numbers were made a map entry of 32 KB each).
  * Exit 0 and five lines "shared" when all agree.  Same output on a Mac (build there: clang vmremap.c -o vmremap). */
 typedef unsigned int u32; typedef unsigned long long u64; typedef unsigned char u8;
 extern u32 mach_task_self_;
@@ -26,7 +26,7 @@ static int one(u64 src_size, u64 dst_size, const char *name, int advise)
 	kr = kr ? kr : mach_vm_allocate(mach_task_self_, &b, dst_size, ANYWHERE);
 	if (kr) { printf("vmremap %s: allocate kr %#x\n", name, kr); return 0; }
 	memset((void *)a, 0x11, src_size);
-	if (advise) { u64 o; for (o = 0; o + 0x8000 <= src_size; o += 0x8000) { madvise((void *)(a + o), 0x8000, 7); madvise((void *)(a + o), 0x8000, 8); } }
+	if (advise) { u64 o; for (o = 0; o + 0x8000 <= src_size; o += 0x10000) { madvise((void *)(a + o), 0x8000, 7); madvise((void *)(a + o), 0x8000, 8); }	/* every other 32 KB piece */ }
 	r = b;
 	kr = remap(&r, src_size, a);
 	if (kr || r != b) { printf("vmremap %s: remap kr %#x\n", name, kr); return 0; }
@@ -60,6 +60,6 @@ int main(void)
 	ok &= one(4 * MB, 16 * MB, "4 MB into 16 MB", 0);
 	ok &= one(16 * MB, 64 * MB, "16 MB into 64 MB", 0);
 	ok &= chain();
-	ok &= one(MB, 4 * MB, "1 MB advised piece by piece into 4 MB", 1);
+	ok &= one(MB, 4 * MB, "1 MB advised in every other 32 KB piece, into 4 MB", 1);
 	return ok ? 0 : 1;
 }
