@@ -1672,6 +1672,64 @@ user_alloc(struct thread *td, size_t len, uint64_t *addr)
 	return (error);
 }
 
+/*
+ * mach_vm_remap with copy == FALSE: on XNU the pages of the source are the same pages at the new address (a write through one address is seen through the other).  AttributeGraph
+ * (SwiftUI's graph) grows its node table that way: it maps a bigger region, remaps the old pages into its start and keeps using pointers into the OLD region for the update that
+ * is running; with a copy of the pages the flag that a rule sets through the new address (its value is set) was never seen through the old one ("attribute failed to set an initial
+ * value" and an abort in the Finder one window in two).  Here the object behind an anonymous writable source is mapped at the target as a second, shared mapping (the way a memory
+ * entry is mapped).  Returns EOPNOTSUPP when the source is not plain anonymous memory in one entry (the caller then copies the pages, as before).
+ */
+static int
+vm_remap_share(struct vm_map *map, vm_offset_t src, vm_size_t size, uint32_t flags, uint64_t *addrp, int *protp, int *maxprotp)
+{
+	vm_map_t lm = map;
+	vm_map_entry_t le, e;
+	vm_object_t lo, obj;
+	vm_pindex_t lpi;
+	vm_prot_t lpr, prot, maxprot;
+	boolean_t lw;
+	vm_ooffset_t off;
+	vm_offset_t va;
+	int rv;
+
+	/* memory that was allocated but never touched has no object, and a private anonymous mapping is copy-on-write until its first write: a write lookup gives the entry the one object that
+	 * the owner keeps writing to from here on (the memory entries of mach_make_memory_entry do the same) */
+	if (vm_map_lookup(&lm, src, VM_PROT_READ | VM_PROT_WRITE, &le, &lo, &lpi, &lpr, &lw) != KERN_SUCCESS)
+		return (EOPNOTSUPP);
+	vm_map_lookup_done(lm, le);
+	vm_map_lock_read(map);
+	if (!vm_map_lookup_entry(map, src, &e) || (e->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_NEEDS_COPY)) != 0 || e->object.vm_object == NULL ||
+	    src + size > e->end || (e->protection & VM_PROT_WRITE) == 0 ||
+	    (e->object.vm_object->type != OBJT_DEFAULT && e->object.vm_object->type != OBJT_SWAP)) {
+		vm_map_unlock_read(map);
+		return (EOPNOTSUPP);
+	}
+	obj = e->object.vm_object;
+	vm_object_reference(obj);
+	VM_OBJECT_WLOCK(obj);				/* no longer private to one mapping */
+	vm_object_clear_flag(obj, OBJ_ONEMAPPING);
+	VM_OBJECT_WUNLOCK(obj);
+	off = e->offset + (src - e->start);
+	prot = e->protection & VM_PROT_ALL;
+	maxprot = e->max_protection & VM_PROT_ALL;
+	vm_map_unlock_read(map);
+	if ((flags & 1) != 0) {				/* VM_FLAGS_ANYWHERE: above the 4 GB of the zero page of a Mach-O program, as mach_vm_map does */
+		va = 0x200000000ULL;
+		rv = vm_map_find(map, obj, off, &va, size, 0, VMFS_ANY_SPACE, prot, maxprot, MAP_INHERIT_SHARE);
+	} else {					/* fixed: whatever is mapped there (VM_FLAGS_OVERWRITE: AttributeGraph's bigger region) is replaced */
+		va = (vm_offset_t)*addrp;
+		rv = vm_map_fixed(map, obj, off, va, size, prot, maxprot, MAP_INHERIT_SHARE);
+	}
+	if (rv != KERN_SUCCESS) {
+		vm_object_deallocate(obj);
+		return (rv == KERN_NO_SPACE ? ENOMEM : EINVAL);
+	}
+	*addrp = va;
+	*protp = prot;
+	*maxprotp = maxprot;
+	return (0);
+}
+
 /* the size of the trailer that the options of a receive ask for: the type and size, the sequence number, the sender, the audit token, the context */
 static uint32_t
 trailer_size(uint32_t option)
@@ -3705,12 +3763,31 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			struct vm_map *map;
 			vm_map_entry_t ent;
 
-			if (m->size < 92 || sp == NULL || sp->kind != KP_TASK || (sp->kp != NULL && sp->kp != td->td_proc) || tp != td->td_proc || size == 0 || size > (4U << 20)) {
+			uint32_t copyflag = m->size >= 88 ? rd32(d, 84) : 1;
+
+			if (m->size < 92 || sp == NULL || sp->kind != KP_TASK || (sp->kp != NULL && sp->kp != td->td_proc) || tp != td->td_proc || size == 0 || (copyflag != 0 && size > (4U << 20))) {
 				mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
 				break;
 			}
 			size = round_page(size);
 			map = &tp->p_vmspace->vm_map;
+			if (copyflag == 0) {		/* the same pages at both addresses (see vm_remap_share) */
+				int sprot = 0, smax = 0;
+				uint64_t saddr = addr;
+
+				error = vm_remap_share(map, trunc_page(srcaddr), size, flags, &saddr, &sprot, &smax);
+				if (error == 0) {
+					uint8_t out[16];
+
+					if (darwin_debug >= 1)
+						printf("darwinator: %s[%d]: vm_remap of %#lx (%#lx bytes) shared at %#lx flags %#x\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)srcaddr, (u_long)size, (u_long)saddr, flags);
+					memcpy(out, &saddr, 8); wr32(out, 8, (uint32_t)sprot); wr32(out, 12, (uint32_t)smax);
+					mig_reply_data(m, id, 0, out, 16);
+					break;
+				}
+				if (error != EOPNOTSUPP) { mig_reply(t, m, id, error == ENOMEM ? 3 : KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
+				if (size > (4U << 20)) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
+			}
 			vm_map_lock_read(map);
 			if (vm_map_lookup_entry(map, trunc_page(srcaddr), &ent)) { prot = ent->protection & VM_PROT_ALL; maxprot = ent->max_protection & VM_PROT_ALL; }
 			vm_map_unlock_read(map);
