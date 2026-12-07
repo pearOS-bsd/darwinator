@@ -1682,7 +1682,7 @@ user_alloc(struct thread *td, size_t len, uint64_t *addr)
 static int
 vm_remap_share(struct vm_map *map, vm_offset_t src, vm_size_t size, uint32_t flags, uint64_t *addrp, int *protp, int *maxprotp)
 {
-	struct { vm_object_t obj; vm_ooffset_t off; vm_size_t len; } pc[16];
+	struct piece { vm_object_t obj; vm_ooffset_t off; vm_size_t len; } *pc;
 	vm_map_t lm;
 	vm_map_entry_t le, e;
 	vm_object_t lo;
@@ -1690,14 +1690,17 @@ vm_remap_share(struct vm_map *map, vm_offset_t src, vm_size_t size, uint32_t fla
 	vm_prot_t lpr, prot = VM_PROT_ALL, maxprot = VM_PROT_ALL;
 	boolean_t lw;
 	vm_offset_t a = src, va, at;
-	int np = 0, i, rv, error = 0;
+	int np = 0, maxp = (int)MIN(atop(size), 65536), i, rv, error = 0;
 
+	if (size == 0 || atop(size) > 65536)
+		return (EOPNOTSUPP);
+	pc = mallocarray(maxp, sizeof(*pc), M_DARWIN_IPC, M_WAITOK);
 	/* a source may be in several entries (AttributeGraph's second growth: the start of its region is the first remap's shared object, the rest is anonymous memory): one piece per entry */
 	while (a < src + size) {
 		/* memory that was allocated but never touched has no object, and a private anonymous mapping is copy-on-write until its first write: a write lookup gives the entry the one object that
 		 * the owner keeps writing to from here on (the memory entries of mach_make_memory_entry do the same) */
 		lm = map;
-		if (np == nitems(pc) || vm_map_lookup(&lm, a, VM_PROT_READ | VM_PROT_WRITE, &le, &lo, &lpi, &lpr, &lw) != KERN_SUCCESS) { error = EOPNOTSUPP; break; }
+		if (np == maxp || vm_map_lookup(&lm, a, VM_PROT_READ | VM_PROT_WRITE, &le, &lo, &lpi, &lpr, &lw) != KERN_SUCCESS) { error = EOPNOTSUPP; break; }
 		vm_map_lookup_done(lm, le);
 		vm_map_lock_read(map);
 		if (!vm_map_lookup_entry(map, a, &e) || (e->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_NEEDS_COPY)) != 0 || e->object.vm_object == NULL ||
@@ -1723,6 +1726,9 @@ vm_remap_share(struct vm_map *map, vm_offset_t src, vm_size_t size, uint32_t fla
 	if (error != 0 || np == 0) {
 		for (i = 0; i < np; i++)
 			vm_object_deallocate(pc[i].obj);
+		free(pc, M_DARWIN_IPC);
+		if (darwin_debug >= 1)
+			printf("darwinator: vm_remap sharing refused at %#lx (piece %d, error %d)\n", (u_long)a, np, error);
 		return (error != 0 ? error : EOPNOTSUPP);
 	}
 	if ((flags & 1) != 0) {				/* VM_FLAGS_ANYWHERE: room above the 4 GB of the zero page of a Mach-O program, as mach_vm_map does; the pieces then replace it */
@@ -1731,6 +1737,7 @@ vm_remap_share(struct vm_map *map, vm_offset_t src, vm_size_t size, uint32_t fla
 		if (rv != KERN_SUCCESS) {
 			for (i = 0; i < np; i++)
 				vm_object_deallocate(pc[i].obj);
+			free(pc, M_DARWIN_IPC);
 			return (rv == KERN_NO_SPACE ? ENOMEM : EINVAL);
 		}
 	} else						/* fixed: whatever is mapped there (VM_FLAGS_OVERWRITE: AttributeGraph's bigger region) is replaced */
@@ -1740,10 +1747,12 @@ vm_remap_share(struct vm_map *map, vm_offset_t src, vm_size_t size, uint32_t fla
 		if (rv != KERN_SUCCESS) {
 			for (; i < np; i++)
 				vm_object_deallocate(pc[i].obj);
+			free(pc, M_DARWIN_IPC);
 			return (rv == KERN_NO_SPACE ? ENOMEM : EINVAL);
 		}
 		at += pc[i].len;
 	}
+	free(pc, M_DARWIN_IPC);
 	*addrp = va;
 	*protp = prot;
 	*maxprotp = maxprot;

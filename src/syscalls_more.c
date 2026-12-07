@@ -621,6 +621,24 @@ darwin_msync(struct thread *td, struct darwin_args *uap)
 	return (sys_msync(td, &ma));
 }
 
+/* ---- madvise: Darwin's advice values from 6 on are not FreeBSD's (6 ZERO_WIRED_PAGES, 7 FREE_REUSABLE, 8 FREE_REUSE, 9 CAN_REUSE, 10 PAGEOUT; FreeBSD has NOSYNC, AUTOSYNC, NOCORE, CORE,
+ * PROTECT there).  The "reusable" advice only says that the pages may be taken back when the system needs them: nothing has to happen (the contents stay), and a FreeBSD NOCORE made out of it
+ * split the map entry of AttributeGraph's table into a piece per 32 KB (mach_vm_remap of it then had 32 sources).  0 to 5 (NORMAL, RANDOM, SEQUENTIAL, WILLNEED, DONTNEED, FREE) are the same. ---- */
+
+static int
+darwin_madvise(struct thread *td, struct darwin_args *uap)
+{
+	struct madvise_args ma;
+	int adv = (int)uap->a[2];
+
+	if (adv >= 6 && adv <= 10)
+		return (0);
+	ma.addr = (void *)uap->a[0];
+	ma.len = (size_t)uap->a[1];
+	ma.behav = adv;
+	return (sys_madvise(td, &ma));
+}
+
 /* ---- sockets: AF_INET6 is 30 on Darwin and 28 here; SO_NOSIGPIPE and MSG_NOSIGNAL have other values ---- */
 
 static int
@@ -1028,7 +1046,7 @@ static const struct {
 	E(158, 2, darwin_fstatfs_old,	AUE_FSTATFS,		"fstatfs"),
 	/* memory, signals, waiting */
 	E(65,  3, darwin_msync,		AUE_MSYNC,		"msync"),
-	E(75,  3, sys_madvise,		AUE_MADVISE,		"madvise"),
+	E(75,  3, darwin_madvise,	AUE_MADVISE,		"madvise"),
 	E(203, 2, sys_mlock,		AUE_MLOCK,		"mlock"),
 	E(204, 2, sys_munlock,		AUE_MUNLOCK,		"munlock"),
 	E(48,  3, darwin_sigprocmask,	AUE_SIGPROCMASK,	"sigprocmask"),
