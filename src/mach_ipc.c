@@ -1682,47 +1682,67 @@ user_alloc(struct thread *td, size_t len, uint64_t *addr)
 static int
 vm_remap_share(struct vm_map *map, vm_offset_t src, vm_size_t size, uint32_t flags, uint64_t *addrp, int *protp, int *maxprotp)
 {
-	vm_map_t lm = map;
+	struct { vm_object_t obj; vm_ooffset_t off; vm_size_t len; } pc[16];
+	vm_map_t lm;
 	vm_map_entry_t le, e;
-	vm_object_t lo, obj;
+	vm_object_t lo;
 	vm_pindex_t lpi;
-	vm_prot_t lpr, prot, maxprot;
+	vm_prot_t lpr, prot = VM_PROT_ALL, maxprot = VM_PROT_ALL;
 	boolean_t lw;
-	vm_ooffset_t off;
-	vm_offset_t va;
-	int rv;
+	vm_offset_t a = src, va, at;
+	int np = 0, i, rv, error = 0;
 
-	/* memory that was allocated but never touched has no object, and a private anonymous mapping is copy-on-write until its first write: a write lookup gives the entry the one object that
-	 * the owner keeps writing to from here on (the memory entries of mach_make_memory_entry do the same) */
-	if (vm_map_lookup(&lm, src, VM_PROT_READ | VM_PROT_WRITE, &le, &lo, &lpi, &lpr, &lw) != KERN_SUCCESS)
-		return (EOPNOTSUPP);
-	vm_map_lookup_done(lm, le);
-	vm_map_lock_read(map);
-	if (!vm_map_lookup_entry(map, src, &e) || (e->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_NEEDS_COPY)) != 0 || e->object.vm_object == NULL ||
-	    src + size > e->end || (e->protection & VM_PROT_WRITE) == 0 ||
-	    (e->object.vm_object->type != OBJT_DEFAULT && e->object.vm_object->type != OBJT_SWAP)) {
+	/* a source may be in several entries (AttributeGraph's second growth: the start of its region is the first remap's shared object, the rest is anonymous memory): one piece per entry */
+	while (a < src + size) {
+		/* memory that was allocated but never touched has no object, and a private anonymous mapping is copy-on-write until its first write: a write lookup gives the entry the one object that
+		 * the owner keeps writing to from here on (the memory entries of mach_make_memory_entry do the same) */
+		lm = map;
+		if (np == nitems(pc) || vm_map_lookup(&lm, a, VM_PROT_READ | VM_PROT_WRITE, &le, &lo, &lpi, &lpr, &lw) != KERN_SUCCESS) { error = EOPNOTSUPP; break; }
+		vm_map_lookup_done(lm, le);
+		vm_map_lock_read(map);
+		if (!vm_map_lookup_entry(map, a, &e) || (e->eflags & (MAP_ENTRY_IS_SUB_MAP | MAP_ENTRY_NEEDS_COPY)) != 0 || e->object.vm_object == NULL ||
+		    (e->protection & VM_PROT_WRITE) == 0 ||
+		    (e->object.vm_object->type != OBJT_DEFAULT && e->object.vm_object->type != OBJT_SWAP)) {
+			vm_map_unlock_read(map);
+			error = EOPNOTSUPP;
+			break;
+		}
+		pc[np].obj = e->object.vm_object;
+		vm_object_reference(pc[np].obj);
+		VM_OBJECT_WLOCK(pc[np].obj);			/* no longer private to one mapping */
+		vm_object_clear_flag(pc[np].obj, OBJ_ONEMAPPING);
+		VM_OBJECT_WUNLOCK(pc[np].obj);
+		pc[np].off = e->offset + (a - e->start);
+		pc[np].len = MIN(e->end, src + size) - a;
+		prot &= e->protection & VM_PROT_ALL;
+		maxprot &= e->max_protection & VM_PROT_ALL;
 		vm_map_unlock_read(map);
-		return (EOPNOTSUPP);
+		a += pc[np].len;
+		np++;
 	}
-	obj = e->object.vm_object;
-	vm_object_reference(obj);
-	VM_OBJECT_WLOCK(obj);				/* no longer private to one mapping */
-	vm_object_clear_flag(obj, OBJ_ONEMAPPING);
-	VM_OBJECT_WUNLOCK(obj);
-	off = e->offset + (src - e->start);
-	prot = e->protection & VM_PROT_ALL;
-	maxprot = e->max_protection & VM_PROT_ALL;
-	vm_map_unlock_read(map);
-	if ((flags & 1) != 0) {				/* VM_FLAGS_ANYWHERE: above the 4 GB of the zero page of a Mach-O program, as mach_vm_map does */
+	if (error != 0 || np == 0) {
+		for (i = 0; i < np; i++)
+			vm_object_deallocate(pc[i].obj);
+		return (error != 0 ? error : EOPNOTSUPP);
+	}
+	if ((flags & 1) != 0) {				/* VM_FLAGS_ANYWHERE: room above the 4 GB of the zero page of a Mach-O program, as mach_vm_map does; the pieces then replace it */
 		va = 0x200000000ULL;
-		rv = vm_map_find(map, obj, off, &va, size, 0, VMFS_ANY_SPACE, prot, maxprot, MAP_INHERIT_SHARE);
-	} else {					/* fixed: whatever is mapped there (VM_FLAGS_OVERWRITE: AttributeGraph's bigger region) is replaced */
+		rv = vm_map_find(map, NULL, 0, &va, size, 0, VMFS_ANY_SPACE, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_ALL, 0);
+		if (rv != KERN_SUCCESS) {
+			for (i = 0; i < np; i++)
+				vm_object_deallocate(pc[i].obj);
+			return (rv == KERN_NO_SPACE ? ENOMEM : EINVAL);
+		}
+	} else						/* fixed: whatever is mapped there (VM_FLAGS_OVERWRITE: AttributeGraph's bigger region) is replaced */
 		va = (vm_offset_t)*addrp;
-		rv = vm_map_fixed(map, obj, off, va, size, prot, maxprot, MAP_INHERIT_SHARE);
-	}
-	if (rv != KERN_SUCCESS) {
-		vm_object_deallocate(obj);
-		return (rv == KERN_NO_SPACE ? ENOMEM : EINVAL);
+	for (at = va, i = 0; i < np; i++) {
+		rv = vm_map_fixed(map, pc[i].obj, pc[i].off, at, pc[i].len, prot, maxprot, MAP_INHERIT_SHARE);	/* takes over the reference */
+		if (rv != KERN_SUCCESS) {
+			for (; i < np; i++)
+				vm_object_deallocate(pc[i].obj);
+			return (rv == KERN_NO_SPACE ? ENOMEM : EINVAL);
+		}
+		at += pc[i].len;
 	}
 	*addrp = va;
 	*protp = prot;
