@@ -281,7 +281,7 @@ static const struct {
 	E(353, 1, darwin_getauid,		"getauid"),
 	E(354, 1, darwin_m_ok,			"setauid"),
 	E(533, 2, darwin_m_ok,			"log_data"),
-	E(530, 4, darwin_kqueue_workloop_ctl,	"kqueue_workloop_ctl"),
+	E(530, 3, darwin_m_ok,			"kqueue_workloop_ctl"),
 	E(535, 3, darwin_m_ok,			"objc_bp_assist_cfg_np"),
 	E(152, 1, darwin_m_ok,			"setprivexec"),
 	/* system management: not for this user */

@@ -743,39 +743,6 @@ kq_done(struct kqent *e)
 	mtx_unlock(&kq_mtx);
 }
 
-/*
- * kqueue_workloop_ctl (530): _pthread_workloop_create / _pthread_workloop_destroy (libdispatch: dispatch_workloop_t).  A workloop's kqueue is made by its first kevent_id (kq_for), so CREATE
- * has nothing to do; DESTROY closes it.  It used to be a no-op, so the kqueue of every workloop that a process ever disposed stayed: 65 to 70 descriptors per window of the Finder, 2800 of them
- * after a long run, and every thread of the workqueue pool looks at all of them every few milliseconds (darwin_wq_kq_ids: 20 % CPU of an idle Finder).  A kqueue that a call is using right now
- * (e->use) is left (XNU answers EBUSY for a workloop with a bound thread; the next DESTROY of the same id, or the exit, closes it); one that is not in the table is not an error (the workloop never
- * had an event source).  The id is at offset 8 of struct kqueue_workloop_params (version, flags, id).
- */
-int
-darwin_kqueue_workloop_ctl(struct thread *td, struct darwin_args *uap)
-{
-	struct kqproc *kp;
-	struct kqent *e;
-	uint64_t id;
-	int fd = -1;
-
-	td->td_retval[0] = 0;
-	if ((uint32_t)uap->a[0] != 2 /* KQ_WORKLOOP_DESTROY */ || uap->a[2] == 0)
-		return (0);
-	if (copyin((char *)uap->a[2] + 8, &id, sizeof(id)) != 0)
-		return (0);
-	mtx_lock(&kq_mtx);
-	if ((kp = kqp_find(td->td_proc, false)) != NULL && (e = kqe_find(kp, (int64_t)id)) != NULL && e->fd >= 0 && e->use == 0) {
-		fd = e->fd;
-		LIST_REMOVE(e, link);
-		kp->n--;
-		free(e, M_DARWIN_KQ);
-	}
-	mtx_unlock(&kq_mtx);
-	if (fd >= 0)
-		(void)kern_close(td, fd);
-	return (0);
-}
-
 /* the process is gone: its kqueues (closed by the exit) are forgotten */
 void
 darwin_kq_exit(struct proc *p)
