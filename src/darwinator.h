@@ -27,6 +27,7 @@ struct darwin_args {
 extern int darwin_debug;
 struct proc;
 void darwin_kq_exit(struct proc *p);
+int darwin_kqueue_workloop_ctl(struct thread *, struct darwin_args *);
 void darwin_wq_exit(struct proc *p);
 int darwin_workq_open(struct thread *, struct darwin_args *);
 int darwin_workq_kernreturn(struct thread *, struct darwin_args *);
