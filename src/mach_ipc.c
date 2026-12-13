@@ -33,6 +33,8 @@
 #include <sys/signal.h>
 #include <sys/signalvar.h>
 #include <sys/queue.h>
+#include <sys/priority.h>
+#include <sys/rtprio.h>
 #include <sys/sx.h>
 #include <sys/taskqueue.h>
 #include <sys/syscallsubr.h>
@@ -187,6 +189,7 @@ struct ktask {
 #define	KENT(t, i)	(&(t)->ch[(i) / KC_SZ][(i) % KC_SZ])
 static struct ktask *kt_tab[KT_N];
 static pid_t port_receiver_pid(struct kport *p, int *inset);
+extern int darwin_realtime;
 static int thsusp[256];			/* a thread that suspended itself (thread_suspend on its own port) sleeps while its slot (tid & 255) is set */
 static uint32_t rd32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return (v); }
 static void wr32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
@@ -1341,6 +1344,7 @@ darwin_sem_timedwait(struct thread *td, struct darwin_args *uap)		/* (sem, sec, 
 /* kern.darwinator.fast_sleep_ms: when not 0 the relative waits of 1..5 s (sleep(3)) last this many ms.  Made when IOSurface slept 241 s waiting for an IOSurfaceRoot that pearOS did not have; the registry has it now
  * (io_nodes) and IOSurfaceCreate connects at once with 0 (2026-11-28), so the default 0 is the Mac behaviour and the stacks no longer set it.  Debug 2 logs who still sleeps whole seconds. */
 int darwin_fast_sleep_ms = 0;
+int darwin_realtime = 1;		/* kern.darwinator.realtime */
 
 static int darwin_sem_timedwait_signal(struct thread *td, struct darwin_args *uap) { return (kr_ret(td, sem_wait_signal(td, (uint32_t)uap->a[0], (uint32_t)uap->a[1], semtimo((uint32_t)uap->a[2], (int32_t)uap->a[3])))); }
 
@@ -2371,10 +2375,32 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
 	case 3607: case 3608: case 3609:		/* thread_abort, abort_safely, depress_abort: accepted */
-	case 3613: case 3617: case 3604: case 3611: case 3600:		/* thread_set_exception_ports, policy_set, set_state, set_special_port, terminate: accepted, nothing happens */
+	case 3613: case 3604: case 3611: case 3600:		/* thread_set_exception_ports, set_state, set_special_port, terminate: accepted, nothing happens */
 		if (dest->kind != KP_THREAD) return (false);
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
+	case 3617:				/* thread_policy_set(thread, flavor, info[], count): THREAD_TIME_CONSTRAINT_POLICY (2) puts the thread in the real-time class (an audio IO thread must not wait for timeshare threads);
+						 * the standard / timeshare policy (1) takes it out.  No budget is enforced (XNU demotes a thread that overruns its computation); kern.darwinator.realtime=0 turns this off */
+		{
+			uint32_t flavor = m->size >= 40 ? rd32(d, 32) : 0;
+			lwpid_t tid = dest->kpid != 0 ? (lwpid_t)dest->kpid : td->td_tid;
+
+			if (dest->kind != KP_THREAD) return (false);
+			if (darwin_realtime && (flavor == 2 || flavor == 1) && (dest->kp == NULL || dest->kp == td->td_proc)) {
+				struct thread *other = tdfind(tid, td->td_proc->p_pid);
+
+				if (other != NULL) {
+					struct rtprio rtp = { RTP_PRIO_REALTIME, RTP_PRIO_MAX / 2 };
+
+					if (flavor == 1) { rtp.type = RTP_PRIO_NORMAL; rtp.prio = 0; }
+					if (flavor == 2 || PRI_BASE(other->td_pri_class) == PRI_REALTIME)
+						(void)rtp_to_pri(&rtp, other);
+					PROC_UNLOCK(other->td_proc);
+				}
+			}
+			mig_reply_data(m, id, 0, NULL, 0);
+			return (true);
+		}
 	case 3618:				/* thread_policy_get(thread, flavor, *info, *infoCnt, *get_default): THREAD_EXTENDED_POLICY, a timeshare thread.  CoreAudio asks whether its thread is a real-time one and logs, without end, when the call fails */
 		{
 			uint32_t out[3] = { 1, 1, 0 };	/* one number: timeshare; not the default values */
