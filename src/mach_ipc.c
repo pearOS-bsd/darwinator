@@ -1514,7 +1514,22 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 	if (rd32(d, 4) > size) { kmsg_free(m); return (MACH_SEND_INVALID_HEADER); }
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) == NULL) { sx_xunlock(&km_sx); kmsg_free(m); return (KERN_NO_SPACE); }
-	if ((de = ent_by_name(t, rname)) == NULL) { if (darwin_debug >= 1) printf("darwinator: %s[%d]: send to the name %#x: no such name\n", td->td_proc->p_comm, td->td_proc->p_pid, rname); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_INVALID_DEST); }
+	if ((de = ent_by_name(t, rname)) == NULL && (rname & 0xff) == 0x03 && (rname >> 8) >= PID_MAX) {
+		/* the name of a thread that libpthread has in its TSD, (thread id << 8) | 3 (darwin_thread_kport): the calls on the thread go to it (thread_policy_get, set_state ...); the entry is made on its first use */
+		struct thread *other = tdfind((lwpid_t)(rname >> 8), td->td_proc->p_pid);
+
+		if (other != NULL) {
+			struct kport *th;
+
+			PROC_UNLOCK(other->td_proc);
+			th = kp_new(KP_THREAD);
+			th->kp = td->td_proc; th->kpid = (pid_t)(rname >> 8);
+			if ((de = ent_add(t, th, MM_MAKE_SEND)) != NULL)
+				de->name = rname;
+			th->refs--;
+		}
+	}
+	if (de == NULL) { if (darwin_debug >= 1) printf("darwinator: %s[%d]: send to the name %#x: no such name\n", td->td_proc->p_comm, td->td_proc->p_pid, rname); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_INVALID_DEST); }
 	dp = de->port;
 	if (dp->dead) { if (darwin_debug >= 1) printf("darwinator: %s[%d]: send to the name %#x: the port is dead\n", td->td_proc->p_comm, td->td_proc->p_pid, rname); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_INVALID_DEST); }
 	/* a send to a port whose queue is full waits for room, as XNU's ipc_mqueue_send does (MACH_SEND_TIMEOUT: up to the timeout, 0 fails at once with MACH_SEND_TIMED_OUT); a message whose destination is a
@@ -2360,7 +2375,15 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 		if (dest->kind != KP_THREAD) return (false);
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
-	case 4816:					/* mach_vm_region(task, *address, *size, flavor, *info, *infoCnt, *object_name): VM_REGION_BASIC_INFO_64 (9) */
+	case 3618:				/* thread_policy_get(thread, flavor, *info, *infoCnt, *get_default): THREAD_EXTENDED_POLICY, a timeshare thread.  CoreAudio asks whether its thread is a real-time one and logs, without end, when the call fails */
+		{
+			uint32_t out[3] = { 1, 1, 0 };	/* one number: timeshare; not the default values */
+
+			if (dest->kind != KP_THREAD) return (false);
+			mig_reply_data(m, id, 0, out, sizeof(out));
+			return (true);
+		}
+	case 4816:					/* mach_vm_region(task,*address, *size, flavor, *info, *infoCnt, *object_name): VM_REGION_BASIC_INFO_64 (9) */
 		{
 			uint64_t addr, rstart = 0, rsize = 0;
 			uint32_t flavor, buf9[9];
