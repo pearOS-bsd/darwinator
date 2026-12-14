@@ -64,6 +64,7 @@ void	darwin_sigframe_init(struct sysentvec *);	/* per architecture: the signal f
 void	darwin_machdep_syscalls_init(void);		/* per architecture */
 void	darwin_commpage_init(void);			/* per architecture: the "comm page" that Darwin maps in every process (amd64) */
 int	darwin_commpage_map(struct vmspace *);	/* maps it into a new process */
+int	darwin_cpu_optional(const char *);	/* hw.optional.<name> on x86: 0, 1, or -1 for no such name */
 void	darwin_stack_init(struct sysentvec *);	/* where the stack of a Darwin process is */
 dev_t	darwin_to_dev(int32_t);				/* Darwin dev_t (major << 24 | minor) <-> FreeBSD's */
 int32_t	darwin_from_dev(dev_t);

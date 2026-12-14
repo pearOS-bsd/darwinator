@@ -325,6 +325,12 @@ int cmain(void)
 	/* sysctl */
 	{ int mib[2] = { 6, 3 }; int ncpu = 0; u64 len = sizeof(ncpu); r = S(SYS_sysctl, mib, 2, &ncpu, &len, 0, 0); check("sysctl hw.ncpu", r == 0 && ncpu > 0 && len == 4, ncpu); }
 	{ int ncpu = 0; u64 len = sizeof(ncpu); r = S(SYS_sysctlbyname, "hw.ncpu", 7, &ncpu, &len, 0, 0); check("sysctlbyname hw.ncpu", r == 0 && ncpu > 0, r); }
+#if defined(__x86_64__)
+	/* Apple's code picks its vector kernels by these (CAVectorUnit_Examine): with no answer the sample rate converter takes a scalar path that aborts.  SSE2 is part of x86_64. */
+	{ int v = 0; u64 len = sizeof(v); r = S(SYS_sysctlbyname, "hw.optional.sse2", 16, &v, &len, 0, 0); check("sysctlbyname hw.optional.sse2 is 1", r == 0 && v == 1 && len == 4, r); }
+	{ int v = 0; u64 len = sizeof(v); r = S(SYS_sysctlbyname, "hw.optional.x86_64", 18, &v, &len, 0, 0); check("sysctlbyname hw.optional.x86_64 is 1", r == 0 && v == 1, r); }
+	{ int v = 0; u64 len = sizeof(v); r = S(SYS_sysctlbyname, "hw.optional.arm64", 17, &v, &len, 0, 0); check("  an Intel Mac has no hw.optional.arm64", r == -2, r); }
+#endif
 	{ u64 mem = 0, len = sizeof(mem); r = S(SYS_sysctlbyname, "hw.memsize", 10, &mem, &len, 0, 0); check("sysctlbyname hw.memsize", r == 0 && mem > (64UL << 20) && len == 8, r); }
 	{ char t[32]; u64 len = sizeof(t); r = S(SYS_sysctlbyname, "kern.ostype", 11, t, &len, 0, 0); check("sysctlbyname kern.ostype is Darwin", r == 0 && seq(t, "Darwin") && len == 7, r); }
 	{ char t[3]; u64 len = sizeof(t); r = S(SYS_sysctlbyname, "kern.ostype", 11, t, &len, 0, 0); check("  too small a buffer is ENOMEM", r == -12, r); }

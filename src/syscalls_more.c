@@ -717,7 +717,7 @@ darwin_getsockopt(struct thread *td, struct darwin_args *uap)
 #define	DARWIN_MACHINE	"arm64"
 #endif
 
-enum { K_STR, K_INT, K_U64, K_HOST, K_BOOTTIME };
+enum { K_STR, K_INT, K_U64, K_HOST, K_BOOTTIME, K_CPU };
 
 static const struct darwin_sysctl {
 	const char	*name;
@@ -754,8 +754,17 @@ static const struct darwin_sysctl {
 	{ "hw.l1icachesize",	-1, -1,	K_U64, NULL, 13 },
 	{ "hw.l2cachesize",	-1, -1,	K_U64, NULL, 14 },
 	{ "hw.tbfrequency",	-1, -1,	K_U64, NULL, 15 },
-	{ "hw.optional.x86_64",	-1, -1,	K_INT, NULL, 11 },
+#if defined(__amd64__)
+	/* from CPUID, see darwin_cpu_optional(); an Intel Mac has no hw.optional.arm64 */
+#define	CPU_OPTIONAL(n)	{ "hw.optional." n,	-1, -1,	K_CPU, n, 0 }
+	CPU_OPTIONAL("floatingpoint"), CPU_OPTIONAL("x86_64"), CPU_OPTIONAL("mmx"), CPU_OPTIONAL("sse"), CPU_OPTIONAL("sse2"), CPU_OPTIONAL("sse3"),
+	CPU_OPTIONAL("supplementalsse3"), CPU_OPTIONAL("sse4_1"), CPU_OPTIONAL("sse4_2"), CPU_OPTIONAL("aes"), CPU_OPTIONAL("rdrand"), CPU_OPTIONAL("avx1_0"),
+	CPU_OPTIONAL("f16c"), CPU_OPTIONAL("fma"), CPU_OPTIONAL("enfstrg"), CPU_OPTIONAL("bmi1"), CPU_OPTIONAL("bmi2"), CPU_OPTIONAL("adx"), CPU_OPTIONAL("hle"),
+	CPU_OPTIONAL("rtm"), CPU_OPTIONAL("mpx"), CPU_OPTIONAL("sgx"), CPU_OPTIONAL("avx2_0"), CPU_OPTIONAL("avx512f"), CPU_OPTIONAL("avx512cd"),
+	CPU_OPTIONAL("avx512dq"), CPU_OPTIONAL("avx512ifma"), CPU_OPTIONAL("avx512bw"), CPU_OPTIONAL("avx512vl"),
+#else
 	{ "hw.optional.arm64",	-1, -1,	K_INT, NULL, 11 },
+#endif
 	{ "hw.logicalcpu",	-1, -1,	K_INT, NULL, 2 },
 	{ "hw.physicalcpu",	-1, -1,	K_INT, NULL, 2 },
 };
@@ -807,6 +816,13 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 		data = (const char *)&v;
 		size = sizeof(v.i);
 		break;
+#if defined(__amd64__)
+	case K_CPU:
+		v.i = darwin_cpu_optional(e->str);
+		data = (const char *)&v;
+		size = sizeof(v.i);
+		break;
+#endif
 	case K_BOOTTIME: {
 		struct timeval bt;
 

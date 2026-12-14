@@ -15,6 +15,7 @@
 #include <x86/x86_var.h>
 #include <machine/md_var.h>
 #include <machine/cpufunc.h>
+#include <machine/specialreg.h>
 #include <vm/vm.h>
 #include <vm/vm_param.h>
 #include <vm/pmap.h>
@@ -281,6 +282,48 @@ darwin_sigframe_init(struct sysentvec *sv)
  */
 #define	DARWIN_COMMPAGE_ADDR	0x7fffffe00000UL
 static uint8_t darwin_commpage[PAGE_SIZE];
+
+/*
+ * hw.optional.<name>: what XNU answers from CPUID.  Apple's code asks it which vector unit it may use (CAVectorUnit_Examine in libAudioToolboxUtility asks for avx512f, avx2_0,
+ * avx1_0, sse4_2, sse4_1, sse3, sse2); with no answer it takes scalar paths that no Intel Mac runs, and the sample rate converter's scalar one then aborts the player.
+ * AVX and later also need the kernel to save the registers (XCR0).  Returns 0 or 1, and -1 for a name that is not in the list.
+ */
+int
+darwin_cpu_optional(const char *name)
+{
+	enum { ALWAYS, F1, F2, F7 };
+	static const struct { const char *name; int reg; uint32_t bit; bool ymm, zmm; } opt[] = {
+		{ "floatingpoint", ALWAYS }, { "x86_64", ALWAYS },
+		{ "mmx", F1, CPUID_MMX }, { "sse", F1, CPUID_SSE }, { "sse2", F1, CPUID_SSE2 },
+		{ "sse3", F2, CPUID2_SSE3 }, { "supplementalsse3", F2, CPUID2_SSSE3 }, { "sse4_1", F2, CPUID2_SSE41 }, { "sse4_2", F2, CPUID2_SSE42 },
+		{ "aes", F2, CPUID2_AESNI }, { "rdrand", F2, CPUID2_RDRAND },
+		{ "avx1_0", F2, CPUID2_AVX, true }, { "f16c", F2, CPUID2_F16C, true }, { "fma", F2, CPUID2_FMA, true },
+		{ "enfstrg", F7, CPUID_STDEXT_ERMS }, { "bmi1", F7, CPUID_STDEXT_BMI1 }, { "bmi2", F7, CPUID_STDEXT_BMI2 }, { "adx", F7, CPUID_STDEXT_ADX },
+		{ "hle", F7, CPUID_STDEXT_HLE }, { "rtm", F7, CPUID_STDEXT_RTM }, { "mpx", F7, CPUID_STDEXT_MPX }, { "sgx", F7, CPUID_STDEXT_SGX },
+		{ "avx2_0", F7, CPUID_STDEXT_AVX2, true },
+		{ "avx512f", F7, CPUID_STDEXT_AVX512F, true, true }, { "avx512cd", F7, CPUID_STDEXT_AVX512CD, true, true },
+		{ "avx512dq", F7, CPUID_STDEXT_AVX512DQ, true, true }, { "avx512ifma", F7, CPUID_STDEXT_AVX512IFMA, true, true },
+		{ "avx512bw", F7, CPUID_STDEXT_AVX512BW, true, true }, { "avx512vl", F7, CPUID_STDEXT_AVX512VL, true, true },
+	};
+	uint64_t xcr0 = (rcr4() & CR4_XSAVE) != 0 ? rxcr(XCR0) : 0;
+	u_int i;
+
+	for (i = 0; i < nitems(opt); i++) {
+		if (strcmp(opt[i].name, name) != 0)
+			continue;
+		if (opt[i].ymm && (xcr0 & XFEATURE_AVX) != XFEATURE_AVX)
+			return (0);
+		if (opt[i].zmm && (xcr0 & XFEATURE_AVX512) != XFEATURE_AVX512)
+			return (0);
+		switch (opt[i].reg) {
+		case F1: return ((cpu_feature & opt[i].bit) != 0);
+		case F2: return ((cpu_feature2 & opt[i].bit) != 0);
+		case F7: return ((cpu_stdext_feature & opt[i].bit) != 0);
+		}
+		return (1);
+	}
+	return (-1);
+}
 
 void
 darwin_commpage_init(void)
