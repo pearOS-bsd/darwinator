@@ -418,6 +418,13 @@ int cmain(void)
 	    r = S(SYS_getattrlist, "/tmp/dsc/a", &pal, pb, sizeof(pb), 0, 0);
 	    i64 pl = r == 0 ? S(427, pp, sizeof(pp), fsid, *(u64 *)(pb + 4), 0, 0) : r;
 	    check("fsgetpath of ATTR_CMN_PARENTID is the directory", pl == 9 && seq(pp, "/tmp/dsc"), pl); } }
+	  /* id 2 is the root of the volume of the fsid, whatever other volume with a root 2 was looked at last (CFURL recursed without end) */
+	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } fal = { 5, 0, 0x04000004, 0, 0, 0, 0 }; static char fb[64], fp[256]; int fsid[2] = { 0, 0 };	/* ATTR_CMN_FSID | ATTR_CMN_PARENTID */
+	    r = S(SYS_getattrlist, "/", &fal, fb, sizeof(fb), 0, 0);
+	    if (r == 0) { fsid[0] = *(int *)(fb + 4); fsid[1] = *(int *)(fb + 8); }
+	    if (r == 0) r = S(SYS_getattrlist, "/dev/null", &fal, fb, sizeof(fb), 0, 0);	/* its parent /dev has the id 2 too, and is the newest entry */
+	    i64 pl = r == 0 ? S(427, fp, sizeof(fp), fsid, 2, 0, 0) : r;
+	    check("fsgetpath of id 2 on the root volume is /", pl == 2 && seq(fp, "/"), pl); }
 
 	/* the *at family: AT_FDCWD is -2 on Darwin */
 	{ i64 dirfd = S(SYS_open, "/tmp/dsc", 0, 0, 0, 0, 0); struct dstat64 st; char lb[64]; for (i = 0; i < 64; i++) lb[i] = 0;

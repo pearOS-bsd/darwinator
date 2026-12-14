@@ -502,7 +502,11 @@ darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
 	{
 		char *kp = malloc(MAXPATHLEN, M_DARWIN, M_WAITOK);
 
-		error = darwin_idpath_lookup(td, (uint64_t)uap->a[3], kp, MAXPATHLEN);	/* an id that getattrlist handed out: its path, on any file system */
+		uint32_t fsid[2] = { 0, 0 };
+
+		if (uap->a[2] == 0 || copyin((void *)uap->a[2], fsid, sizeof(fsid)) != 0)
+			fsid[0] = 0;
+		error = darwin_idpath_lookup(td, fsid[0], (uint64_t)uap->a[3], kp, MAXPATHLEN);	/* an id that getattrlist handed out: its path, on any file system */
 		if (error == 0) {
 			l = strlen(kp) + 1;
 			error = l > bufsize ? ERANGE : copyout(kp, (void *)uap->a[0], l);

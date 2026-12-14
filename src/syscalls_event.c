@@ -1322,30 +1322,56 @@ da_idpath_add(uint64_t ino, const char *path)
 	free(old, M_DARWIN);
 }
 
-/* the path of a file id handed out before, still that file's (0), or ENOENT */
+/*
+ * The path of a file id handed out before, still that file's (0), or ENOENT.  Ids are per volume (on a Mac) and here several file systems
+ * number their root 2, so an entry of the volume `fsid` wins over any other one.  Every entry with the id is tried, newest first: a stale one
+ * (a volume that was unmounted, a file that is gone) must not hide an older one that is still right.  When a test volume had left the newest
+ * entry of id 2 behind, fsgetpath(2) failed for "/" from then on, and CFURL recursed without end while it walked up a file reference URL.
+ */
 int
-darwin_idpath_lookup(struct thread *td, uint64_t ino, char *buf, size_t len)
+darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, size_t len)
 {
 	struct stat sb;
-	u_int i, k;
-	int found;
+	u_int k, i;
+	uint32_t vol;
+	char *cand;
+	int error = ENOENT;
 
-	mtx_lock(&da_idpath_mtx);
-	for (k = 0, found = 0; k < DA_IDPATHS && !found; k++) {
+	/* id 2 is the root of a volume; "/" is what a Mac's parent id of the root must give back, whatever its number is here */
+	if (ino == 2 && (fsid == 16777225 || fsid == 16777231) && len >= 2) {
+		strlcpy(buf, "/", len);
+		return (0);
+	}
+	cand = malloc(MAXPATHLEN, M_DARWIN, M_WAITOK);
+	for (k = 0; k < DA_IDPATHS; k++) {
+		mtx_lock(&da_idpath_mtx);
 		i = (da_idpath_next - 1 - k) % DA_IDPATHS;	/* newest first */
-		if (da_idpaths[i].path != NULL && da_idpaths[i].ino == ino && strlen(da_idpaths[i].path) < len) {
-			strlcpy(buf, da_idpaths[i].path, len);
-			found = 1;
+		if (da_idpaths[i].path == NULL || da_idpaths[i].ino != ino) {
+			mtx_unlock(&da_idpath_mtx);
+			continue;
+		}
+		strlcpy(cand, da_idpaths[i].path, MAXPATHLEN);
+		mtx_unlock(&da_idpath_mtx);
+		if (ino == 2 && strcmp(cand, "/") == 0) {	/* the id a Mac gives to the parent of the root: no file here has it */
+			vol = 16777225;
+		} else {
+			if (kern_statat(td, 0, AT_FDCWD, cand, UIO_SYSSPACE, &sb) != 0 || (uint64_t)sb.st_ino != ino)
+				continue;
+			vol = darwin_from_dev(sb.st_dev);
+			if (vol == 16777225 && da_vol_of_path(cand) >= 3)
+				vol = da_fsid[da_vol_of_path(cand)];	/* as ATTR_CMN_FSID says it */
+		}
+		if (error != 0 || vol == fsid) {
+			if (strlen(cand) >= len)
+				continue;
+			strlcpy(buf, cand, len);
+			error = 0;
+			if (vol == fsid)
+				break;
 		}
 	}
-	mtx_unlock(&da_idpath_mtx);
-	if (!found)
-		return (ENOENT);
-	if (ino == 2 && strcmp(buf, "/") == 0)
-		return (0);			/* the id a Mac gives to the parent of the root */
-	if (kern_statat(td, 0, AT_FDCWD, buf, UIO_SYSSPACE, &sb) != 0 || (uint64_t)sb.st_ino != ino)
-		return (ENOENT);
-	return (0);
+	free(cand, M_DARWIN);
+	return (error);
 }
 
 static void
