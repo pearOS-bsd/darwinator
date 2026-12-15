@@ -75,6 +75,35 @@ darwin_fcntl(struct thread *td, struct darwin_args *uap)
 	case 96:			/* F_GETCONFINED */
 		td->td_retval[0] = 0;
 		return (0);
+	case 10:			/* F_SETLKWTIMEOUT, F_OFD_SETLKWTIMEOUT (struct flocktimeout: struct flock, then a timespec): take the lock, wait for it at most the timeout; */
+	case 93:			/* SQLite of the Mac waits for a write lock of a WAL database this way (without it every second BEGIN EXCLUSIVE was "database is locked"). */
+	{
+		struct { struct darwin_flock fl; int64_t tv_sec, tv_nsec; } ft;
+		sbintime_t end;
+
+		error = copyin((void *)uap->a[2], &ft, sizeof(ft));
+		if (error != 0)
+			return (error);
+		memset(&fl, 0, sizeof(fl));
+		fl.l_start = ft.fl.l_start;
+		fl.l_len = ft.fl.l_len;
+		fl.l_pid = ft.fl.l_pid;
+		fl.l_type = ft.fl.l_type;
+		fl.l_whence = ft.fl.l_whence;
+		if (ft.tv_sec < 0 || ft.tv_nsec < 0 || ft.tv_nsec >= 1000000000)
+			return (EINVAL);
+		end = sbinuptime() + (ft.tv_sec > 3600 ? 3600 : ft.tv_sec) * SBT_1S + ft.tv_nsec * SBT_1NS;
+		for (;;) {		/* the kernel's lock queue has no timeout: poll every millisecond */
+			error = kern_fcntl(td, fd, F_SETLK, (intptr_t)&fl);
+			if (error != EAGAIN && error != EACCES)
+				return (error);
+			if (sbinuptime() >= end)
+				return (EAGAIN);	/* xnu: the lock is still held after the timeout */
+			error = tsleep(&fl, PCATCH | PZERO, "dwflkt", MAX(1, hz / 1000));
+			if (error != 0 && error != EWOULDBLOCK)
+				return (error);
+		}
+	}
 	case 90:			/* F_OFD_SETLK, F_OFD_SETLKW, F_OFD_GETLK: locks owned by the open file, not the process (SQLite of the Mac takes them); FreeBSD has no such fcntl locks: */
 	case 91:			/* they become POSIX locks of the process (the same ranges; two descriptors of one process share them, which a single connection does not notice) */
 	case 92:

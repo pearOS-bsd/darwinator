@@ -222,6 +222,8 @@ int cmain(void)
 	  r = S(SYS_fcntl, fd2, 50, buf, 0, 0, 0); check("fcntl F_GETPATH", r == 0 && seq(buf, "/tmp/dsc/a"), r); S(SYS_close, fd2, 0, 0, 0, 0, 0); }
 	{ struct dflock fl = { 0, 0, 0, 3, 0 }; r = S(SYS_fcntl, fd, 8, &fl, 0, 0, 0); check("fcntl F_SETLK (write lock)", r == 0, r);
 	  fl.type = 2; r = S(SYS_fcntl, fd, 8, &fl, 0, 0, 0); check("fcntl F_SETLK (unlock)", r == 0, r); }
+	{ struct { struct dflock fl; i64 sec, nsec; } ft = { { 0, 0, 0, 3, 0 }, 1, 0 }; r = S(SYS_fcntl, fd, 93, &ft, 0, 0, 0); check("fcntl F_OFD_SETLKWTIMEOUT (write lock)", r == 0, r);
+	  ft.fl.type = 2; r = S(SYS_fcntl, fd, 93, &ft, 0, 0, 0); check("fcntl F_OFD_SETLKWTIMEOUT (unlock)", r == 0, r); }
 	check("fcntl F_FULLFSYNC", S(SYS_fcntl, fd, 51, 0, 0, 0, 0) == 0, 0);
 	check("fcntl unknown command is EINVAL", S(SYS_fcntl, fd, 9999, 0, 0, 0, 0) == -22, 0);
 	check("flock (LOCK_EX)", S(SYS_flock, fd, 2, 0, 0, 0, 0) == 0 && S(SYS_flock, fd, 8, 0, 0, 0, 0) == 0, 0);
