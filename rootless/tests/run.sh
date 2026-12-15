@@ -63,6 +63,16 @@ mkdir $M/usr/libexec/camd && cp /rescue/cat $M/usr/libexec/camd/cat	# the camera
 mkdir $M/usr/libexec/storage && cp /rescue/cp $M/usr/libexec/storage/cp
 cp /rescue/sleep $M/tmp/sleep
 cp $MK $M/usr/libexec/mkwatch				# the inheritance daemon
+# the real camera daemon (CAMD_DIR = bsd/cameracaptured of the d repository): static, with the device, the window server and tccd fixed at build time
+CAMD=
+if [ -n "${CAMD_DIR:-}" ] && [ -f "$CAMD_DIR/main.c" ]; then
+	printf '#!/bin/sh\necho "preflight: auth_value 2 auth_reason 4"\n' >$M/usr/libexec/camd/tccd; chmod 755 $M/usr/libexec/camd/tccd
+	if cc -static -O1 -std=gnu99 -DCAM_WS_SOCKET="\"$W/ws.sock\"" -DCAM_TCCD="\"$M/usr/libexec/camd/tccd\"" -DCAM_DEVICE="\"/dev/$DEV\"" -DCAM_SOCKET="\"$W/cam.sock\"" \
+	    -o $M/usr/libexec/camd/cameracaptured $CAMD_DIR/main.c $CAMD_DIR/backends.c $CAMD_DIR/camcore.c &&
+	   cc -O1 -std=gnu99 -o $W/fakews $CAMD_DIR/test/fakews.c && cc -O1 -std=gnu99 -o $W/camclient $CAMD_DIR/test/camclient.c &&
+	   cp $M/usr/libexec/camd/cameracaptured $M/usr/libexec/storage/cameracaptured; then CAMD=1
+	else echo "FAIL building cameracaptured"; fail=1; fi
+fi
 [ -n "$MACOS" ] && cp $W/rootlessdyld $M/usr/bin/rootlessdyld && cp $W/rootlessdyld $M/tmp/rootlessdyld
 cc -o $W/attach tests/attach.c || exit 1
 printf '#include <stdio.h>\n#include <unistd.h>\nint main(void) { printf("issetugid %%d\\n", issetugid()); return 0; }\n' >$W/iss.c
@@ -75,6 +85,7 @@ setextattr system com.apple.rootless.entitlements com.apple.rootless.storage.dyl
 setextattr system com.apple.rootless.entitlements com.apple.rootless.install $M/usr/libexec/mkwatch
 setextattr system com.apple.rootless.entitlements com.apple.private.test $M/usr/bin/entitled
 setextattr system com.apple.rootless.entitlements com.apple.private.camera $M/usr/libexec/camd/cat
+[ -n "$CAMD" ] && setextattr system com.apple.rootless.entitlements com.apple.private.camera $M/usr/libexec/camd/cameracaptured
 
 says "status without the policy" "System Integrity Protection status: disabled." $CSRUTIL status
 load 0x0
@@ -132,6 +143,31 @@ refused "reserved device, write"		dd if=/dev/zero of=/dev/$DEV count=1
 # the camera rule lets an entitled program in
 allowed "reserved device, entitled program (the camera daemon)" sh -c "$M/usr/libexec/camd/cat /dev/$DEV >/dev/null"
 refused "the same program without the entitlement" sh -c "$M/usr/libexec/storage/cp /dev/$DEV /dev/null"
+
+# the real camera daemon (d/bsd/cameracaptured): with the entitlement it opens the device, without it the kernel refuses and it says so
+if [ -n "$CAMD" ]; then
+	devheld() { # does process $1 have the device node open (by device name in the DV column)
+		fstat -p $1 2>/dev/null | awk -v n="$DEV" '{ if ($NF == "rw" || $NF == "r" || $NF == "w") if ($0 ~ n) f=1 } END { exit !f }'; }
+	$W/fakews $W/ws.sock 0 $W/ws.log & WS=$!; i=0; while [ ! -S $W/ws.sock ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+	$M/usr/libexec/camd/cameracaptured & CD=$!; i=0; while [ ! -S $W/cam.sock ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+	$W/camclient $W/cam.sock >$W/c1.out 2>&1 & C1=$!; sleep 1.5
+	if grep -qx ok $W/c1.out; then ok "camera daemon (entitled): the client got the camera"; else bad "camera daemon (entitled): $(cat $W/c1.out)"; fi
+	if grep -q "request id=59001 kind=1 on=1" $W/ws.log; then ok "camera daemon: the indicator was asked for first"; else bad "camera daemon: no indicator request"; fi
+	if devheld $CD; then ok "camera daemon: it holds the device"; else bad "camera daemon: device not open (fstat: $(fstat -p $CD | tail -3 | tr '\n' '|'))"; fi
+	# the window server dies: the client is told, the device is closed
+	kill $WS; wait $WS 2>/dev/null; sleep 1.5
+	if grep -qx lost $W/c1.out; then ok "camera daemon: window server gone, the client is told"; else bad "camera daemon: client not told ($(cat $W/c1.out))"; fi
+	if devheld $CD; then bad "camera daemon: the device stays open without a window server"; else ok "camera daemon: the device is closed without a window server"; fi
+	kill $C1 2>/dev/null; kill $CD; wait $CD 2>/dev/null; rm -f $W/cam.sock $W/ws.sock
+	# the same program without the entitlement: the kernel refuses the device, the daemon answers "device" and withdraws the dot
+	$W/fakews $W/ws.sock 0 $W/ws2.log & WS=$!; i=0; while [ ! -S $W/ws.sock ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+	before=$(sysctl -n security.mac.rootless.denials)
+	$M/usr/libexec/storage/cameracaptured & CD=$!; i=0; while [ ! -S $W/cam.sock ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+	$W/camclient $W/cam.sock >$W/c2.out 2>&1; 
+	if grep -qx device $W/c2.out && [ "$(sysctl -n security.mac.rootless.denials)" -gt "$before" ]; then ok "camera daemon (no entitlement): the kernel refused the device, the client got 'device'"; else bad "camera daemon (no entitlement): $(cat $W/c2.out)"; fi
+	if grep -q "on=0" $W/ws2.log; then ok "camera daemon: the indicator was withdrawn again"; else bad "camera daemon: indicator not withdrawn"; fi
+	kill $CD $WS 2>/dev/null; wait $CD $WS 2>/dev/null; rm -f $W/cam.sock $W/ws.sock
+fi
 
 # mount over a protected directory: taken away again (nullfs was loaded before the policy, which refuses kldload)
 before=$(sysctl -n security.mac.rootless.denials)

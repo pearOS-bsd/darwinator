@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: pearOS-bsd/d, ref: sip-indicator, path: d }
       - name: Build mac_rootless and check that root is refused
         uses: cross-platform-actions/action@v1.7.0
         with:
@@ -28,4 +30,4 @@ jobs:
             cd rootless
             make SYSDIR=/usr/src/sys
             make -C tools
-            sudo sh tests/run.sh || { echo "== dmesg"; dmesg | tail -60; exit 1; }
+            sudo env CAMD_DIR=$PWD/../d/bsd/cameracaptured sh tests/run.sh || { echo "== dmesg"; dmesg | tail -60; exit 1; }
