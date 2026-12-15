@@ -18,6 +18,7 @@
 #include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mbuf.h>
 #include <sys/mman.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
@@ -25,6 +26,8 @@
 #include <sys/shm.h>
 #include <sys/msg.h>
 #include <sys/signalvar.h>
+#include <sys/socket.h>
+#include <sys/socketvar.h>
 #include <sys/stat.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
@@ -734,17 +737,151 @@ darwin_pthread_fchdir(struct thread *td, struct darwin_args *uap)
 	return (sys_fchdir(td, &fa));
 }
 
+/* ---- sendmsg / recvmsg with control data: the header of a control message is the same, but Darwin aligns the data and the next message to 4 bytes
+ * (__DARWIN_ALIGN32: the data is at 12) and FreeBSD to 8 (the data is at 16).  Passed through as they were, a Mac program could not send or receive a descriptor
+ * (SCM_RIGHTS): the dns_sd client does so for every operation on a shared connection, and so does getaddrinfo. ---- */
+
+#define DARWIN_CMSG_HDR		((int)sizeof(struct cmsghdr))		/* 12 */
+#define DARWIN_CMSG_ALIGN(n)	(((n) + 3) & ~3)
+#define DARWIN_CMSG_MAX		512					/* all the control data of one message: descriptors, credentials, addresses */
+
+static int
+darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, flags) */
+{
+	struct sendmsg_args sa = { .s = (int)uap->a[0], .msg = (struct msghdr *)uap->a[1], .flags = (int)uap->a[2] };
+	struct msghdr msg;
+	struct iovec *iov;
+	struct sockaddr *to = NULL;
+	struct mbuf *control;
+	uint8_t in[DARWIN_CMSG_MAX], *out;
+	int error, off, used = 0;
+
+	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
+		return (error);
+	if (msg.msg_control == NULL || msg.msg_controllen == 0)
+		return (sys_sendmsg(td, &sa));
+	if (msg.msg_controllen > sizeof(in) || msg.msg_controllen < DARWIN_CMSG_HDR)
+		return (EINVAL);
+	if ((error = copyin(msg.msg_control, in, msg.msg_controllen)) != 0)
+		return (error);
+	control = m_get2(MCLBYTES, M_WAITOK, MT_CONTROL, 0);
+	out = mtod(control, uint8_t *);
+	memset(out, 0, MCLBYTES);
+	for (off = 0; off + DARWIN_CMSG_HDR <= (int)msg.msg_controllen;) {
+		struct cmsghdr h, *f;
+		int len;
+
+		memcpy(&h, in + off, sizeof(h));
+		if (h.cmsg_len < DARWIN_CMSG_HDR || h.cmsg_len > msg.msg_controllen - off) {
+			m_freem(control);
+			return (EINVAL);
+		}
+		len = (int)h.cmsg_len - DARWIN_CMSG_HDR;
+		if (used + (int)CMSG_SPACE(len) > MCLBYTES) {
+			m_freem(control);
+			return (EINVAL);
+		}
+		f = (struct cmsghdr *)(out + used);
+		f->cmsg_len = CMSG_LEN(len);
+		f->cmsg_level = h.cmsg_level;
+		f->cmsg_type = h.cmsg_type;
+		memcpy(CMSG_DATA(f), in + off + DARWIN_CMSG_HDR, len);
+		used += CMSG_SPACE(len);
+		off += DARWIN_CMSG_ALIGN(h.cmsg_len);
+	}
+	control->m_len = used;
+	if ((error = copyiniov(msg.msg_iov, msg.msg_iovlen, &iov, EMSGSIZE)) != 0) {
+		m_freem(control);
+		return (error);
+	}
+	msg.msg_iov = iov;
+	if (msg.msg_name != NULL) {
+		if ((error = getsockaddr(&to, msg.msg_name, msg.msg_namelen)) != 0) {
+			m_freem(control);
+			free(iov, M_IOV);
+			return (error);
+		}
+		msg.msg_name = to;
+	}
+	msg.msg_control = NULL;
+	msg.msg_controllen = 0;
+	error = kern_sendit(td, (int)uap->a[0], &msg, (int)uap->a[2], control, UIO_USERSPACE);	/* takes the mbuf */
+	free(to, M_SONAME);
+	free(iov, M_IOV);
+	return (error);
+}
+
+static int
+darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, flags) */
+{
+	struct recvmsg_args ra = { .s = (int)uap->a[0], .msg = (struct msghdr *)uap->a[1], .flags = (int)uap->a[2] };
+	struct msghdr msg;
+	struct iovec *iov, *uiov;
+	struct mbuf *control = NULL, *m;
+	uint8_t out[DARWIN_CMSG_MAX];
+	int error, room, used = 0;
+
+	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
+		return (error);
+	if (msg.msg_control == NULL || msg.msg_controllen == 0)
+		return (sys_recvmsg(td, &ra));
+	room = MIN(msg.msg_controllen, sizeof(out));
+	uiov = msg.msg_iov;
+	if ((error = copyiniov(uiov, msg.msg_iovlen, &iov, EMSGSIZE)) != 0)
+		return (error);
+	msg.msg_iov = iov;
+	msg.msg_flags = (int)uap->a[2];
+	error = kern_recvit(td, (int)uap->a[0], &msg, UIO_USERSPACE, &control);
+	free(iov, M_IOV);
+	if (error != 0)
+		goto out;
+	memset(out, 0, sizeof(out));
+	for (m = control; m != NULL; m = m->m_next) {
+		struct cmsghdr *f = mtod(m, struct cmsghdr *), h;
+		int left = m->m_len;
+
+		while (left >= (int)sizeof(*f) && f->cmsg_len >= CMSG_LEN(0) && f->cmsg_len <= left) {
+			int len = f->cmsg_len - CMSG_LEN(0);
+
+			if (used + DARWIN_CMSG_HDR + len <= room) {
+				h.cmsg_len = DARWIN_CMSG_HDR + len;
+				h.cmsg_level = f->cmsg_level;
+				h.cmsg_type = f->cmsg_type;
+				memcpy(out + used, &h, sizeof(h));
+				memcpy(out + used + DARWIN_CMSG_HDR, CMSG_DATA(f), len);
+				used = MIN(used + DARWIN_CMSG_ALIGN((int)h.cmsg_len), room);
+			} else {		/* no room: the message is dropped, and the descriptors it brought are closed */
+				msg.msg_flags |= MSG_CTRUNC;
+				if (f->cmsg_level == SOL_SOCKET && f->cmsg_type == SCM_RIGHTS)
+					for (int i = 0; i < len / (int)sizeof(int); i++)
+						(void)kern_close(td, ((int *)CMSG_DATA(f))[i]);
+			}
+			left -= MIN(CMSG_SPACE(len), left);
+			f = (struct cmsghdr *)((uint8_t *)f + CMSG_SPACE(len));
+		}
+	}
+	msg.msg_iov = uiov;
+	msg.msg_controllen = used;
+	if (used != 0)
+		error = copyout(out, msg.msg_control, used);
+	if (error == 0)
+		error = copyout(&msg, (void *)uap->a[1], sizeof(msg));
+out:
+	m_freem(control);
+	return (error);
+}
+
 static const struct {
 	int		num, nargs;
 	sy_call_t	*fn;
 	const char	*name;
 } darwin_compat[] = {
 #define	E(num, nargs, fn, name)	{ (num), (nargs), (sy_call_t *)(fn), (name) }
+	E(27,  3, darwin_recvmsg,	"recvmsg"),
+	E(28,  3, darwin_sendmsg,	"sendmsg"),
+	E(401, 3, darwin_recvmsg,	"recvmsg_nocancel"),
+	E(402, 3, darwin_sendmsg,	"sendmsg_nocancel"),
 	/* the same calls as FreeBSD's */
-	E(27,  3, sys_recvmsg,		"recvmsg"),
-	E(28,  3, sys_sendmsg,		"sendmsg"),
-	E(401, 3, sys_recvmsg,		"recvmsg_nocancel"),
-	E(402, 3, sys_sendmsg,		"sendmsg_nocancel"),
 	E(49,  2, sys_getlogin,		"getlogin"),
 	E(50,  1, sys_setlogin,		"setlogin"),
 	E(56,  1, sys_revoke,		"revoke"),
