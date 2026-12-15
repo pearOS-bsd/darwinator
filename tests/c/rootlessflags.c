@@ -34,7 +34,7 @@ int run(void)
 
 	check(flags_of(338, ROOT "/usr/bin/daemon") & SF_RESTRICTED, "stat64: a protected file is restricted");
 	check(flags_of(340, ROOT "/usr/bin/daemon") & SF_RESTRICTED, "lstat64: a protected file is restricted");
-	check(flags_of(338, ROOT "/usr/bin") & SF_NOUNLINK, "stat64: a parent of a protected path is sunlnk");
+	check(flags_of(338, ROOT "/private") & SF_NOUNLINK, "stat64: a parent of a protected path (/private) is sunlnk");
 	check(!(flags_of(340, ROOT "/usr/bin/alias") & SF_NOUNLINK) && (flags_of(340, ROOT "/usr/bin/alias") & SF_RESTRICTED),
 	    "lstat64: a protected symbolic link is restricted itself");
 	f = flags_of(338, ROOT "/usr/local");
