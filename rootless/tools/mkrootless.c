@@ -18,6 +18,7 @@
 #include <sys/param.h>
 #include <sys/extattr.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 
 #include <ctype.h>
 #include <err.h>
@@ -40,7 +41,7 @@ struct rule {
 
 static struct rule *rules;
 static int nrules;
-static int nflag, uflag, failed;
+static int nflag, uflag, failed, onlymissing;
 
 /* the rule of a path (relative to the root), inherited from its parents */
 static const struct rule *
@@ -68,6 +69,8 @@ lookup(const char *path)
 static void
 mark(const char *file, const char *name, const char *value)
 {
+	if (onlymissing && extattr_get_link(file, EXTATTR_NAMESPACE_SYSTEM, name, NULL, 0) >= 0)
+		return;
 	if (nflag) {
 		printf("%s %s %s=%s\n", uflag ? "unmark" : "mark", file, name, value);
 		return;
@@ -86,47 +89,15 @@ mark(const char *file, const char *name, const char *value)
 	}
 }
 
-int
-main(int argc, char **argv)
+/* mark everything the rules name (paths given: only those trees); with -w only what has no mark yet */
+static void
+walk(int argc, char **argv, int first, const char *root, size_t rootlen)
 {
-	const char *root = "";
-	char line[PATH_MAX + 128], full[PATH_MAX], *s, *e;
-	FILE *f;
-	int ch, i;
-	size_t g, rootlen;
+	char full[PATH_MAX], *s;
+	int i;
+	size_t g;
 
-	while ((ch = getopt(argc, argv, "nr:u")) != -1)
-		switch (ch) {
-		case 'n': nflag = 1; break;
-		case 'r': root = optarg; break;
-		case 'u': uflag = 1; break;
-		default: goto usage;
-		}
-	if (argc - optind < 1)
-		goto usage;
-	rootlen = strlen(root);
-	while (rootlen > 0 && root[rootlen - 1] == '/')
-		rootlen--;
-	if ((f = fopen(argv[optind], "r")) == NULL)
-		err(1, "%s", argv[optind]);
-	while (fgets(line, sizeof(line), f) != NULL) {
-		struct rule r = { "", "" };
-
-		line[strcspn(line, "\n")] = '\0';
-		if (line[0] == '#' || (s = strchr(line, '/')) == NULL)
-			continue;
-		e = line;
-		while (e < s && !isspace((unsigned char)*e))
-			e++;
-		snprintf(r.label, sizeof(r.label), "%.*s", (int)(e - line), line);
-		strlcpy(r.path, s, sizeof(r.path));
-		if ((rules = reallocf(rules, (nrules + 1) * sizeof(*rules))) == NULL)
-			err(1, NULL);
-		rules[nrules++] = r;
-	}
-	fclose(f);
-
-	for (i = optind + 1; i < argc; i++) {
+	for (i = first + 1; i < argc; i++) {
 		char *paths[2] = { full, NULL };
 		FTS *fts;
 		FTSENT *ent;
@@ -145,7 +116,7 @@ main(int argc, char **argv)
 		}
 		fts_close(fts);
 	}
-	for (i = 0; argc - optind == 1 && i < nrules; i++) {
+	for (i = 0; argc - first == 1 && i < nrules; i++) {
 		glob_t gl;
 
 		if (strcmp(rules[i].label, "*") == 0)
@@ -179,8 +150,67 @@ main(int argc, char **argv)
 		}
 		globfree(&gl);
 	}
-	return (failed);
+}
+
+int
+main(int argc, char **argv)
+{
+	const char *root = "";
+	char line[PATH_MAX + 128], *s, *e;
+	FILE *f;
+	int ch, wsecs = 0;
+	size_t rootlen;
+
+	while ((ch = getopt(argc, argv, "nr:uw:")) != -1)
+		switch (ch) {
+		case 'n': nflag = 1; break;
+		case 'r': root = optarg; break;
+		case 'u': uflag = 1; break;
+		case 'w': wsecs = atoi(optarg); break;
+		default: goto usage;
+		}
+	if (argc - optind < 1)
+		goto usage;
+	rootlen = strlen(root);
+	while (rootlen > 0 && root[rootlen - 1] == '/')
+		rootlen--;
+	if ((f = fopen(argv[optind], "r")) == NULL)
+		err(1, "%s", argv[optind]);
+	while (fgets(line, sizeof(line), f) != NULL) {
+		struct rule r = { "", "" };
+
+		line[strcspn(line, "\n")] = '\0';
+		if (line[0] == '#' || (s = strchr(line, '/')) == NULL)
+			continue;
+		e = line;
+		while (e < s && !isspace((unsigned char)*e))
+			e++;
+		snprintf(r.label, sizeof(r.label), "%.*s", (int)(e - line), line);
+		strlcpy(r.path, s, sizeof(r.path));
+		if ((rules = reallocf(rules, (nrules + 1) * sizeof(*rules))) == NULL)
+			err(1, NULL);
+		rules[nrules++] = r;
+	}
+	fclose(f);
+
+	if (wsecs == 0) {
+		walk(argc, argv, optind, root, rootlen);
+		return (failed);
+	}
+	/* watch mode (the daemon that gives new files of a protected directory their mark, SIP.md "Inheritance"): the policy counts
+	 * what was created unmarked in security.mac.rootless.unmarked; when the count moved, mark what has no mark yet */
+	for (u_long seen = 0, now;; sleep(wsecs)) {
+		size_t len = sizeof(now);
+
+		if (sysctlbyname("security.mac.rootless.unmarked", &now, &len, NULL, 0) != 0)
+			continue;
+		if (now == seen)
+			continue;
+		seen = now;
+		onlymissing = 1;
+		walk(argc, argv, optind, root, rootlen);
+	}
 usage:
-	fprintf(stderr, "usage: mkrootless [-nu] [-r root] rootless.conf [path ...]\n");
+	fprintf(stderr, "usage: mkrootless [-nu] [-w seconds] [-r root] rootless.conf [path ...]\n");
 	return (64);
 }

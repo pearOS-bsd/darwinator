@@ -62,6 +62,7 @@ cp /rescue/cp $M/usr/libexec/cp				# the "installer"
 mkdir $M/usr/libexec/camd && cp /rescue/cat $M/usr/libexec/camd/cat	# the camera daemon
 mkdir $M/usr/libexec/storage && cp /rescue/cp $M/usr/libexec/storage/cp
 cp /rescue/sleep $M/tmp/sleep
+cp $MK $M/usr/libexec/mkwatch				# the inheritance daemon
 [ -n "$MACOS" ] && cp $W/rootlessdyld $M/usr/bin/rootlessdyld && cp $W/rootlessdyld $M/tmp/rootlessdyld
 cc -o $W/attach tests/attach.c || exit 1
 printf '#include <stdio.h>\n#include <unistd.h>\nint main(void) { printf("issetugid %%d\\n", issetugid()); return 0; }\n' >$W/iss.c
@@ -71,6 +72,7 @@ printf '\t\t\t\t/System\n*\t\t\t\t/System/Library/Caches\n\t\t\t\t/usr\n*\t\t\t\
 allowed "mkrootless marks the tree" $MK -r $M $W/rootless.conf
 setextattr -h system com.apple.rootless.entitlements com.apple.rootless.install $M/usr/libexec/cp
 setextattr system com.apple.rootless.entitlements com.apple.rootless.storage.dyld $M/usr/libexec/storage/cp
+setextattr system com.apple.rootless.entitlements com.apple.rootless.install $M/usr/libexec/mkwatch
 setextattr system com.apple.rootless.entitlements com.apple.private.test $M/usr/bin/entitled
 setextattr system com.apple.rootless.entitlements com.apple.private.camera $M/usr/libexec/camd/cat
 
@@ -152,6 +154,12 @@ says "an entitled program is, so LD_PRELOAD is ignored" "issetugid 1" $M/usr/bin
 echo updated >$M/tmp/new
 allowed "installer (com.apple.rootless.install) replaces a protected file" $M/usr/libexec/cp $M/tmp/new $M/usr/bin/daemon
 says "new content" updated cat $M/usr/bin/daemon
+# inheritance: the installer made a file in a protected directory (counted, no mark yet); the daemon (mkrootless -w) marks it
+allowed "installer creates a file in a protected directory" $M/usr/libexec/cp $M/tmp/new $M/usr/bin/newtool
+[ "$(sysctl -n security.mac.rootless.unmarked)" -gt 0 ] && ok "the new file is counted" || bad "unmarked counter is 0"
+if lsextattr -q system $M/usr/bin/newtool | grep -q com.apple.rootless; then bad "the new file already has a mark"; else ok "a new file has no mark yet"; fi
+$M/usr/libexec/mkwatch -w 1 -r $M $W/rootless.conf /usr & WATCH=$!; sleep 4; kill $WATCH 2>/dev/null; wait $WATCH 2>/dev/null
+says "the daemon gave the new file its mark" "com.apple.rootless" lsextattr -q system $M/usr/bin/newtool
 allowed "com.apple.rootless.storage.dyld writes its data" $M/usr/libexec/storage/cp $M/tmp/new $M/private/dyld/cache
 refused "but not another protected file"	$M/usr/libexec/storage/cp $M/tmp/new $M/usr/bin/daemon
 refused "root without it cannot write the data"	cp $M/tmp/new $M/private/dyld/cache
