@@ -58,7 +58,7 @@ echo original >$M/private/dyld/cache
 ln -s daemon $M/usr/bin/alias
 cp /rescue/sleep $M/usr/bin/sleep			# /rescue: static, chooses the tool by its name
 cp /rescue/cp $M/usr/libexec/cp				# the "installer"
-cp /rescue/dd $M/usr/libexec/camd			# the camera daemon
+mkdir $M/usr/libexec/camd && cp /rescue/cat $M/usr/libexec/camd/cat	# the camera daemon
 mkdir $M/usr/libexec/storage && cp /rescue/cp $M/usr/libexec/storage/cp
 cp /rescue/sleep $M/tmp/sleep
 cc -o $W/attach tests/attach.c || exit 1
@@ -70,7 +70,7 @@ allowed "mkrootless marks the tree" $MK -r $M $W/rootless.conf
 setextattr -h system com.apple.rootless.entitlements com.apple.rootless.install $M/usr/libexec/cp
 setextattr system com.apple.rootless.entitlements com.apple.rootless.storage.dyld $M/usr/libexec/storage/cp
 setextattr system com.apple.rootless.entitlements com.apple.private.test $M/usr/bin/entitled
-setextattr system com.apple.rootless.entitlements com.apple.private.camera $M/usr/libexec/camd
+setextattr system com.apple.rootless.entitlements com.apple.private.camera $M/usr/libexec/camd/cat
 
 says "status without the policy" "System Integrity Protection status: disabled." $CSRUTIL status
 load 0x0
@@ -123,7 +123,8 @@ refused "reserved device, read"			dd if=/dev/$DEV of=/dev/null count=1
 refused "reserved device, write"		dd if=/dev/zero of=/dev/$DEV count=1
 
 # the camera rule lets an entitled program in
-allowed "reserved device, entitled program (the camera daemon)" $M/usr/libexec/camd if=/dev/$DEV of=/dev/null count=1
+allowed "reserved device, entitled program (the camera daemon)" sh -c "$M/usr/libexec/camd/cat /dev/$DEV >/dev/null"
+refused "the same program without the entitlement" sh -c "$M/usr/libexec/storage/cp /dev/$DEV /dev/null"
 
 # mount over a protected directory: taken away again (nullfs was loaded before the policy, which refuses kldload)
 before=$(sysctl -n security.mac.rootless.denials)

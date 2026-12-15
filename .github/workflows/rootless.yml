@@ -20,6 +20,7 @@ jobs:
           shell: sh
           run: |
             set -e
+            sudo pkg install -y python3 >/dev/null 2>&1
             REL="$(freebsd-version -u | sed 's/-p[0-9]*$//')"
             fetch -q -o /tmp/src.txz "https://download.freebsd.org/releases/amd64/$REL/src.txz"
             sudo tar -xf /tmp/src.txz -C / usr/src/sys
