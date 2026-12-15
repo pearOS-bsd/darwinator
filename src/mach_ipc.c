@@ -222,6 +222,7 @@ kp_new(int kind)
 }
 
 static void kmsg_free(struct kmsg *m);
+static void mq_wake(struct kport *p);
 static void kmsg_discard(struct kmsg *m);
 static void kq_post(struct kport *p);
 static void kq_post_set(struct kport *set);
@@ -471,13 +472,13 @@ port_die(struct kport *p)
 		notify_dead_name(np, p->dn_name);
 		kp_unref(np);
 	}
-	wakeup(p);
+	mq_wake(p);
 	while ((m = TAILQ_FIRST(&p->q)) != NULL) {
 		TAILQ_REMOVE(&p->q, m, link);
 		kmsg_discard(m);
 	}
 	p->qn = 0;
-	wakeup(p);
+	mq_wake(p);
 	wakeup(&p->q);			/* the senders that wait for room in the queue */
 }
 
@@ -574,6 +575,22 @@ static void
 kq_post_set(struct kport *set)
 {
 	KNOTE_UNLOCKED(&set->kl, 0);
+}
+
+/* wake what sleeps for a message on this port: a thread that receives on the port, on the port set it is a member of, or on one of the other sets.  The kernel's own messages (the replies of the routines it
+ * answers itself, no-more-senders and dead-name notifications) woke the port only: a thread blocked on the port set of a run loop slept until some other message came, a resize request or a timer tick of a
+ * Finder window was handled 6 s late, until the next click (e2e s36); send_msg and the timers already woke the sets */
+static void
+mq_wake(struct kport *p)
+{
+	int xi;
+
+	wakeup(p);
+	if (p->set != NULL)
+		wakeup(p->set);
+	for (xi = 0; xi < NXSET; xi++)
+		if (p->xset[xi] != NULL)
+			wakeup(p->xset[xi]);
 }
 
 static int
@@ -2151,7 +2168,7 @@ mig_reply(struct ktask *t, struct kmsg *req, int id, int kr, struct kport *give,
 		wr32(d, 32, (uint32_t)kr);
 	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
-	wakeup(rp);
+	mq_wake(rp);
 	(void)t;
 }
 
@@ -2174,7 +2191,7 @@ notify_id(struct kport *to, int nid, uint32_t arg)
 	wr32(d, 32, arg);
 	MQ_ENQ(&to->q, r);
 	to->qn++; kq_post(to);
-	wakeup(to);
+	mq_wake(to);
 }
 
 static void
@@ -2293,7 +2310,7 @@ mig_reply_data(struct kmsg *req, int id, int kr, const void *data, size_t datale
 		memcpy(d + 36, data, datalen);
 	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
-	wakeup(rp);
+	mq_wake(rp);
 }
 
 static uint32_t
@@ -2353,7 +2370,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			rd[28 + 10] = disp == MM_MAKE_SEND_ONCE ? 18 : 17; rd[28 + 11] = 0;
 			TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 			m->reply.port->qn++; kq_post(m->reply.port);
-			wakeup(m->reply.port);
+			mq_wake(m->reply.port);
 			return (true);
 		}
 	case 3217:					/* mach_port_get_attributes(task, name, flavor, *info, *count) */
@@ -2523,7 +2540,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			memcpy(rd + 68, buf9, sizeof(buf9));
 			TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 			m->reply.port->qn++; kq_post(m->reply.port);
-			wakeup(m->reply.port);
+			mq_wake(m->reply.port);
 			return (true);
 		}
 	case 4808:					/* mach_vm_read_overwrite(task, address, size, data, *outsize): into the memory of the caller */
@@ -2562,7 +2579,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 				wr32(rd, 52, (uint32_t)size);
 				TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 				m->reply.port->qn++; kq_post(m->reply.port);
-				wakeup(m->reply.port);
+				mq_wake(m->reply.port);
 			} else
 				free(kb, M_DARWIN_IPC);
 			return (true);
@@ -2904,7 +2921,7 @@ bootstrap_server(struct thread *td, struct ktask *t, struct kport *dest, struct 
 	wr32(rd, 4, r->size);
 	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
-	wakeup(rp);
+	mq_wake(rp);
 }
 
 
@@ -3068,7 +3085,7 @@ io_reply_null_port(struct kmsg *m, int id)
 	rd[28 + 10] = MM_MOVE_SEND_ONCE; rd[28 + 11] = 0;
 	MQ_ENQ(&rp->q, r);
 	rp->qn++; kq_post(rp);
-	wakeup(rp);
+	mq_wake(rp);
 }
 
 /* the request has the form NDR(8) + offset(4) + count(4) + the string at 40: the string of an inband parameter */
@@ -3252,7 +3269,7 @@ io_reply_in_buffer(struct ktask *t, struct kmsg *m, int id, const uint8_t *val, 
 	{ uint64_t l64 = len; memcpy(rd + 56, &l64, 8); }	/* bufsize: the length of the value */
 	TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 	m->reply.port->qn++; kq_post(m->reply.port);
-	wakeup(m->reply.port);
+	mq_wake(m->reply.port);
 }
 
 /* IOSurfaceRoot user client: the request of io_connect_method as MIG packs it (iosurface.c does the work) */
@@ -3638,7 +3655,7 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		rd[28 + 10] = MM_MOVE_SEND; rd[28 + 11] = 0;
 		TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 		m->reply.port->qn++; kq_post(m->reply.port);
-		wakeup(m->reply.port);
+		mq_wake(m->reply.port);
 		kp_unref(cp);
 		if (darwin_debug >= 1)
 			printf("darwinator: IOKit: a connection to %s\n", io_nodes[node].name);
@@ -3841,7 +3858,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			*(uint64_t *)(rd + 48) = size;
 			TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 			m->reply.port->qn++; kq_post(m->reply.port);
-			wakeup(m->reply.port);
+			mq_wake(m->reply.port);
 		}
 		break;
 	case 4811:				/* mach_vm_map(task, *address, size, mask, flags, object, offset, copy, cur, max, inherit) with an object: the pages of a memory entry mapped into the task */
@@ -3989,7 +4006,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				rd[28 + 10] = MM_MOVE_SEND; rd[28 + 11] = 0;
 				TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 				m->reply.port->qn++; kq_post(m->reply.port);
-				wakeup(m->reply.port);
+				mq_wake(m->reply.port);
 			}
 			break;
 		}
@@ -4041,7 +4058,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				rd[28 + 10] = MM_MOVE_SEND_ONCE; rd[28 + 11] = 0;
 				TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 				m->reply.port->qn++; kq_post(m->reply.port);
-				wakeup(m->reply.port);
+				mq_wake(m->reply.port);
 			}
 		}
 		break;
@@ -4072,7 +4089,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			wr32(rd, 68, n); wr32(rd, 72, n);
 			MQ_ENQ(&rp->q, r);
 			rp->qn++; kq_post(rp);
-			wakeup(rp);
+			mq_wake(rp);
 		}
 		break;
 	case 206:				/* host_get_clock_service(host, clock_id (0 system, 1 calendar), *clock): the reply carries a send right to a clock port */
@@ -4138,7 +4155,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 	case 3419:				/* semaphore_destroy(task, semaphore): the semaphore comes as a port descriptor */
 		if (m->ncarry == 1 && m->carry[0].port != NULL && m->carry[0].port->kind == KP_SEM) {
 			m->carry[0].port->dead = true;
-			wakeup(m->carry[0].port);
+			mq_wake(m->carry[0].port);
 			mig_reply(t, m, id, 0, NULL, NULL, 0, NULL, 0);
 		} else
 			mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
