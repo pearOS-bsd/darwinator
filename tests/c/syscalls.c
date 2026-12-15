@@ -641,6 +641,48 @@ int cmain(void)
 	    for (k = 0; k < 64; k++) rb[k] = 0;
 	    kr5 = dmach7(31, (i64)rb, 2 | 0x100, 0, 256, N, 500, 0);
 	    check("  the no-more-senders notification (id 70) arrives when the last send right goes", kr5 == 0 && rb[5] == 70, kr5 * 1000 + rb[5]); }
+	  /* no-more-senders, more than 32 requests at once (there was room for 32, the rest were dropped), a right that travels in a queued message, a message that is thrown away */
+	  { unsigned N = 0, Q = 0, q[64], rb[64]; unsigned rpm = (unsigned)dmach(26, 0, 0, 0, 0, 0, 0); static unsigned pp[100]; int k, i, got = 0, asked = 0; i64 kr5;
+	    dmach(16, (i64)task, 1, (i64)&N, 0, 0, 0);
+	    for (i = 0; i < 100; i++) {
+		    dmach(16, (i64)task, 1, (i64)&pp[i], 0, 0, 0); dmach(21, (i64)task, pp[i], pp[i], 20, 0, 0);
+		    for (k = 0; k < 64; k++) q[k] = 0;
+		    q[0] = 19 | (21 << 8) | 0x80000000u; q[1] = 60; q[2] = (unsigned)task; q[3] = rpm; q[5] = 3213; q[6] = 1; q[7] = N; q[9] = (21u << 16); q[12] = pp[i]; q[13] = 70; q[14] = 1;
+		    if (dmach7(31, (i64)q, 3, 60, 256, rpm, 2000, 0) == 0 && q[5] == 3313) asked++;
+		    dmach(19, (i64)task, pp[i], 0, -1, 0, 0);
+		    for (k = 0; k < 64; k++) rb[k] = 0;
+		    if (dmach7(31, (i64)rb, 2 | 0x100, 0, 256, N, 200, 0) == 0 && rb[5] == 70) got++;
+		    dmach(21, (i64)task, pp[i], pp[i], 20, 0, 0);		/* a right again and a new request: it stays pending */
+		    for (k = 0; k < 64; k++) q[k] = 0;
+		    q[0] = 19 | (21 << 8) | 0x80000000u; q[1] = 60; q[2] = (unsigned)task; q[3] = rpm; q[5] = 3213; q[6] = 1; q[7] = N; q[9] = (21u << 16); q[12] = pp[i]; q[13] = 70; q[14] = 1;
+		    dmach7(31, (i64)q, 3, 60, 256, rpm, 2000, 0);
+	    }
+	    for (i = 0; i < 100; i++) dmach(19, (i64)task, pp[i], 0, -1, 0, 0);
+	    for (i = 0; i < 100; i++) { for (k = 0; k < 64; k++) rb[k] = 0; if (dmach7(31, (i64)rb, 2 | 0x100, 0, 256, N, 200, 0) == 0 && rb[5] == 70) got++; }
+	    check("  100 ports with a pending request each: every notification arrives", asked == 100 && got == 200, got);
+	    { unsigned P = 0, m3[10], r3[64];
+	      dmach(16, (i64)task, 1, (i64)&P, 0, 0, 0); dmach(16, (i64)task, 1, (i64)&Q, 0, 0, 0); dmach(21, (i64)task, Q, Q, 20, 0, 0);
+	      for (k = 0; k < 64; k++) q[k] = 0;
+	      q[0] = 19 | (21 << 8) | 0x80000000u; q[1] = 60; q[2] = (unsigned)task; q[3] = rpm; q[5] = 3213; q[6] = 1; q[7] = N; q[9] = (21u << 16); q[12] = P; q[13] = 70; q[14] = 1;
+	      dmach7(31, (i64)q, 3, 60, 256, rpm, 2000, 0);
+	      m3[0] = 0x80000000u | 19; m3[1] = 40; m3[2] = Q; m3[3] = 0; m3[4] = 0; m3[5] = 62; m3[6] = 1; m3[7] = P; m3[8] = 0; m3[9] = 20 << 16;
+	      kr5 = dmach7(31, (i64)m3, 1, 40, 0, 0, 0, 0);
+	      dmach(21, (i64)task, P, P, 20, 0, 0); dmach(19, (i64)task, P, 0, -1, 0, 0);
+	      for (k = 0; k < 64; k++) rb[k] = 0;
+	      check("  no notification while a send right is in a queued message", kr5 == 0 && dmach7(31, (i64)rb, 2 | 0x100, 0, 256, N, 30, 0) == 0x10004003, rb[5]);
+	      for (k = 0; k < 64; k++) r3[k] = 0;
+	      kr5 = dmach7(31, (i64)r3, 2, 0, 256, Q, 0, 0); dmach(19, (i64)task, P, 0, -1, 0, 0);
+	      for (k = 0; k < 64; k++) rb[k] = 0;
+	      check("  it arrives when the receiver has given that right back", kr5 == 0 && dmach7(31, (i64)rb, 2 | 0x100, 0, 256, N, 500, 0) == 0 && rb[5] == 70, rb[5]);
+	      dmach(16, (i64)task, 1, (i64)&P, 0, 0, 0);
+	      for (k = 0; k < 64; k++) q[k] = 0;
+	      q[0] = 19 | (21 << 8) | 0x80000000u; q[1] = 60; q[2] = (unsigned)task; q[3] = rpm; q[5] = 3213; q[6] = 1; q[7] = N; q[9] = (21u << 16); q[12] = P; q[13] = 70; q[14] = 1;
+	      dmach7(31, (i64)q, 3, 60, 256, rpm, 2000, 0);
+	      m3[0] = 0x80000000u | 19; m3[1] = 40; m3[2] = Q; m3[3] = 0; m3[4] = 0; m3[5] = 63; m3[6] = 1; m3[7] = P; m3[8] = 0; m3[9] = 20 << 16;
+	      dmach7(31, (i64)m3, 1, 40, 0, 0, 0, 0);
+	      dmach(19, (i64)task, Q, 1 /* RECEIVE */, -1, 0, 0); dmach(19, (i64)task, Q, 0, -1, 0, 0);	/* the queue dies with the message in it */
+	      for (k = 0; k < 64; k++) rb[k] = 0;
+	      check("  it arrives when the message that carried the right is thrown away", dmach7(31, (i64)rb, 2 | 0x100, 0, 256, N, 500, 0) == 0 && rb[5] == 70, rb[5]); } }
 	  /* the port routines of the task port as messages: mach_port_allocate (3204), get_refs (3207), destroy (3205), get_srights (3222) */
 	  { unsigned q[64], N2 = 0; unsigned rpm = (unsigned)dmach(26, 0, 0, 0, 0, 0, 0); int k; i64 kr5;
 	    for (k = 0; k < 64; k++) q[k] = 0;

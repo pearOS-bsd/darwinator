@@ -130,6 +130,9 @@ struct kport {
 	struct kport	*ns_port;		/* a no-more-senders notification (id 70) is sent here when no task has a send right to this port */
 	uint32_t	mscount;		/* the make-send count: send rights made from the receive right (MAKE_SEND), as XNU counts them */
 	uint32_t	ns_sync;		/* the no-more-senders request fires only once mscount >= this (XNU: ipc_port_nsrequest) */
+	int		srights;		/* the send rights that the tasks' names hold (XNU: ip_srights), kept by e_send() */
+	bool		nsdirty;		/* on ns_dirty: ns_check() looks at the port */
+	STAILQ_ENTRY(kport) nslink;
 	uint32_t	dn_name;		/* the name that the requester has for this port */
 	struct timeout_task *timer;		/* KP_PORT made by mk_timer_create: the expiry sends a message to the port itself */
 	bool		dbglong;		/* debug 3: the last arm was for more than 5 ms (the display link, not the 1 ms timers of a run loop) */
@@ -224,6 +227,38 @@ static void kq_post(struct kport *p);
 static void kq_post_set(struct kport *set);
 static void set_leave(struct kport *p);
 
+/*
+ * No-more-senders requests.  A port is looked at only when one of its send rights went away (e_send, a message thrown away, a new request): the old table of 32 requests was full
+ * after a few minutes of a session (every later request was dropped without a word), and it counted the rights of all 32 by scanning every name of every task on every
+ * mach_port_deallocate (16-60 ms under the lock with 110000 names: the whole desktop slowed down, a new Finder window took 22 s).
+ */
+static STAILQ_HEAD(, kport) ns_dirty = STAILQ_HEAD_INITIALIZER(ns_dirty);
+
+static void
+ns_mark(struct kport *p)
+{
+	if (p != NULL && p->ns_port != NULL && !p->nsdirty) {
+		p->nsdirty = true; p->refs++;
+		STAILQ_INSERT_TAIL(&ns_dirty, p, nslink);
+	}
+}
+
+/* the only way to change the send rights of a name: the count of the port follows */
+static void
+e_send(struct kent *e, int delta)
+{
+	e->send += delta;
+	e->port->srights += delta;
+	if (delta < 0)
+		ns_mark(e->port);
+}
+
+static bool
+disp_is_send(int disp)
+{
+	return (disp == MM_MOVE_SEND || disp == MM_COPY_SEND || disp == MM_MAKE_SEND);
+}
+
 static void
 kp_unref(struct kport *p)
 {
@@ -259,18 +294,30 @@ static void
 kmsg_free(struct kmsg *m)
 {
 	int i, j;
+	bool held = sx_xlocked(&km_sx);		/* some senders that give up free their message after they dropped the lock: the reference counts and ns_dirty need it */
+
+	if (!held)
+		sx_xlock(&km_sx);
 
 	if (m->reply.port != NULL) kp_unref(m->reply.port);
-	for (i = 0; i < m->ncarry; i++) kp_unref(m->carry[i].port);
+	for (i = 0; i < m->ncarry; i++) {
+		if (disp_is_send(m->carry[i].disp)) ns_mark(m->carry[i].port);	/* not received (right_in clears the port) */
+		kp_unref(m->carry[i].port);
+	}
 	for (i = 0; i < m->nool; i++) {
 		if (m->ool[i].data != NULL) free(m->ool[i].data, M_DARWIN_IPC);
 		if (m->ool[i].ports != NULL) {
-			for (j = 0; j < (int)m->ool[i].count; j++) kp_unref(m->ool[i].ports[j]);
+			for (j = 0; j < (int)m->ool[i].count; j++) {
+				if (disp_is_send(m->ool[i].disp)) ns_mark(m->ool[i].ports[j]);
+				kp_unref(m->ool[i].ports[j]);
+			}
 			free(m->ool[i].ports, M_DARWIN_IPC);
 		}
 	}
 	free(m->data, M_DARWIN_IPC);
 	free(m, M_DARWIN_IPC);
+	if (!held)
+		sx_xunlock(&km_sx);
 }
 
 static void sonce_destroyed(struct kport *p, int n);
@@ -357,7 +404,7 @@ ent_add(struct ktask *t, struct kport *p, int right_kind)
 	}
 	switch (right_kind) {
 	case MM_MOVE_RECEIVE: e->recv = true; break;
-	case MM_MOVE_SEND: case MM_COPY_SEND: case MM_MAKE_SEND: e->send++; break;
+	case MM_MOVE_SEND: case MM_COPY_SEND: case MM_MAKE_SEND: e_send(e, 1); break;
 	case MM_MOVE_SEND_ONCE: case MM_MAKE_SEND_ONCE: e->sonce++; break;
 	default: break;
 	}
@@ -411,6 +458,12 @@ port_die(struct kport *p)
 	p->dead = true;
 	p->set = NULL;
 	memset(p->xset, 0, sizeof(p->xset));
+	if (p->ns_port != NULL) {		/* a no-senders request goes with the port (and a port that asked to be told itself would keep itself alive) */
+		struct kport *np = p->ns_port;
+
+		p->ns_port = NULL;
+		kp_unref(np);
+	}
 	if (p->dn_port != NULL) {
 		struct kport *np = p->dn_port;
 
@@ -640,7 +693,7 @@ darwin_port_construct(struct thread *td, struct darwin_args *uap)
 	if (e == NULL) { kp_unref(p); kr = KERN_NO_SPACE; }
 	else {
 		if (flags & 0x10)
-			e->send++;
+			e_send(e, 1);
 		name = e->name;
 	}
 	sx_xunlock(&km_sx);
@@ -661,7 +714,7 @@ darwin_port_destruct(struct thread *td, struct darwin_args *uap)
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[1])) != NULL) {
 		kr = KERN_SUCCESS;
 		if (e->recv) { e->recv = false; port_die(e->port); }
-		if (srdelta < 0 && e->send >= -srdelta) e->send += srdelta;
+		if (srdelta < 0 && e->send >= -srdelta) e_send(e, srdelta);
 		ent_drop_if_empty(e);
 		ns_check();
 	}
@@ -744,7 +797,7 @@ darwin_port_insert_right(struct thread *td, struct darwin_args *uap)	/* (target,
 	t = kt_task(td->td_proc);
 	if (t != NULL && (e = ent_by_name(t, (uint32_t)uap->a[2])) != NULL && (uint32_t)uap->a[1] == (uint32_t)uap->a[2]) {
 		if ((disp == MM_MAKE_SEND && e->recv) || ((disp == MM_COPY_SEND || disp == MM_MOVE_SEND) && e->send > 0)) {
-			if (disp != MM_MOVE_SEND) e->send++;
+			if (disp != MM_MOVE_SEND) e_send(e, 1);
 			if (disp == MM_MAKE_SEND) e->port->mscount++;
 			kr = KERN_SUCCESS;
 		} else
@@ -775,7 +828,7 @@ darwin_port_deallocate(struct thread *td, struct darwin_args *uap)	/* (target, n
 
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[1])) != NULL) {
-		if (e->send > 0) { e->send--; kr = KERN_SUCCESS; }
+		if (e->send > 0) { e_send(e, -1); kr = KERN_SUCCESS; }
 		else if (e->sonce > 0) { e->sonce--; kr = KERN_SUCCESS; sonce_destroyed(e->port, 1); }
 		else if (e->recv) kr = KERN_INVALID_RIGHT;
 		ent_drop_if_empty(e);
@@ -800,10 +853,10 @@ darwin_port_mod_refs(struct thread *td, struct darwin_args *uap)	/* (target, nam
 			port_die(e->port);
 			kr = KERN_SUCCESS;
 		} else if (right == MACH_PORT_RIGHT_SEND && delta < 0 && e->send >= -delta) {
-			e->send += delta; kr = KERN_SUCCESS;
+			e_send(e, delta); kr = KERN_SUCCESS;
 			ns_check();
 		} else if (right == MACH_PORT_RIGHT_SEND && delta > 0 && e->send > 0) {
-			e->send += delta; kr = KERN_SUCCESS;
+			e_send(e, delta); kr = KERN_SUCCESS;
 		} else if (right == MACH_PORT_RIGHT_SEND_ONCE && delta < 0 && e->sonce >= -delta) {
 			e->sonce += delta; kr = KERN_SUCCESS;
 			sonce_destroyed(e->port, -delta);
@@ -843,7 +896,7 @@ self_port(struct thread *td, uint32_t name)
 
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, name)) != NULL && e->send < 4096)
-		e->send++;
+		e_send(e, 1);
 	sx_xunlock(&km_sx);
 	td->td_retval[0] = name;
 	return (0);
@@ -901,7 +954,7 @@ darwin_self_thread(struct thread *td, struct darwin_args *uap __unused)
 			th->refs--;
 		}
 		if (e != NULL) {
-			if (e->send < 4096) e->send++;
+			if (e->send < 4096) e_send(e, 1);
 			name = e->name;
 		}
 	}
@@ -1455,7 +1508,7 @@ right_out(struct ktask *t, uint32_t name, int disp, struct kcarry *c)
 		return (KERN_INVALID_NAME);
 	switch (disp) {
 	case MM_MOVE_RECEIVE: if (!e->recv) return (KERN_INVALID_RIGHT); e->recv = false; break;
-	case MM_MOVE_SEND: if (e->send < 1) return (KERN_INVALID_RIGHT); e->send--; break;
+	case MM_MOVE_SEND: if (e->send < 1) return (KERN_INVALID_RIGHT); e_send(e, -1); break;
 	case MM_COPY_SEND: if (e->send < 1) return (KERN_INVALID_RIGHT); break;
 	case MM_MAKE_SEND: case MM_MAKE_SEND_ONCE: if (!e->recv) return (KERN_INVALID_RIGHT); if (disp == MM_MAKE_SEND) e->port->mscount++; break;
 	case MM_MOVE_SEND_ONCE: if (e->sonce < 1) return (KERN_INVALID_RIGHT); e->sonce--; break;
@@ -1559,7 +1612,7 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 	/* the destination right is used up (or only looked at) */
 	switch (rdisp) {
 	case MM_COPY_SEND: if (de->send < 1 && !de->recv) goto bad_right; break;
-	case MM_MOVE_SEND: if (de->send < 1) goto bad_right; de->send--; break;
+	case MM_MOVE_SEND: if (de->send < 1) goto bad_right; e_send(de, -1); break;
 	case MM_MAKE_SEND: case MM_MAKE_SEND_ONCE: if (!de->recv) goto bad_right; if (rdisp == MM_MAKE_SEND) de->port->mscount++; break;
 	case MM_MOVE_SEND_ONCE: if (de->sonce < 1) goto bad_right; de->sonce--; break;
 	default: goto bad_right;
@@ -2131,8 +2184,6 @@ notify_dead_name(struct kport *to, uint32_t name)
 }
 
 /* the ports that have a no-more-senders request (each holds a reference); checked whenever a send right goes away */
-#define	NS_N	32
-static struct kport *ns_list[NS_N];
 
 /* debugging (kern.darwinator.debug >= 2): the process that holds the receive right of a port (or of the set it is in), 0 when none */
 static pid_t
@@ -2155,43 +2206,67 @@ port_receiver_pid(struct kport *p, int *inset)
 	}
 }
 
-static int
-ns_sends(struct kport *p)
+/* a send right for the port is on its way in a queued message (XNU counts it: no notification while it is) */
+static bool
+ns_queued_in(struct kport *q, struct kport *p)
 {
-	int i, j, n = 0;
+	struct kmsg *m;
+	int i, j;
 
-	for (i = 0; i < KT_N; i++) {
-		if (kt_tab[i] == NULL || !kt_tab[i]->used)
-			continue;
-		for (j = 0; j < KE_CNT(kt_tab[i]); j++)
-			if (KENT(kt_tab[i], j)->used && KENT(kt_tab[i], j)->port == p)
-				n += KENT(kt_tab[i], j)->send;
+	TAILQ_FOREACH(m, &q->q, link) {
+		for (i = 0; i < m->ncarry; i++)
+			if (m->carry[i].port == p && disp_is_send(m->carry[i].disp))
+				return (true);
+		for (i = 0; i < m->nool; i++)
+			if (m->ool[i].ports != NULL && disp_is_send(m->ool[i].disp))
+				for (j = 0; j < (int)m->ool[i].count; j++)
+					if (m->ool[i].ports[j] == p)
+						return (true);
 	}
-	return (n);
+	return (false);
+}
+
+/* the send rights that no name holds: in messages not yet received and in the special and registered slots of the tasks (only asked when no name is left) */
+static bool
+ns_elsewhere(struct kport *p)
+{
+	struct ktask *t;
+	int i, j;
+
+	if (p == boot_global)
+		return (true);
+	for (i = 0; i < KT_N; i++) {
+		if ((t = kt_tab[i]) == NULL || !t->used)
+			continue;
+		for (j = 0; j < 8; j++)
+			if (t->special[j] == p)
+				return (true);
+		for (j = 0; j < 3; j++)
+			if (t->reg[j] == p)
+				return (true);
+		for (j = 0; j < KE_CNT(t); j++)
+			if (KENT(t, j)->used && KENT(t, j)->recv && ns_queued_in(KENT(t, j)->port, p))
+				return (true);
+	}
+	return (false);
 }
 
 static void
 ns_check(void)
 {
-	int i;
+	struct kport *p;
 
-	for (i = 0; i < NS_N; i++) {
-		struct kport *p = ns_list[i];
-
-		if (p == NULL)
-			continue;
-		if (p->dead || p->ns_port == NULL) {
-			ns_list[i] = NULL;
-			kp_unref(p);
-		} else if (ns_sends(p) == 0 && p->mscount >= p->ns_sync) {	/* XNU: no senders and the make-send count has reached the sync of the request */
+	while ((p = STAILQ_FIRST(&ns_dirty)) != NULL) {
+		STAILQ_REMOVE_HEAD(&ns_dirty, nslink);
+		p->nsdirty = false;
+		if (!p->dead && p->ns_port != NULL && p->srights == 0 && p->mscount >= p->ns_sync && !ns_elsewhere(p)) {	/* XNU: no senders and the make-send count has reached the sync of the request */
 			struct kport *np = p->ns_port;
 
 			p->ns_port = NULL;
 			notify_id(np, 70, p->mscount);		/* MACH_NOTIFY_NO_SENDERS: the make-send count follows the NDR */
 			kp_unref(np);
-			ns_list[i] = NULL;
-			kp_unref(p);
 		}
+		kp_unref(p);
 	}
 }
 
@@ -2582,15 +2657,15 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			if (id == 3205 || id == 3232) {
 				if (e->recv) { e->recv = false; port_die(e->port); }
 				if (e->sonce > 0) sonce_destroyed(e->port, e->sonce);
-				e->send = 0; e->sonce = 0;
+				e_send(e, -e->send); e->sonce = 0;
 			} else if (id == 3206) {
-				if (e->send > 0) e->send--;
+				if (e->send > 0) e_send(e, -1);
 				else if (e->sonce > 0) { e->sonce--; sonce_destroyed(e->port, 1); }
 				else if (e->recv) kr = KERN_INVALID_RIGHT;
 			} else if (id == 3208) {
 				kr = KERN_INVALID_RIGHT;
 				if (right == MACH_PORT_RIGHT_RECEIVE && e->recv && delta < 0) { e->recv = false; port_die(e->port); kr = KERN_SUCCESS; }
-				else if (right == MACH_PORT_RIGHT_SEND && e->send > 0 && e->send + delta >= 0) { e->send += delta; kr = KERN_SUCCESS; }
+				else if (right == MACH_PORT_RIGHT_SEND && e->send > 0 && e->send + delta >= 0) { e_send(e, delta); kr = KERN_SUCCESS; }
 				else if (right == MACH_PORT_RIGHT_SEND_ONCE && e->sonce > 0 && e->sonce + delta >= 0) { e->sonce += delta; kr = KERN_SUCCESS; if (delta < 0) sonce_destroyed(e->port, -delta); }
 			} else {
 				a = right == MACH_PORT_RIGHT_SEND ? e->send : right == MACH_PORT_RIGHT_RECEIVE ? (e->recv ? 1 : 0) : right == MACH_PORT_RIGHT_SEND_ONCE ? e->sonce : 0;
@@ -2623,7 +2698,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			struct kent *e = m->size >= 36 ? ent_by_name(t, rd32(d, 32)) : NULL;
 
 			if (e == NULL || !e->recv) { mig_reply_data(m, id, e == NULL ? KERN_INVALID_NAME : KERN_INVALID_RIGHT, NULL, 0); return (true); }
-			a = (uint32_t)ns_sends(e->port);
+			a = (uint32_t)e->port->srights;
 			mig_reply_data(m, id, 0, &a, 4);
 			return (true);
 		}
@@ -3941,15 +4016,9 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 
 			if (e == NULL) { mig_reply(t, m, id, KERN_INVALID_NAME, NULL, NULL, 0, NULL, 0); break; }
 			if (variant == 70 && m->ncarry == 1 && m->carry[0].port != NULL && e->port->ns_port == NULL && !e->port->dead) {
-				int k;
-
-				for (k = 0; k < NS_N; k++)
-					if (ns_list[k] == NULL) {
-						ns_list[k] = e->port; e->port->refs++;
-						e->port->ns_port = m->carry[0].port; m->carry[0].port->refs++;
-						e->port->ns_sync = rd32(m->data, 56);	/* sync: the make-send count from which it may fire */
-						break;
-					}
+				e->port->ns_port = m->carry[0].port; m->carry[0].port->refs++;
+				e->port->ns_sync = rd32(m->data, 56);	/* sync: the make-send count from which it may fire */
+				ns_mark(e->port);
 				ns_check();			/* no sender and the count reached: it is sent now; else it waits for the senders to go */
 			}
 			if (variant == 72 && m->ncarry == 1 && m->carry[0].port != NULL) {
@@ -4152,6 +4221,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 			if (KENT(t, i)->used) {
 				if (KENT(t, i)->sonce > 0) sonce_destroyed(KENT(t, i)->port, KENT(t, i)->sonce);
 				if (KENT(t, i)->recv) port_die(KENT(t, i)->port);
+				e_send(KENT(t, i), -KENT(t, i)->send);
 				kp_unref(KENT(t, i)->port);
 				KENT(t, i)->used = false;
 			}
@@ -4222,15 +4292,9 @@ darwin_port_request_notification_trap(struct thread *td, struct darwin_args *uap
 	ne = ent_by_name(t, (uint32_t)uap->a[4]);
 	if (ne != NULL) {
 		if (variant == 70 && e->port->ns_port == NULL && !e->port->dead) {
-			int k;
-
-			for (k = 0; k < NS_N; k++)
-				if (ns_list[k] == NULL) {
-					ns_list[k] = e->port; e->port->refs++;
-					e->port->ns_port = ne->port; ne->port->refs++;
-					e->port->ns_sync = (uint32_t)uap->a[3];
-					break;
-				}
+			e->port->ns_port = ne->port; ne->port->refs++;
+			e->port->ns_sync = (uint32_t)uap->a[3];
+			ns_mark(e->port);
 			ns_check();
 		}
 		if (variant == 72) {
