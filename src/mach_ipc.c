@@ -987,12 +987,22 @@ long
 darwin_thread_port_tid(struct thread *td, uint32_t name)
 {
 	struct ktask *t;
-	struct kent *e;
+	struct kent *e = NULL;
 	long tid = -1;
 
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, name)) != NULL && e->port->kind == KP_THREAD && e->port->kp == td->td_proc)
 		tid = e->port->kpid != 0 ? (long)e->port->kpid : (long)td->td_tid;
+	else if (e == NULL && (name & 0xff) == 0x03 && (name >> 8) >= PID_MAX) {
+		/* the name that libpthread has in the TSD of a thread it made, (thread id << 8) | 3 (darwin_thread_kport): it has no entry before the first message to it, but abort() of a second thread
+		 * does pthread_kill(pthread_self()) with it (without this the kill failed with ESRCH, abort went on to its trap instruction and the thread died of SIGILL, not SIGABRT) */
+		struct thread *other = tdfind((lwpid_t)(name >> 8), td->td_proc->p_pid);
+
+		if (other != NULL) {
+			PROC_UNLOCK(other->td_proc);
+			tid = (long)(name >> 8);
+		}
+	}
 	sx_xunlock(&km_sx);
 	return (tid);
 }
@@ -4271,6 +4281,20 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 		{ extern void darwin_wq_dump_deliveries(void); darwin_wq_dump_deliveries(); }
 		printf("darwinator: %s[%d] died of signal %d at %#lx (stack %#lx, rax %#lx, fault address %#lx)\n", p->p_comm, p->p_pid, p->p_xsig, (u_long)tdp->td_frame->tf_rip, (u_long)tdp->td_frame->tf_rsp, (u_long)tdp->td_frame->tf_rax, (u_long)tdp->td_frame->tf_addr);
 		printf("darwinator:   regs rdi %#lx rsi %#lx rdx %#lx rcx %#lx rbx %#lx rbp %#lx r12 %#lx r13 %#lx r14 %#lx r15 %#lx\n", (u_long)tdp->td_frame->tf_rdi, (u_long)tdp->td_frame->tf_rsi, (u_long)tdp->td_frame->tf_rdx, (u_long)tdp->td_frame->tf_rcx, (u_long)tdp->td_frame->tf_rbx, (u_long)tdp->td_frame->tf_rbp, (u_long)tdp->td_frame->tf_r12, (u_long)tdp->td_frame->tf_r13, (u_long)tdp->td_frame->tf_r14, (u_long)tdp->td_frame->tf_r15);
+		if (tdp == curthread) {			/* the strings that abort_with_reason / os_crash style callers pass in rsi and rdx (reason, message) */
+			char sb[2][96];
+			uint64_t pv[2] = { tdp->td_frame->tf_rsi, tdp->td_frame->tf_rdx };
+			int si;
+
+			for (si = 0; si < 2; si++) {
+				memset(sb[si], 0, sizeof(sb[si]));
+				if (copyin((void *)(uintptr_t)pv[si], sb[si], sizeof(sb[si]) - 1) != 0)
+					(void)copyin((void *)(uintptr_t)pv[si], sb[si], 16);
+				for (wi = 0; wi < (int)sizeof(sb[si]); wi++)
+					if (sb[si][wi] != 0 && (sb[si][wi] < 32 || sb[si][wi] > 126)) { sb[si][wi] = 0; break; }
+			}
+			printf("darwinator:   rsi '%s' rdx '%s'\n", sb[0], sb[1]);
+		}
 		if (tdp == curthread) {			/* the frames (rbp chain): the return addresses of the callers */
 			uint64_t fp = tdp->td_frame->tf_rbp, pair[2];
 			int fi;
