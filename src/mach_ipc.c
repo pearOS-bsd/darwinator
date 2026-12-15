@@ -4060,6 +4060,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		break;
 	case 3409:				/* task_get_special_port(task, which): the reply carries a send right */
 		which = m->size >= 36 ? rd32(d, 32) : 99;
+		if (darwin_debug >= 1) printf("darwinator: %s[%d]: task_get_special_port %d (special %p kind %d, boot_global %p)\n", td->td_proc->p_comm, td->td_proc->p_pid, which, which < 8 ? t->special[which] : NULL, which < 8 && t->special[which] ? t->special[which]->kind : -1, boot_global);
 		if (which == 4 && boot_global != NULL && !boot_global->dead && (t->special[4] == NULL || t->special[4]->kind == KP_BOOTSTRAP || t->special[4]->dead)) {
 			if (t->special[4] != NULL) kp_unref(t->special[4]);
 			t->special[4] = boot_global; boot_global->refs++;
@@ -4086,6 +4087,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		break;
 	case 3410:				/* task_set_special_port(task, which, port): the request carries the right */
 		which = m->size >= 52 ? rd32(d, 48) : 99;
+		if (darwin_debug >= 1) printf("darwinator: %s[%d]: task_set_special_port %d kind %d boot_global %p%s\n", td->td_proc->p_comm, td->td_proc->p_pid, which, m->ncarry ? m->carry[0].port->kind : -1, boot_global, boot_global && boot_global->dead ? " (dead)" : "");
 		if (m->ncarry != 1 || which < 1 || which > 7) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
 		if (which == 4 && m->carry[0].port != NULL && m->carry[0].port->kind == KP_PORT && td->td_ucred->cr_uid == 0 && (boot_global == NULL || boot_global->dead)) {
 			if (boot_global != NULL) kp_unref(boot_global);
@@ -4250,6 +4252,11 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 	sx_xlock(&km_sx);
 	t1 = kt_get(p1, false);
 	if (t1 != NULL && (t2 = kt_task(p2)) != NULL) {
+		/* the child has a new name space, but its memory still holds the names of the parent (libxpc's cached pipe, bootstrap_port ...): on a Mac a stale name is invalid in the child
+		 * (the names carry a generation); here the child's first names would be the same numbers as the parent's, so a message to the stale name went to a new port of the
+		 * child itself and the child waited for a reply for ever (the hang of the first fork child after a kldload).  The child counts from above everything the parent has used. */
+		if (t2->next < t1->next + 0x40)
+			t2->next = t1->next + 0x40;
 		for (i = 0; i < 8; i++)
 			if (t1->special[i] != NULL) { t2->special[i] = t1->special[i]; t1->special[i]->refs++; }
 		for (i = 0; i < 3; i++)
