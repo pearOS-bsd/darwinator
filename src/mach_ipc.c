@@ -4671,6 +4671,28 @@ darwin_task_for_pid_trap(struct thread *td, struct darwin_args *uap)
 	return (kr_ret(td, kr));
 }
 
+/* pid_for_task (46)(task, *pid): the pid of the process that a task port names (the own task, or a task port from task_for_pid or one received in a message) */
+static int
+darwin_pid_for_task_trap(struct thread *td, struct darwin_args *uap)
+{
+	struct ktask *t;
+	struct kent *e;
+	pid_t pid = -1;
+	int kr = KERN_SUCCESS;
+
+	sx_xlock(&km_sx);
+	if ((t = kt_task(td->td_proc)) == NULL || (e = ent_by_name(t, (uint32_t)uap->a[0])) == NULL)
+		kr = KERN_INVALID_NAME;
+	else if (e->port->kind != KP_TASK)
+		kr = KERN_INVALID_ARGUMENT;
+	else
+		pid = e->port->kpid;
+	sx_xunlock(&km_sx);
+	if (kr == KERN_SUCCESS && copyout(&pid, (void *)uap->a[1], 4) != 0)
+		kr = KERN_INVALID_ADDRESS;
+	return (kr_ret(td, kr));
+}
+
 static const struct {
 	int		num, nargs;
 	sy_call_t	*fn;
@@ -4690,6 +4712,7 @@ static const struct {
 	E(43, 3, darwin_generate_activity_id,	"mach_generate_activity_id"),
 	E(44, 3, darwin_task_for_pid_trap,	"task_name_for_pid"),
 	E(45, 3, darwin_task_for_pid_trap,	"task_for_pid"),
+	E(46, 2, darwin_pid_for_task_trap,	"pid_for_task"),
 	E(76, 3, darwin_port_type_trap,		"_kernelrpc_mach_port_type_trap"),
 	E(77, 7, darwin_port_request_notification_trap,	"_kernelrpc_mach_port_request_notification_trap"),
 	E(91, 0, darwin_mk_timer_create,	"mk_timer_create_trap"),
