@@ -209,6 +209,20 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	bool siginfo = SIGISMEMBER(psp->ps_siginfo, ksi->ksi_signo);
 	int i;
 
+	if (catcher == DARWIN_EXC_CATCHER) {			/* a fault of a process with Mach exception handlers: the handler port gets the exception, the thread goes on with its answer */
+		int r;
+
+		mtx_unlock(&psp->ps_mtx);
+		PROC_UNLOCK(p);
+		r = darwin_exc_raise(td, ksi);
+		PROC_LOCK(p);
+		mtx_lock(&psp->ps_mtx);
+		if (r == 0)
+			return;
+		mtx_unlock(&psp->ps_mtx);
+		sigexit(td, ksi->ksi_signo);			/* no handler for this fault, or it failed: the signal's default action */
+		/* NOTREACHED */
+	}
 	native_sendsig(catcher, ksi, mask);
 	if (!siginfo)
 		return;
