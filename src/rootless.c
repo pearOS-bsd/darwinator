@@ -179,3 +179,40 @@ darwin_rootless_listxattr(struct thread *td, int fd, int dfd, const char *path, 
 	rl_release(td, vp, fp);
 	return (klen);
 }
+
+/*
+ * dyld's question to AMFI (amfi_check_dyld_policy_self): may this process take DYLD_* variables, @-paths and so on.
+ * With System Integrity Protection on, a restricted process (its executable carries the mark, or it is set-uid/set-gid)
+ * gets what Apple gives a platform binary: @-paths only; DYLD_INSERT_LIBRARIES, the path variables, the custom shared
+ * cache, fallback paths, print variables and interposing are ignored.  Without the policy (csrutil disable) nothing is
+ * restricted by us.  Returns true when the process is restricted.
+ */
+bool
+darwin_rootless_dyld_restricted(struct thread *td)
+{
+	struct proc *p = td->td_proc;
+	struct vnode *vp;
+	char buf[2];
+	int len;
+	bool restricted;
+
+	if (!rl_active(td))
+		return (false);
+	if ((p->p_flag & P_SUGID) != 0)
+		return (true);
+	PROC_LOCK(p);
+	vp = p->p_textvp;
+	if (vp != NULL)
+		vrefact(vp);
+	PROC_UNLOCK(p);
+	if (vp == NULL)
+		return (false);
+	if (vn_lock(vp, LK_SHARED) != 0) {
+		vrele(vp);
+		return (false);
+	}
+	len = sizeof(buf);
+	restricted = (rl_get(vp, RL_PREFIX, buf, &len) == 0);
+	vput(vp);
+	return (restricted);
+}

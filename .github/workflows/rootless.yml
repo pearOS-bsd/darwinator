@@ -1,9 +1,9 @@
 name: System Integrity Protection
 on:
   push:
-    paths: ['rootless/**', 'src/rootless.c', 'src/syscalls_posix.c', 'tests/c/rootlessflags.c', '.github/workflows/rootless.yml']
+    paths: ['rootless/**', 'src/rootless.c', 'src/syscalls_posix.c', 'tests/c/rootlessflags.c', 'tests/c/rootlessdyld.c', 'src/syscalls_compat.c', '.github/workflows/rootless.yml']
   pull_request:
-    paths: ['rootless/**', 'src/rootless.c', 'src/syscalls_posix.c', 'tests/c/rootlessflags.c', '.github/workflows/rootless.yml']
+    paths: ['rootless/**', 'src/rootless.c', 'src/syscalls_posix.c', 'tests/c/rootlessflags.c', 'tests/c/rootlessdyld.c', 'src/syscalls_compat.c', '.github/workflows/rootless.yml']
   workflow_dispatch:
 jobs:
   freebsd:

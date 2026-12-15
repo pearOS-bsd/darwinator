@@ -46,6 +46,7 @@ MACOS=
 if [ -f ../darwinator.ko ]; then
 	kldstat -qm darwinator || { kldload ../darwinator.ko && DARWIN_LOADED=1; } || { echo "FAIL: kldload darwinator"; exit 1; }
 	sh ../tests/build-c.sh $W/rootlessflags "" ../tests/c/rootlessflags.c && MACOS=1 || { echo "FAIL building rootlessflags"; fail=1; }
+	sh ../tests/build-c.sh $W/rootlessdyld "" ../tests/c/rootlessdyld.c || { echo "FAIL building rootlessdyld"; fail=1; MACOS=; }
 	chmod 755 $W
 fi
 MD=$(mdconfig -a -t swap -s 96m) || exit 1
@@ -61,6 +62,7 @@ cp /rescue/cp $M/usr/libexec/cp				# the "installer"
 mkdir $M/usr/libexec/camd && cp /rescue/cat $M/usr/libexec/camd/cat	# the camera daemon
 mkdir $M/usr/libexec/storage && cp /rescue/cp $M/usr/libexec/storage/cp
 cp /rescue/sleep $M/tmp/sleep
+[ -n "$MACOS" ] && cp $W/rootlessdyld $M/usr/bin/rootlessdyld && cp $W/rootlessdyld $M/tmp/rootlessdyld
 cc -o $W/attach tests/attach.c || exit 1
 printf '#include <stdio.h>\n#include <unistd.h>\nint main(void) { printf("issetugid %%d\\n", issetugid()); return 0; }\n' >$W/iss.c
 cc -o $M/usr/bin/plain $W/iss.c && cp $M/usr/bin/plain $M/usr/bin/entitled || exit 1
@@ -85,6 +87,9 @@ if [ -n "$MACOS" ]; then
 		else echo "$out" | sed 's/^/     | /'; bad "Mac program ($who)"; fi
 	done
 	rm -f /tmp/rootless-test
+	# dyld asks AMFI: a restricted program (protected executable) ignores DYLD_*, any other keeps everything
+	says "dyld: a protected program is restricted (only @-paths)" "amfi 0x1" $M/usr/bin/rootlessdyld
+	says "dyld: an unprotected program keeps its variables" "amfi 0xff" $M/tmp/rootlessdyld
 fi
 refused "root overwrites a protected file"	sh -c "echo evil >$P"
 refused "root appends to it"			sh -c "echo evil >>$P"

@@ -553,7 +553,7 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 
 		memset(pol, 0, sizeof(pol));
 		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "AMFI") == 0 && copyin((void *)uap->a[2], &a, sizeof(a)) == 0 && a.out != 0) {
-			uint64_t all = 0xff;
+			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : 0xff;	/* restricted by System Integrity Protection: @-paths only */
 
 			(void)copyout(&all, (void *)(uintptr_t)a.out, sizeof(all));
 		}
