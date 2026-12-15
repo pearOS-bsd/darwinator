@@ -178,6 +178,12 @@ struct kent { bool used, recv; int send, sonce; uint32_t name; struct kport *por
 #define	KC_SZ	1024
 #define	KC_N	256
 #define	KT_N	256
+/* exception handlers (task_/thread_set_exception_ports): per exception type (EXC_BAD_ACCESS 1 ... EXC_CORPSE_NOTIFY 13) a port that gets a message, the behavior (EXCEPTION_DEFAULT 1,
+ * _STATE 2, _STATE_IDENTITY 3, plus MACH_EXCEPTION_CODES 0x80000000) and the thread state flavor.  WTF registers them for every thread (WTF::registerThreadForMachExceptionHandling).
+ * They are stored; a fault is still delivered as a signal (nothing sends the message yet). */
+#define	KEXC_N		14
+#define	KEXC_TH		32
+struct kexc { struct kport *port; uint32_t behavior; int flavor; };
 struct ktask {
 	bool		used;
 	struct proc	*p;
@@ -187,6 +193,8 @@ struct ktask {
 	uint32_t	nch;
 	struct kport	*special[8];
 	struct kport	*reg[3];
+	struct kexc	texc[KEXC_N];		/* task_set_exception_ports: the handlers of the task, one per exception type */
+	struct { lwpid_t tid; struct kexc e[KEXC_N]; } thexc[KEXC_TH];	/* thread_set_exception_ports: the handlers of single threads (tid 0: free slot) */
 };
 #define	KE_CNT(t)	((t)->nch * KC_SZ)
 #define	KENT(t, i)	(&(t)->ch[(i) / KC_SZ][(i) % KC_SZ])
@@ -196,6 +204,56 @@ extern int darwin_realtime;
 static int thsusp[256];			/* a thread that suspended itself (thread_suspend on its own port) sleeps while its slot (tid & 255) is set */
 static uint32_t rd32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return (v); }
 static void wr32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
+
+static void kp_unref(struct kport *p);
+
+/* thread_set_exception_ports / task_set_exception_ports request: header, descriptor count, the port (descriptor of 12 bytes at 28), NDR, exception_mask (48), behavior (52), flavor (56).
+ * The mask picks the exception types (bit n: type n); each of them gets the new port (MACH_PORT_NULL clears it).  Returns the kern_return_t. */
+static int
+kexc_set(struct ktask *t, struct kmsg *m, const uint8_t *d, lwpid_t tid, bool task)
+{
+	struct kexc *e;
+	struct kport *np = m->ncarry == 1 ? m->carry[0].port : NULL;
+	uint32_t mask, behavior;
+	int flavor, i, k;
+
+	if (m->size < 60)
+		return (KERN_INVALID_ARGUMENT);
+	mask = rd32(d, 48); behavior = rd32(d, 52); flavor = (int)rd32(d, 56);
+	if (darwin_debug >= 1)
+		printf("darwinator: %s: set_exception_ports %s tid %d: mask %#x behavior %#x flavor %d port %p (ncarry %d, size %u)\n", curthread->td_proc->p_comm, task ? "task" : "thread", (int)tid, mask, behavior, flavor, np, m->ncarry, m->size);
+	if ((mask & ~0x3ffeU) != 0)		/* a mask of 0 is valid (xnu: no type is set, success) */
+		return (KERN_INVALID_ARGUMENT);
+	if (np != NULL && np->dead)
+		return (KERN_INVALID_ARGUMENT);
+	if (np != NULL && (behavior & ~0x80000000U) < 1)
+		return (KERN_INVALID_ARGUMENT);
+	if (np != NULL && ((behavior & ~0x80000000U) > 3))
+		return (KERN_INVALID_ARGUMENT);
+	if (task)
+		e = t->texc;
+	else {
+		for (i = 0, k = -1; i < KEXC_TH; i++) {
+			if (t->thexc[i].tid == tid) { k = i; break; }
+			if (k < 0 && t->thexc[i].tid == 0) k = i;
+		}
+		if (k < 0)
+			return (6);			/* KERN_RESOURCE_SHORTAGE */
+		t->thexc[k].tid = tid;
+		e = t->thexc[k].e;
+	}
+	for (i = 1; i < KEXC_N; i++) {
+		if ((mask & (1U << i)) == 0)
+			continue;
+		if (e[i].port != NULL)
+			kp_unref(e[i].port);
+		e[i].port = np;
+		if (np != NULL)
+			np->refs++;
+		e[i].behavior = behavior; e[i].flavor = flavor;
+	}
+	return (KERN_SUCCESS);
+}
 /* the bootstrap port of the system: the receive right that the task which acts as launchd sets with task_set_special_port(TASK_BOOTSTRAP_PORT); every task without one gets a send right to it (like the inheritance of the bootstrap port in a Mac).  While nobody serves it, the kernel answers as a launchd without services (KP_BOOTSTRAP). */
 static struct kport *boot_global;
 static pid_t launchd_pid;			/* the process of the launchd: its messages say that the sender is the process 1, which libxpc checks ("bootstrap port must lead to PID 1") */
@@ -2449,8 +2507,12 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 		if (dest->kpid != 0) { int slot = (int)(dest->kpid & 255); if (thsusp[slot] != 0) { thsusp[slot] = 0; wakeup(&thsusp[slot]); } }
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
+	case 3613:					/* thread_set_exception_ports(thread, mask, new_port, behavior, flavor): stored per thread; nothing sends the exception message yet */
+		if (dest->kind != KP_THREAD) return (false);
+		mig_reply(t, m, id, kexc_set(t, m, d, dest->kpid != 0 ? (lwpid_t)dest->kpid : td->td_tid, false), NULL, NULL, 0, NULL, 0);
+		return (true);
 	case 3607: case 3608: case 3609:		/* thread_abort, abort_safely, depress_abort: accepted */
-	case 3613: case 3604: case 3611: case 3600:		/* thread_set_exception_ports, set_state, set_special_port, terminate: accepted, nothing happens */
+	case 3604: case 3611: case 3600:		/* thread_set_state, set_special_port, terminate: accepted, nothing happens */
 		if (dest->kind != KP_THREAD) return (false);
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
@@ -2710,12 +2772,14 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			mig_reply_data(m, id, e == NULL ? KERN_INVALID_NAME : (e->recv ? 0 : KERN_INVALID_RIGHT), NULL, 0);
 			return (true);
 		}
+	case 3413:					/* task_set_exception_ports: stored; the handlers are not called here */
+		mig_reply(t, m, id, kexc_set(t, m, d, 0, true), NULL, NULL, 0, NULL, 0);
+		return (true);
 	case 3216:					/* mach_port_set_seqno: accepted */
 	case 3218:					/* mach_port_set_attributes: accepted */
 	case 8000: case 8001:				/* task_restartable_ranges_register (the ranges are not used), task_restartable_ranges_synchronize: libobjc needs them to answer 0 */
 	case 3407: case 3408:				/* task_suspend, task_resume */
 	case 3406:					/* task_set_info */
-	case 3413:					/* task_set_exception_ports: the handlers are not called here */
 	case 3420: case 3421: case 3423:		/* task_policy_set/get/task_policy */
 	case 3444: case 3445:				/* task_register_dyld_image_infos / unregister */
 	case 3447: case 3448:				/* dyld shared cache image info / state */
@@ -3860,18 +3924,26 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			if (op == NULL && m->size >= 100 && size != 0 && tp->p_vmspace != NULL) {	/* no object (MACH_PORT_NULL): new zero-filled memory, as mach_vm_map does (flags: ANYWHERE 1, PURGABLE 2, the tag in the top byte; CoreAnimation allocates the buffers of its backing stores this way) */
 				struct vm_object *no;
 				uint64_t out64;
+				uint32_t inh;
 
 				map = &tp->p_vmspace->vm_map;
 				no = vm_object_allocate(OBJT_DEFAULT, OFF_TO_IDX(round_page(size)));
 				if ((flags & 1) != 0)
 					va = 0x200000000ULL;
-				rv = vm_map_find(map, no, 0, &va, round_page(size), 0, (flags & 1) != 0 ? VMFS_ANY_SPACE : VMFS_NO_SPACE,
-				    (vm_prot_t)((cur ? cur : (VM_PROT_READ | VM_PROT_WRITE)) & VM_PROT_ALL), (vm_prot_t)(VM_PROT_ALL), MAP_INHERIT_SHARE);
+				inh = rd32(d, 96);				/* VM_INHERIT_SHARE 0, COPY 1 (the default of a caller), NONE 2: what a fork does with the region */
+				if ((flags & 1) == 0 && (flags & 0x4000) != 0)	/* VM_FLAGS_OVERWRITE at a fixed address: what is mapped there is replaced (WTF's makePagesFreezable does it over its own pages) */
+					rv = vm_map_fixed(map, no, 0, va, round_page(size),
+					    (vm_prot_t)((cur ? cur : (VM_PROT_READ | VM_PROT_WRITE)) & VM_PROT_ALL), (vm_prot_t)(VM_PROT_ALL), inh == 0 ? MAP_INHERIT_SHARE : 0);
+				else
+					rv = vm_map_find(map, no, 0, &va, round_page(size), 0, (flags & 1) != 0 ? VMFS_ANY_SPACE : VMFS_NO_SPACE,
+					    (vm_prot_t)((cur ? cur : (VM_PROT_READ | VM_PROT_WRITE)) & VM_PROT_ALL), (vm_prot_t)(VM_PROT_ALL), inh == 0 ? MAP_INHERIT_SHARE : 0);
 				if (rv != KERN_SUCCESS) {
 					vm_object_deallocate(no);
 					mig_reply(t, m, id, rv == KERN_NO_SPACE ? 3 : KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
 					break;
 				}
+				if (inh == 2)
+					(void)vm_map_inherit(map, va, va + round_page(size), VM_INHERIT_NONE);
 				if (darwin_debug >= 1)
 					printf("darwinator: %s[%d]: vm_map without an object: %#lx bytes at %#lx (flags %#x)\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)size, (u_long)va, flags);
 				out64 = va;
@@ -4166,6 +4238,8 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 			if (t1->special[i] != NULL) { t2->special[i] = t1->special[i]; t1->special[i]->refs++; }
 		for (i = 0; i < 3; i++)
 			if (t1->reg[i] != NULL) { t2->reg[i] = t1->reg[i]; t1->reg[i]->refs++; }
+		for (i = 0; i < KEXC_N; i++)			/* the exception handlers of the task are inherited, those of single threads are not */
+			if (t1->texc[i].port != NULL) { t2->texc[i] = t1->texc[i]; t1->texc[i].port->refs++; }
 	}
 	sx_xunlock(&km_sx);
 }
@@ -4227,6 +4301,13 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 			}
 		for (i = 0; i < 8; i++) { kp_unref(t->special[i]); t->special[i] = NULL; }
 		for (i = 0; i < 3; i++) { kp_unref(t->reg[i]); t->reg[i] = NULL; }
+		for (i = 0; i < KEXC_N; i++) { kp_unref(t->texc[i].port); t->texc[i].port = NULL; }
+		for (i = 0; i < KEXC_TH; i++) {
+			int j;
+
+			for (j = 0; j < KEXC_N; j++) { kp_unref(t->thexc[i].e[j].port); t->thexc[i].e[j].port = NULL; }
+			t->thexc[i].tid = 0;
+		}
 		t->used = false;
 		for (i = 0; i < KC_N; i++)
 			if (t->ch[i] != NULL) { free(t->ch[i], M_DARWIN_IPC); t->ch[i] = NULL; }

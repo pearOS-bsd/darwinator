@@ -386,12 +386,21 @@ macho_add_apple(struct image_params *imgp, struct darwin_auxargs *aa)
 	int i;
 
 	arc4rand(&r1, sizeof(r1), 0); arc4rand(&r2, sizeof(r2), 0); arc4rand(&r3, sizeof(r3), 0); arc4rand(&r4, sizeof(r4), 0);
-	for (i = 0; i < 5; i++) {
+	for (i = 0; i < 6; i++) {
 		switch (i) {
 		case 0: snprintf(str, sizeof(str), "executable_path=%s", imgp->execpath != NULL ? imgp->execpath : ""); break;
 		case 1: snprintf(str, sizeof(str), "ptr_munge=0x%016lx", (u_long)r1 & ~0xfful); break;
 		case 2: snprintf(str, sizeof(str), "stack_guard=0x%016lx", (u_long)r2 & ~0xfful); break;
 		case 3: snprintf(str, sizeof(str), "malloc_entropy=0x%016lx,0x%016lx", (u_long)r3, (u_long)r4); break;
+		case 4: {		/* main_stack=<top>,<size>,<allocation base>,<allocation size>: libpthread takes the bounds of the main thread's stack from it (without it pthread_get_stackaddr_np is wrong and JSC's stack sanitizer dies) */
+			rlim_t ss = lim_cur(curthread, RLIMIT_STACK);
+
+			if (ss > maxssiz)
+				ss = maxssiz;
+			snprintf(str, sizeof(str), "main_stack=0x%016lx,0x%016lx,0x%016lx,0x%016lx", (u_long)darwin_sysvec.sv_usrstack, (u_long)ss,
+			    (u_long)darwin_sysvec.sv_usrstack - (u_long)ss, (u_long)ss);
+			break;
+		}
 		default: snprintf(str, sizeof(str), "th_port=0x103"); break;
 		}
 		aa->off[aa->n] = (uint32_t)(imgp->args->endp - imgp->args->begin_argv);
