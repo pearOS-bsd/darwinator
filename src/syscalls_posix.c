@@ -24,6 +24,9 @@
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/uio.h>
+#include <sys/vnode.h>
+#include <sys/endian.h>
+#include <vm/uma.h>
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
@@ -487,9 +490,145 @@ darwin_pthread_kill(struct thread *td, struct darwin_args *uap)	/* the "thread p
 	return (sys_thr_kill(td, &a));
 }
 
+/* The entitlements of a program, read as XNU does: from the code signature (LC_CODE_SIGNATURE) of the executable file that the process runs: the SuperBlob's slot 5 (the XML plist,
+ * magic 0xfade7171) or slot 7 (the DER form, magic 0xfade7172).  The blob comes back with its header (magic, length: both big endian).  ENOENT: no signature or no such slot. */
+#define	CS_ENT_MAXBLOB		(1024 * 1024)
+#define	CS_BE32(p)		be32toh(*(const uint32_t *)(const void *)(p))
+
+static int
+darwin_cs_rd(struct vnode *vp, void *buf, size_t len, off_t off, struct thread *td)
+{
+	ssize_t resid;
+	int error = vn_rdwr(UIO_READ, vp, buf, len, off, UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred, NOCRED, &resid, td);
+
+	return (error != 0 ? error : (resid != 0 ? ENOENT : 0));
+}
+
+static int
+darwin_cs_entitlements(struct thread *td, int pid, uint32_t slot, void **blobp, size_t *lenp)
+{
+	struct nameidata nd;
+	struct vnode *vp;
+	char *path, *lc = NULL;
+	uint8_t hdr[32], sh[12];
+	uint32_t *idx = NULL;
+	size_t plen = MAXPATHLEN, lclen, o;
+	off_t base = 0, sig_off = 0;
+	uint32_t ncmds, sizeofcmds, sig_size = 0, count, i, boff = 0, bmagic, blen;
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, pid == 0 ? td->td_proc->p_pid : pid };
+	int error;
+	void *blob;
+
+	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK | M_ZERO);
+	if (kernel_sysctl(td, mib, 4, path, &plen, NULL, 0, &plen, 0) != 0 || path[0] == 0) {
+		free(path, M_TEMP);
+		return (ESRCH);
+	}
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKSHARED | LOCKLEAF, UIO_SYSSPACE, path);
+	error = namei(&nd);
+	free(path, M_TEMP);
+	if (error != 0)
+		return (ENOENT);
+	NDFREE_PNBUF(&nd);
+	vp = nd.ni_vp;
+	if (vp->v_type != VREG || VOP_ACCESS(vp, VREAD, td->td_ucred, td) != 0) {
+		vput(vp);
+		return (ENOENT);
+	}
+	error = ENOENT;
+	if (VOP_OPEN(vp, FREAD, td->td_ucred, td, NULL) != 0) {
+		vput(vp);
+		return (ENOENT);
+	}
+	if (darwin_cs_rd(vp, hdr, sizeof(hdr), 0, td) != 0)
+		goto out;
+	if (CS_BE32(hdr) == 0xcafebabe) {		/* fat: the x86_64 slice (arm64 on arm64) */
+		uint32_t nfat = CS_BE32(hdr + 4), f;
+#if defined(__amd64__)
+		const uint32_t want = 0x01000007;
+#else
+		const uint32_t want = 0x0100000c;
+#endif
+		bool found = false;
+
+		for (f = 0; f < nfat && f < 8; f++) {
+			uint8_t fa[20];
+
+			if (darwin_cs_rd(vp, fa, sizeof(fa), 8 + (off_t)f * 20, td) != 0)
+				goto out;
+			if (CS_BE32(fa) == want) {
+				base = CS_BE32(fa + 8);
+				found = true;
+				break;
+			}
+		}
+		if (!found || darwin_cs_rd(vp, hdr, sizeof(hdr), base, td) != 0)
+			goto out;
+	}
+	if (le32toh(*(uint32_t *)(void *)hdr) != 0xfeedfacf)
+		goto out;
+	ncmds = le32toh(*(uint32_t *)(void *)(hdr + 16));
+	sizeofcmds = le32toh(*(uint32_t *)(void *)(hdr + 20));
+	if (sizeofcmds == 0 || sizeofcmds > 256 * 1024)
+		goto out;
+	lclen = sizeofcmds;
+	lc = malloc(lclen, M_TEMP, M_WAITOK);
+	if (darwin_cs_rd(vp, lc, lclen, base + 32, td) != 0)
+		goto out;
+	for (o = 0, i = 0; i < ncmds && o + 8 <= lclen; i++) {
+		uint32_t cmd = le32toh(*(uint32_t *)(void *)(lc + o)), sz = le32toh(*(uint32_t *)(void *)(lc + o + 4));
+
+		if (sz < 8 || o + sz > lclen)
+			break;
+		if (cmd == 0x1d && sz >= 16) {		/* LC_CODE_SIGNATURE */
+			sig_off = le32toh(*(uint32_t *)(void *)(lc + o + 8));
+			sig_size = le32toh(*(uint32_t *)(void *)(lc + o + 12));
+			break;
+		}
+		o += sz;
+	}
+	if (sig_size < 12 || sig_size > 64 * 1024 * 1024)
+		goto out;
+	if (darwin_cs_rd(vp, sh, sizeof(sh), base + sig_off, td) != 0 || CS_BE32(sh) != 0xfade0cc0)	/* CSMAGIC_EMBEDDED_SIGNATURE */
+		goto out;
+	count = CS_BE32(sh + 8);
+	if (count == 0 || count > 64)
+		goto out;
+	idx = malloc(count * 8, M_TEMP, M_WAITOK);
+	if (darwin_cs_rd(vp, idx, count * 8, base + sig_off + 12, td) != 0)
+		goto out;
+	for (i = 0; i < count; i++)
+		if (CS_BE32(&idx[i * 2]) == slot) {
+			boff = CS_BE32(&idx[i * 2 + 1]);
+			break;
+		}
+	if (i == count || boff == 0 || (uint64_t)boff + 8 > sig_size)
+		goto out;
+	if (darwin_cs_rd(vp, hdr, 8, base + sig_off + boff, td) != 0)
+		goto out;
+	bmagic = CS_BE32(hdr);
+	blen = CS_BE32(hdr + 4);
+	if (bmagic != (slot == 5 ? 0xfade7171 : 0xfade7172) || blen < 8 || blen > CS_ENT_MAXBLOB || (uint64_t)boff + blen > sig_size)
+		goto out;
+	blob = malloc(blen, M_TEMP, M_WAITOK);
+	if (darwin_cs_rd(vp, blob, blen, base + sig_off + boff, td) != 0) {
+		free(blob, M_TEMP);
+		goto out;
+	}
+	*blobp = blob;
+	*lenp = blen;
+	error = 0;
+out:
+	free(lc, M_TEMP);
+	free(idx, M_TEMP);
+	VOP_CLOSE(vp, FREAD, td->td_ucred, td);
+	vput(vp);
+	return (error);
+}
+
 /* csops(pid, ops, useraddr, usersize) and csops_audittoken(pid, ops, useraddr, usersize, audittoken): what the kernel of the Mac knows of a process's code signature.  Nothing here is signed (the
  * programs of a pearOS image carry no code signature in the kernel's sense), as an unsigned x86_64 program on a Mac with AMFI off: CS_OPS_STATUS 0, CS_OPS_PIDPATH the path of the executable,
- * CS_OPS_PIDOFFSET 0, and ENOENT for everything that needs a signature blob (CDHASH, BLOB, IDENTITY, TEAMID, entitlements).  Security's SecCodeCopyGuestWithAttributes / SecCodeCopyPath
+ * CS_OPS_PIDOFFSET 0, and entitlements (ops 7 and 16) from the executable's LC_CODE_SIGNATURE, and ENOENT for everything else that needs a signature blob (BLOB, IDENTITY, TEAMID).  Security's SecCodeCopyGuestWithAttributes / SecCodeCopyPath
  * (ViewBridge's view services ask for the path of their host: QuickLookUIService, the open and save panel service) read these. */
 int darwin_csops(struct thread *td, struct darwin_args *uap);
 int
@@ -530,6 +669,24 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 	case 5:						/* CS_OPS_CDHASH: no code signature in the kernel's sense: EBADEXEC (ubc_cs_getcdhash) */
 		error = DARWIN_ERRNO_RAW + DARWIN_EBADEXEC;
 		break;
+	case 7: case 16: {				/* CS_OPS_ENTITLEMENTS_BLOB, CS_OPS_DER_ENTITLEMENTS_BLOB: from the code signature of the executable; too small a buffer: the 8 byte header and ERANGE, as XNU */
+		void *blob;
+		size_t blen;
+
+		error = darwin_cs_entitlements(td, pid, ops == 7 ? 5 : 7, &blob, &blen);
+		if (error != 0)
+			break;
+		if (ubuf == NULL || usize < 8)
+			error = ERANGE;
+		else if (usize < blen) {
+			error = copyout(blob, ubuf, 8);
+			if (error == 0)
+				error = ERANGE;
+		} else
+			error = copyout(blob, ubuf, blen);
+		free(blob, M_TEMP);
+		break;
+	}
 	case 1: case 2: case 3: case 8: case 9: case 12: case 13: case 15:	/* MARKINVALID, MARKHARD, MARKKILL, MARKRESTRICT, SET_STATUS, CLEARINSTALLER, CLEARPLATFORM, CLEAR_LV */
 		break;
 	default:					/* CDHASH, ENTITLEMENTS_BLOB, BLOB, IDENTITY, TEAMID, DER_ENTITLEMENTS_BLOB, VALIDATION_CATEGORY: no signature */
