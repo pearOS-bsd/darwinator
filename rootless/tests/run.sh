@@ -78,7 +78,8 @@ cc -o $W/attach tests/attach.c || exit 1
 printf '#include <stdio.h>\n#include <unistd.h>\nint main(void) { printf("issetugid %%d\\n", issetugid()); return 0; }\n' >$W/iss.c
 cc -o $M/usr/bin/plain $W/iss.c && cp $M/usr/bin/plain $M/usr/bin/entitled || exit 1
 cp mac_rootless.ko $M/tmp/unsigned.ko
-printf '\t\t\t\t/System\n*\t\t\t\t/System/Library/Caches\n\t\t\t\t/usr\n*\t\t\t\t/usr/local\ndyld\t\t\t\t/private/dyld\n' >$W/rootless.conf
+printf '\t\t\t\t/System\n*\t\t\t\t/System/Library/Caches\n\t\t\t\t/usr\n*\t\t\t\t/usr/local\ndyld\t\t\t\t/private/dyld\n\t\t\t\t/usr/local/sbin/WindowServer\n' >$W/rootless.conf
+mkdir -p $M/usr/local/sbin; echo original >$M/usr/local/sbin/WindowServer; echo original >$M/usr/local/sbin/other		# a protected program inside an exception
 allowed "mkrootless marks the tree" $MK -r $M $W/rootless.conf
 setextattr -h system com.apple.rootless.entitlements com.apple.rootless.install $M/usr/libexec/cp
 setextattr system com.apple.rootless.entitlements com.apple.rootless.storage.dyld $M/usr/libexec/storage/cp
@@ -104,6 +105,8 @@ if [ -n "$MACOS" ]; then
 	says "dyld: a protected program is restricted (only @-paths)" "amfi 0x1" $M/usr/bin/rootlessdyld
 	says "dyld: an unprotected program keeps its variables" "amfi 0xff" $M/tmp/rootlessdyld
 fi
+refused "a protected program inside the /usr/local exception (WindowServer)"	sh -c "echo evil >$M/usr/local/sbin/WindowServer"
+allowed "its neighbour in the exception is free"	sh -c "echo new >$M/usr/local/sbin/other"
 refused "root overwrites a protected file"	sh -c "echo evil >$P"
 refused "root appends to it"			sh -c "echo evil >>$P"
 refused "truncate"				truncate -s 0 $P
