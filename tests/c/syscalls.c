@@ -106,6 +106,15 @@ static void twait(u64 arg) { (void)arg; psy_state = 1; dsys(301, (i64)psy_mx, 0,
 /* two threads in ulock_wait on one word: the thread that is woken first gets the number of the OTHER waiters back (XNU; libplatform's os_unfair_lock keeps its "waiters" bit from it) */
 static volatile unsigned uw_word = 1; static volatile int uw_started, uw_done; static volatile i64 uw_ret[2];
 static void uwait(u64 arg) { __sync_fetch_and_add(&uw_started, 1); uw_ret[arg] = dsys(515, 1, (i64)&uw_word, 1, 0, 0, 0); __sync_fetch_and_add(&uw_done, 1); }
+/* the same with threads of different scheduling priority: waiter 0 computes for a while (a batch priority) and waits first, waiter 1 sleeps until then (an interactive, better priority) and waits second.  FreeBSD's
+ * wakeup_one() takes the best priority of the sleepers, the first of the list is waiter 0: a wake has to wake the one it counts as woken, else the thread that runs sees no other waiter and the lock keeps no waiters bit */
+static volatile unsigned uk_word = 1; static volatile int uk_first, uk_done; static volatile i64 uk_ret[2];
+static void ukwait(u64 arg)
+{
+	if (arg == 0) { volatile u64 k; for (k = 0; k < 600000000ULL; k++) ; uk_first = 1; }
+	else { while (!uk_first) dsys(515, 1, (i64)&dummy2, 1, 2000, 0, 0); dsys(515, 1, (i64)&dummy2, 1, 80000, 0, 0); }
+	uk_ret[arg] = dsys(515, 1, (i64)&uk_word, 1, 0, 0, 0); __sync_fetch_and_add(&uk_done, 1);
+}
 
 
 /* a Mach trap with seven arguments (mach_msg_trap): the seventh on the stack on x86-64, x6 on arm64 */
@@ -501,6 +510,18 @@ int cmain(void)
 	  S(SYS_ulock_wake, 1 | 0x100, &uw_word, 0, 0, 0, 0);
 	  for (i = 0; i < 400 && uw_done < 2; i++) S(SYS_ulock_wait, 1, &dummy2, 1, 5000, 0, 0);
 	  check("  the last one gets 0", uw_done == 2 && (uw_ret[0] == 0 || uw_ret[1] == 0), uw_done); }
+	/* a wake chooses the waiter it counts as woken, whatever the priorities of the sleepers are */
+	{ i64 b1 = S(SYS_mmap_, 0, 65536, 3, 0x1002, -1, 0), b2 = S(SYS_mmap_, 0, 65536, 3, 0x1002, -1, 0), t1 = (b1 + 65536 - 64) & ~15L, t2 = (b2 + 65536 - 64) & ~15L;
+	  uk_first = 0; uk_done = 0; uk_ret[0] = uk_ret[1] = -99;
+	  S(SYS_bsdthread_create, ukwait, 0, t1, 0x111000, 0, 0); S(SYS_bsdthread_create, ukwait, 1, t2, 0x222000, 0, 0);
+	  for (i = 0; i < 1000 && !uk_first; i++) S(SYS_ulock_wait, 1, &dummy2, 1, 5000, 0, 0);
+	  for (i = 0; i < 60; i++) S(SYS_ulock_wait, 1, &dummy2, 1, 5000, 0, 0);		/* let both reach the wait */
+	  S(SYS_ulock_wake, 1, &uk_word, 0, 0, 0, 0);
+	  for (i = 0; i < 400 && uk_done < 1; i++) S(SYS_ulock_wait, 1, &dummy2, 1, 5000, 0, 0);
+	  check("ulock_wake: the woken waiter of two with different priorities gets 1 back", uk_done == 1 && (uk_ret[0] == 1 || uk_ret[1] == 1), uk_ret[0] == 1 ? uk_ret[0] : uk_ret[1]);
+	  check("  and it is the first one that sleeps (the other one still waits)", uk_done == 1 && uk_ret[0] == 1, uk_done);
+	  S(SYS_ulock_wake, 1 | 0x100, &uk_word, 0, 0, 0, 0);
+	  for (i = 0; i < 400 && uk_done < 2; i++) S(SYS_ulock_wait, 1, &dummy2, 1, 5000, 0, 0); }
 	check("workq_open", S(SYS_workq_open, 0, 0, 0, 0, 0, 0) == 0, 0);
 	check("workq_kernreturn of a process that has not registered with libpthread fails (EINVAL, as in XNU)", S(SYS_workq_kernreturn, 0, 0, 0, 0, 0, 0) != 0, 0);
 

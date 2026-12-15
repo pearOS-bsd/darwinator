@@ -329,12 +329,16 @@ ulock_chan(struct proc *p, uint64_t addr)
 static struct sx ulock_sx;
 SX_SYSINIT(darwin_ulock, &ulock_sx, "darwin ulock");
 
+/* A waiter sleeps on its OWN address (&me), not on the address of the lock: a wake picks the waiter it counts as woken (the first of the list) and wakes exactly that one.  With the lock's address as the
+ * sleep channel wakeup_one() takes the sleeping thread with the best scheduling priority, which is not the first of the list: the waiter that ran was not the one counted as woken, so it saw one waiter
+ * fewer than there were, os_unfair_lock kept no "waiters" bit, its unlock woke nobody and the thread counted as woken slept on for ever (only the 5 s poll below found the changed word: "changed
+ * without a wake" in dmesg, 10 s stalls in every Mach program that has threads of different priorities, a titled window of a Mac program among them). */
 /* the threads that sleep in ulock_wait (under ulock_sx).  XNU's ulock_wait returns the number of OTHER waiters of the address when it was woken (0: none left); libplatform's os_unfair_lock
  * uses it: a woken waiter that sees more waiters takes the lock WITHOUT the "no waiters" bit, so its unlock wakes the next one.  Returning always 0 lost the wakeups of the others (the lock word went back to 0
  * with threads still asleep: the main thread of a SwiftUI app stayed in _FileCacheLockTransitionToPreparer for ever). */
 struct ulock_waiter {
 	TAILQ_ENTRY(ulock_waiter)	link;
-	void				*chan;
+	void				*chan;		/* the address (and process) it waits on: what a wake looks for */
 	bool				woken;		/* a wake already chose it: it is not one of the "others" any more (it only has not run yet) */
 };
 static TAILQ_HEAD(, ulock_waiter) ulock_waiters = TAILQ_HEAD_INITIALIZER(ulock_waiters);
@@ -377,7 +381,7 @@ darwin_ulock_wait_common(struct thread *td, uint32_t op, uint64_t addr, uint64_t
 		int rounds = 0;
 
 		for (;;) {
-			error = sx_sleep(ulock_chan(td->td_proc, addr), &ulock_sx, PCATCH, "ulock", 5 * hz);
+			error = sx_sleep(&me, &ulock_sx, PCATCH, "ulock", 5 * hz);
 			if (error != EWOULDBLOCK)
 				break;
 			{					/* the word changed and nobody woke us: a lost wakeup (the check makes up for it) */
@@ -402,7 +406,7 @@ darwin_ulock_wait_common(struct thread *td, uint32_t op, uint64_t addr, uint64_t
 			}
 		}
 	} else
-		error = sx_sleep(ulock_chan(td->td_proc, addr), &ulock_sx, PCATCH, "ulock", timo);
+		error = sx_sleep(&me, &ulock_sx, PCATCH, "ulock", timo);
 	TAILQ_REMOVE(&ulock_waiters, &me, link);
 	others = ulock_others(&me);
 	sx_xunlock(&ulock_sx);
@@ -451,16 +455,17 @@ darwin_ulock_wake(struct thread *td, struct darwin_args *uap)
 	sx_xlock(&ulock_sx);
 	if (op & (ULF_WAKE_ALL | ULF_WAKE_THREAD)) {
 		TAILQ_FOREACH(w, &ulock_waiters, link)
-			if (w->chan == chan)
+			if (w->chan == chan && !w->woken) {
 				w->woken = true;
-		wakeup(chan);
+				wakeup(w);
+			}
 	} else {
 		TAILQ_FOREACH(w, &ulock_waiters, link)
 			if (w->chan == chan && !w->woken) {
 				w->woken = true;
+				wakeup(w);
 				break;
 			}
-		wakeup_one(chan);
 	}
 	sx_xunlock(&ulock_sx);
 	td->td_retval[0] = 0;
