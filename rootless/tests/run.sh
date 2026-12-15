@@ -1,0 +1,152 @@
+#!/bin/sh
+# System Integrity Protection, milestone 1: root is refused.  Run as root on a throwaway FreeBSD (CI VM), after
+#   make SYSDIR=/usr/src/sys && make -C tools        then: sh tests/run.sh
+# Only files of a memory disk are marked, and the policy is loaded as unloadable and unloaded at the end.  While it
+# is loaded no kernel module of the host can be loaded and /dev/mem cannot be written: that is what it does.
+set -u
+cd "$(dirname "$0")/.." || exit 2
+[ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
+[ "$(sysctl -n kern.securelevel)" -le 0 ] || { echo "securelevel is raised"; exit 2; }
+kldstat -qm mac_rootless && { echo "mac_rootless is already loaded"; exit 2; }
+HERE=$PWD; W=$(mktemp -d /tmp/rootless.XXXXXX); M=$W/mnt; fail=0; MD= DEV= SLEEPERS=
+CSRUTIL=$HERE/tools/csrutil MK=$HERE/tools/mkrootless
+
+unload() { kldstat -qm mac_rootless && kldunload mac_rootless; for v in csr-active-config security.mac.rootless.unloadable security.mac.rootless.devices pearos.recovery; do kenv -q -u $v >/dev/null 2>&1; done; }
+cleanup() {
+	[ -n "$SLEEPERS" ] && kill $SLEEPERS 2>/dev/null
+	unload
+	umount -f $M/usr/libexec 2>/dev/null; umount -f $M 2>/dev/null
+	[ -n "$MD" ] && mdconfig -d -u $MD; [ -n "$DEV" ] && mdconfig -d -u $DEV
+	rm -rf $W
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+load() { # csr-active-config
+	unload
+	kenv -q security.mac.rootless.unloadable=1 >/dev/null
+	kenv -q csr-active-config="$1" >/dev/null
+	kenv -q security.mac.rootless.devices="md${DEV#md}:com.apple.private.camera" >/dev/null
+	kldload $HERE/mac_rootless.ko || { echo "FAIL: kldload"; exit 1; }
+}
+ok()   { echo "ok   $1"; }
+bad()  { echo "FAIL $1"; fail=1; }
+# refused NAME COMMAND...: the command must fail because of the policy
+refused() {
+	n=$1; shift; before=$(sysctl -n security.mac.rootless.denials)
+	if out=$("$@" 2>&1); then bad "$n: succeeded"
+	elif [ "$(sysctl -n security.mac.rootless.denials)" -gt "$before" ]; then ok "refused: $n ($(echo "$out" | head -1))"
+	else bad "$n: failed for another reason: $out"; fi
+}
+allowed() { n=$1; shift; if out=$("$@" 2>&1); then ok "allowed: $n"; else bad "$n: $out"; fi; }
+says()    { n=$1; want=$2; shift 2; out=$("$@" 2>&1); if echo "$out" | grep -qF -- "$want"; then ok "$n: $want"; else bad "$n: got '$out'"; fi; }
+
+kldload -n nullfs || exit 1
+MD=$(mdconfig -a -t swap -s 96m) || exit 1
+DEV=$(mdconfig -a -t swap -s 1m) || exit 1
+newfs -U /dev/$MD >/dev/null && mkdir $M && mount /dev/$MD $M || exit 1
+mkdir -p $M/System/Library/LaunchDaemons $M/System/Library/Caches $M/usr/bin $M/usr/libexec $M/usr/local $M/private/dyld $M/tmp $M/boot/modules
+echo original >$M/System/Library/LaunchDaemons/daemon.plist
+echo original >$M/usr/bin/daemon
+echo original >$M/private/dyld/cache
+ln -s daemon $M/usr/bin/alias
+cp /rescue/sleep $M/usr/bin/sleep			# /rescue: static, chooses the tool by its name
+cp /rescue/cp $M/usr/libexec/cp				# the "installer"
+mkdir $M/usr/libexec/storage && cp /rescue/cp $M/usr/libexec/storage/cp
+cp /rescue/sleep $M/tmp/sleep
+cc -o $W/attach tests/attach.c || exit 1
+printf '#include <stdio.h>\n#include <unistd.h>\nint main(void) { printf("issetugid %%d\\n", issetugid()); return 0; }\n' >$W/iss.c
+cc -o $M/usr/bin/plain $W/iss.c && cp $M/usr/bin/plain $M/usr/bin/entitled || exit 1
+cp mac_rootless.ko $M/tmp/unsigned.ko
+printf '\t\t\t\t/System\n*\t\t\t\t/System/Library/Caches\n\t\t\t\t/usr\n*\t\t\t\t/usr/local\ndyld\t\t\t\t/private/dyld\n' >$W/rootless.conf
+allowed "mkrootless marks the tree" $MK -r $M $W/rootless.conf
+setextattr -h system com.apple.rootless.entitlements com.apple.rootless.install $M/usr/libexec/cp
+setextattr system com.apple.rootless.entitlements com.apple.rootless.storage.dyld $M/usr/libexec/storage/cp
+setextattr system com.apple.rootless.entitlements com.apple.private.test $M/usr/bin/entitled
+
+says "status without the policy" "System Integrity Protection status: disabled." $CSRUTIL status
+load 0x0
+says "status with the policy" "System Integrity Protection status: enabled." $CSRUTIL status
+
+P=$M/System/Library/LaunchDaemons/daemon.plist
+refused "root overwrites a protected file"	sh -c "echo evil >$P"
+refused "root appends to it"			sh -c "echo evil >>$P"
+refused "truncate"				truncate -s 0 $P
+refused "rm"					rm -f $P
+refused "mv away"				mv $P $M/tmp/stolen
+refused "rename a file over it"			sh -c "echo evil >$M/tmp/evil && mv -f $M/tmp/evil $P"
+refused "hard link"				ln $P $M/tmp/hardlink
+refused "create a file in a protected directory" touch $M/usr/bin/evil
+refused "mkdir there"				mkdir $M/System/Library/LaunchDaemons/evil
+refused "symlink there"				ln -s /tmp/x $M/usr/bin/evil
+refused "replace a protected symlink"		ln -sfh /tmp/x $M/usr/bin/alias
+refused "chmod"					chmod 4777 $M/usr/bin/daemon
+refused "chown"					chown nobody $M/usr/bin/daemon
+refused "chflags"				chflags nodump $M/usr/bin/daemon
+refused "touch -m"				touch -m -t 202001010000 $M/usr/bin/daemon
+refused "setfacl or mode through extattr"	setextattr user x y $M/usr/bin/daemon
+refused "remove the mark"			rmextattr system com.apple.rootless $M/usr/bin/daemon
+refused "give a file an entitlement"		setextattr system com.apple.rootless.entitlements com.apple.rootless.install $M/tmp/sleep
+refused "rm -rf of the tree"			rm -rf $M/usr
+refused "rename a parent of a protected path"	mv $M/private $M/private.old
+refused "exception directory itself"		rmdir $M/usr/local
+allowed "write in the exception /usr/local"	sh -c "echo x >$M/usr/local/x && rm $M/usr/local/x"
+allowed "write in the exception Caches"		touch $M/System/Library/Caches/c
+allowed "write outside"				sh -c "echo x >$M/tmp/x"
+allowed "read a protected file"			cat $P
+says "the file is unchanged" original cat $P
+
+refused "mkrootless -u by root"			$MK -u -r $M $W/rootless.conf
+
+refused "kldload of an unprotected module"	kldload $M/tmp/unsigned.ko
+refused "kenv csr-active-config"		kenv csr-active-config=0x6f
+refused "kern.geom.debugflags"			sysctl kern.geom.debugflags=16
+refused "write to /dev/mem"			sh -c ': >>/dev/mem'
+refused "reserved device, read"			dd if=/dev/$DEV of=/dev/null count=1
+refused "reserved device, write"		dd if=/dev/zero of=/dev/$DEV count=1
+
+# mount over a protected directory: taken away again (nullfs was loaded before the policy, which refuses kldload)
+before=$(sysctl -n security.mac.rootless.denials)
+if out=$(mount -t nullfs $M/tmp $M/usr/libexec 2>&1); then
+	sleep 1
+	if mount -p | grep -q "$M/usr/libexec"; then bad "a mount over a protected directory stays"
+	elif [ "$(sysctl -n security.mac.rootless.denials)" -gt "$before" ]; then ok "mount over a protected directory is undone"
+	else bad "mount gone but not counted"; fi
+else bad "mount test: $out"; fi
+
+# processes
+$M/usr/bin/sleep 60 & A=$!; $M/tmp/sleep 60 & B=$!; SLEEPERS="$A $B"; sleep 1
+refused "attach a debugger to a protected program" $W/attach $A
+allowed "attach a debugger to another program"	$W/attach $B
+refused "truss of a protected program"		truss -o $W/truss $M/usr/bin/sleep 0
+says "a plain protected program is not set-uid" "issetugid 0" $M/usr/bin/plain
+says "an entitled program is, so LD_PRELOAD is ignored" "issetugid 1" $M/usr/bin/entitled
+
+# updates: an entitled program may write
+echo updated >$M/tmp/new
+allowed "installer (com.apple.rootless.install) replaces a protected file" $M/usr/libexec/cp $M/tmp/new $M/usr/bin/daemon
+says "new content" updated cat $M/usr/bin/daemon
+allowed "com.apple.rootless.storage.dyld writes its data" $M/usr/libexec/storage/cp $M/tmp/new $M/private/dyld/cache
+refused "but not another protected file"	$M/usr/libexec/storage/cp $M/tmp/new $M/usr/bin/daemon
+refused "root without it cannot write the data"	cp $M/tmp/new $M/private/dyld/cache
+
+# csrutil changes nothing outside recovery
+says "csrutil disable outside recovery" "This tool needs to be executed from Recovery OS." $CSRUTIL disable $W
+
+load 0x6f
+says "status after disable" "System Integrity Protection status: disabled." $CSRUTIL status
+allowed "disabled: root writes a protected file" sh -c "echo root >$M/usr/bin/daemon"
+load 0x2
+says "custom status" "unknown (Custom Configuration)." $CSRUTIL status
+says "custom status detail" "Filesystem Protections: disabled" $CSRUTIL status
+unload
+
+# recovery writes the setting into the target volume
+kenv -q pearos.recovery=1 >/dev/null; mkdir -p $W/vol/boot
+allowed "csrutil enable in recovery" $CSRUTIL enable $W/vol
+says "written" 'csr-active-config="0"' cat $W/vol/boot/loader.conf.d/rootless.conf
+allowed "csrutil clear" $CSRUTIL clear $W/vol
+kenv -q -u pearos.recovery >/dev/null
+
+kldstat -qm mac_rootless && bad "still loaded" || ok "unloaded"
+[ $fail -eq 0 ] && echo "rootless: all passed" || echo "rootless: FAILURES"
+exit $fail

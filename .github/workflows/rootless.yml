@@ -1,0 +1,29 @@
+name: System Integrity Protection
+on:
+  push:
+    paths: ['rootless/**', '.github/workflows/rootless.yml']
+  pull_request:
+    paths: ['rootless/**', '.github/workflows/rootless.yml']
+  workflow_dispatch:
+jobs:
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build mac_rootless and check that root is refused
+        uses: cross-platform-actions/action@v1.7.0
+        with:
+          operating_system: freebsd
+          architecture: x86-64
+          version: '14.5'
+          memory: 4G
+          shell: sh
+          run: |
+            set -e
+            REL="$(freebsd-version -u | sed 's/-p[0-9]*$//')"
+            fetch -q -o /tmp/src.txz "https://download.freebsd.org/releases/amd64/$REL/src.txz"
+            sudo tar -xf /tmp/src.txz -C / usr/src/sys
+            cd rootless
+            make SYSDIR=/usr/src/sys
+            make -C tools
+            sudo sh tests/run.sh || { echo "== dmesg"; dmesg | tail -60; exit 1; }
