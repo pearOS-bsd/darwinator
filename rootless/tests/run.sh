@@ -41,6 +41,13 @@ allowed() { n=$1; shift; if out=$("$@" 2>&1); then ok "allowed: $n"; else bad "$
 says()    { n=$1; want=$2; shift 2; out=$("$@" 2>&1); if echo "$out" | grep -qF -- "$want"; then ok "$n: $want"; else bad "$n: got '$out'"; fi; }
 
 kldload -n nullfs || exit 1
+# Mac programs (darwinator.ko, built in the repository root) must be there before the policy: it refuses to load unprotected modules
+MACOS=
+if [ -f ../darwinator.ko ]; then
+	kldstat -qm darwinator || { kldload ../darwinator.ko && DARWIN_LOADED=1; } || { echo "FAIL: kldload darwinator"; exit 1; }
+	sh ../tests/build-c.sh $W/rootlessflags "" ../tests/c/rootlessflags.c && MACOS=1 || { echo "FAIL building rootlessflags"; fail=1; }
+	chmod 755 $W
+fi
 MD=$(mdconfig -a -t swap -s 96m) || exit 1
 DEV=$(mdconfig -a -t swap -s 1m) || exit 1
 newfs -U /dev/$MD >/dev/null && mkdir $M && mount /dev/$MD $M || exit 1
@@ -51,6 +58,7 @@ echo original >$M/private/dyld/cache
 ln -s daemon $M/usr/bin/alias
 cp /rescue/sleep $M/usr/bin/sleep			# /rescue: static, chooses the tool by its name
 cp /rescue/cp $M/usr/libexec/cp				# the "installer"
+cp /rescue/dd $M/usr/libexec/camd			# the camera daemon
 mkdir $M/usr/libexec/storage && cp /rescue/cp $M/usr/libexec/storage/cp
 cp /rescue/sleep $M/tmp/sleep
 cc -o $W/attach tests/attach.c || exit 1
@@ -62,12 +70,22 @@ allowed "mkrootless marks the tree" $MK -r $M $W/rootless.conf
 setextattr -h system com.apple.rootless.entitlements com.apple.rootless.install $M/usr/libexec/cp
 setextattr system com.apple.rootless.entitlements com.apple.rootless.storage.dyld $M/usr/libexec/storage/cp
 setextattr system com.apple.rootless.entitlements com.apple.private.test $M/usr/bin/entitled
+setextattr system com.apple.rootless.entitlements com.apple.private.camera $M/usr/libexec/camd
 
 says "status without the policy" "System Integrity Protection status: disabled." $CSRUTIL status
 load 0x0
 says "status with the policy" "System Integrity Protection status: enabled." $CSRUTIL status
 
 P=$M/System/Library/LaunchDaemons/daemon.plist
+# what a Mac program sees: flags and attributes, as root and as a user
+if [ -n "$MACOS" ]; then
+	ln -s $M /tmp/rootless-test
+	for who in root nobody; do
+		if out=$(su -m $who -c "$W/rootlessflags" 2>&1); then ok "Mac program ($who): $(echo "$out" | grep -c '^ok ') checks"
+		else echo "$out" | sed 's/^/     | /'; bad "Mac program ($who)"; fi
+	done
+	rm -f /tmp/rootless-test
+fi
 refused "root overwrites a protected file"	sh -c "echo evil >$P"
 refused "root appends to it"			sh -c "echo evil >>$P"
 refused "truncate"				truncate -s 0 $P
@@ -103,6 +121,9 @@ refused "kern.geom.debugflags"			sysctl kern.geom.debugflags=16
 refused "write to /dev/mem"			sh -c ': >>/dev/mem'
 refused "reserved device, read"			dd if=/dev/$DEV of=/dev/null count=1
 refused "reserved device, write"		dd if=/dev/zero of=/dev/$DEV count=1
+
+# the camera rule lets an entitled program in
+allowed "reserved device, entitled program (the camera daemon)" $M/usr/libexec/camd if=/dev/$DEV of=/dev/null count=1
 
 # mount over a protected directory: taken away again (nullfs was loaded before the policy, which refuses kldload)
 before=$(sysctl -n security.mac.rootless.denials)
@@ -141,12 +162,15 @@ says "custom status detail" "Filesystem Protections: disabled" $CSRUTIL status
 unload
 
 # recovery writes the setting into the target volume
-kenv -q pearos.recovery=1 >/dev/null; mkdir -p $W/vol/boot
-allowed "csrutil enable in recovery" $CSRUTIL enable $W/vol
-says "written" 'csr-active-config="0"' cat $W/vol/boot/loader.conf.d/rootless.conf
-allowed "csrutil clear" $CSRUTIL clear $W/vol
+kenv -q pearos.recovery=1 >/dev/null; V=$M/tmp/vol; mkdir -p $V/boot $V/usr/bin $V/usr/libexec $V/System/Library/Sandbox
+cp $MK $V/usr/libexec/mkrootless; echo x >$V/usr/bin/tool; printf '\t\t\t\t/usr\n' >$V/System/Library/Sandbox/rootless.conf
+allowed "csrutil enable in recovery" $CSRUTIL enable $V
+says "enable put the marks on the volume" "com.apple.rootless" lsextattr -q system $V/usr/bin/tool
+says "written" 'csr-active-config="0"' cat $V/boot/loader.conf.d/rootless.conf
+allowed "csrutil clear" $CSRUTIL clear $V
 kenv -q -u pearos.recovery >/dev/null
 
+[ -n "${DARWIN_LOADED:-}" ] && kldunload darwinator
 kldstat -qm mac_rootless && bad "still loaded" || ok "unloaded"
 [ $fail -eq 0 ] && echo "rootless: all passed" || echo "rootless: FAILURES"
 exit $fail

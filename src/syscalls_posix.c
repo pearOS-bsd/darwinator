@@ -68,6 +68,9 @@ darwin_fstatat64(struct thread *td, struct darwin_args *uap)
 	struct stat sb;
 	int error = kern_statat(td, dat(uap->a[3]), dfd(uap->a[0]), (const char *)uap->a[1], UIO_USERSPACE, &sb);
 
+	if (error == 0)
+		sb.st_flags |= darwin_rootless_flags(td, -1, dfd(uap->a[0]), (const char *)uap->a[1], UIO_USERSPACE,
+		    (dat(uap->a[3]) & AT_SYMLINK_NOFOLLOW) != 0);
 	return (error != 0 ? error : darwin_stat_out(td, &sb, (void *)uap->a[2]));
 }
 
@@ -148,6 +151,13 @@ xattr_name(const void *uname, char *name)
 	return (copyinstr(uname, name, EXTATTR_MAXNAMELEN + 1, NULL));
 }
 
+/* the marks of System Integrity Protection are in the system namespace, all other names in the user namespace */
+static int
+xattr_ns(const char *name)
+{
+	return (darwin_rootless_name(name) ? EXTATTR_NAMESPACE_SYSTEM : EXTATTR_NAMESPACE_USER);
+}
+
 static int
 darwin_getxattr(struct thread *td, struct darwin_args *uap)
 {
@@ -158,6 +168,9 @@ darwin_getxattr(struct thread *td, struct darwin_args *uap)
 		return (EINVAL);			/* a position: resource forks only */
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
+	if (darwin_rootless_name(name))		/* a mark of System Integrity Protection: everybody may read it */
+		return (darwin_rootless_getxattr(td, -1, AT_FDCWD, (const char *)uap->a[0], (uap->a[5] & XATTR_NOFOLLOW) != 0, name,
+		    (void *)uap->a[2], uap->a[2] == 0 ? 0 : (size_t)uap->a[3]));
 	return (kern_extattr_get_path(td, (const char *)uap->a[0], EXTATTR_NAMESPACE_USER, name, (void *)uap->a[2],
 	    uap->a[2] == 0 ? 0 : (size_t)uap->a[3], (uap->a[5] & XATTR_NOFOLLOW) ? NOFOLLOW : FOLLOW, UIO_USERSPACE));
 }
@@ -172,6 +185,9 @@ darwin_fgetxattr(struct thread *td, struct darwin_args *uap)
 		return (EINVAL);
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
+	if (darwin_rootless_name(name))
+		return (darwin_rootless_getxattr(td, (int)uap->a[0], 0, NULL, false, name, (void *)uap->a[2],
+		    uap->a[2] == 0 ? 0 : (size_t)uap->a[3]));
 	return (kern_extattr_get_fd(td, (int)uap->a[0], EXTATTR_NAMESPACE_USER, name, (void *)uap->a[2],
 	    uap->a[2] == 0 ? 0 : (size_t)uap->a[3]));
 }
@@ -186,7 +202,7 @@ darwin_setxattr(struct thread *td, struct darwin_args *uap)
 		return (EINVAL);
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
-	error = kern_extattr_set_path(td, (const char *)uap->a[0], EXTATTR_NAMESPACE_USER, name, (void *)uap->a[2],
+	error = kern_extattr_set_path(td, (const char *)uap->a[0], xattr_ns(name), name, (void *)uap->a[2],
 	    (size_t)uap->a[3], (uap->a[5] & XATTR_NOFOLLOW) ? NOFOLLOW : FOLLOW, UIO_USERSPACE);
 	if (error == 0)
 		td->td_retval[0] = 0;
@@ -203,7 +219,7 @@ darwin_fsetxattr(struct thread *td, struct darwin_args *uap)
 		return (EINVAL);
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
-	error = kern_extattr_set_fd(td, (int)uap->a[0], EXTATTR_NAMESPACE_USER, name, (void *)uap->a[2], (size_t)uap->a[3]);
+	error = kern_extattr_set_fd(td, (int)uap->a[0], xattr_ns(name), name, (void *)uap->a[2], (size_t)uap->a[3]);
 	if (error == 0)
 		td->td_retval[0] = 0;
 	return (error);
@@ -217,7 +233,7 @@ darwin_removexattr(struct thread *td, struct darwin_args *uap)
 
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
-	error = kern_extattr_delete_path(td, (const char *)uap->a[0], EXTATTR_NAMESPACE_USER, name,
+	error = kern_extattr_delete_path(td, (const char *)uap->a[0], xattr_ns(name), name,
 	    (uap->a[2] & XATTR_NOFOLLOW) ? NOFOLLOW : FOLLOW, UIO_USERSPACE);
 	if (error == 0)
 		td->td_retval[0] = 0;
@@ -232,7 +248,7 @@ darwin_fremovexattr(struct thread *td, struct darwin_args *uap)
 
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
-	error = kern_extattr_delete_fd(td, (int)uap->a[0], EXTATTR_NAMESPACE_USER, name);
+	error = kern_extattr_delete_fd(td, (int)uap->a[0], xattr_ns(name), name);
 	if (error == 0)
 		td->td_retval[0] = 0;
 	return (error);
@@ -293,8 +309,12 @@ darwin_listxattr_common(struct thread *td, int fd, const char *path, void *ubuf,
 		    UIO_USERSPACE);
 	else
 		error = kern_extattr_list_fd(td, fd, EXTATTR_NAMESPACE_USER, &auio);
-	if (error == 0)
-		error = xattr_list_out(td, kbuf, klen - auio.uio_resid, ubuf, usize);
+	if (error == 0) {
+		size_t n = klen - auio.uio_resid;
+
+		n = darwin_rootless_listxattr(td, fd, AT_FDCWD, path, (options & XATTR_NOFOLLOW) != 0, kbuf, n, klen);
+		error = xattr_list_out(td, kbuf, n, ubuf, usize);
+	}
 	free(kbuf, M_DARWIN);
 	return (error);
 }

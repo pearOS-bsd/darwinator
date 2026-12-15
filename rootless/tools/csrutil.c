@@ -16,11 +16,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../csr.h"
 
 #define	CONF	"/boot/loader.conf.d/rootless.conf"
+#define	MKROOTLESS	"/usr/libexec/mkrootless"
+#define	ROOTLESS_CONF	"/System/Library/Sandbox/rootless.conf"
 
 static const char usage_text[] =
     "usage: csrutil <command>\n"
@@ -81,6 +84,29 @@ in_recovery(void)
 	return (kenv(KENV_GET, "pearos.recovery", v, sizeof(v)) > 0 && strcmp(v, "1") == 0);
 }
 
+/*
+ * Put the marks of rootless.conf on the volume: the policy is not loaded in the recovery system, so
+ * the marks can be written.  The tool of the volume is used, else the one of the running system.
+ */
+static void
+put_marks(const char *volume)
+{
+	char tool[PATH_MAX], conf[PATH_MAX];
+	pid_t pid;
+	int st;
+
+	snprintf(tool, sizeof(tool), "%s%s", volume, MKROOTLESS);
+	if (access(tool, X_OK) != 0)
+		strlcpy(tool, MKROOTLESS, sizeof(tool));
+	snprintf(conf, sizeof(conf), "%s%s", volume, ROOTLESS_CONF);
+	if ((pid = fork()) == 0) {
+		execl(tool, "mkrootless", "-r", volume, conf, (char *)NULL);
+		_exit(127);
+	}
+	if (pid < 0 || waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0)
+		errx(1, "failed to protect the system files (%s)", tool);
+}
+
 /* config < 0: remove the setting.  volume: where the system to configure is mounted */
 static void
 configure(const char *volume, int config)
@@ -99,6 +125,8 @@ configure(const char *volume, int config)
 		    "Restart the machine for the changes to take effect.");
 		return;
 	}
+	if (config == 0)
+		put_marks(volume);		/* first: a failure leaves the old setting */
 	if (mkdir(dir, 0755) != 0 && errno != EEXIST)
 		err(1, "failed to update system integrity configuration: %s", dir);
 	if ((f = fopen(path, "w")) == NULL ||

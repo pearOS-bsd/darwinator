@@ -8,7 +8,10 @@
  * "dir/(star)" means every object inside dir.  The rule of the longest path
  * wins.  Parents of protected paths are marked "sunlnk".
  *
- * mkrootless [-nu] [-r root] rootless.conf
+ * mkrootless [-nu] [-r root] rootless.conf [path ...]
+ *
+ * With paths (inside the root) only those trees are walked: after an update a new object in a
+ * protected directory takes the mark the configuration gives it (the policy cannot do it by itself).
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
@@ -99,7 +102,7 @@ main(int argc, char **argv)
 		case 'u': uflag = 1; break;
 		default: goto usage;
 		}
-	if (argc - optind != 1)
+	if (argc - optind < 1)
 		goto usage;
 	rootlen = strlen(root);
 	while (rootlen > 0 && root[rootlen - 1] == '/')
@@ -123,7 +126,26 @@ main(int argc, char **argv)
 	}
 	fclose(f);
 
-	for (i = 0; i < nrules; i++) {
+	for (i = optind + 1; i < argc; i++) {
+		char *paths[2] = { full, NULL };
+		FTS *fts;
+		FTSENT *ent;
+
+		snprintf(full, sizeof(full), "%.*s%s", (int)rootlen, root, argv[i]);
+		if ((fts = fts_open(paths, FTS_PHYSICAL | FTS_XDEV, NULL)) == NULL)
+			err(1, "%s", full);
+		while ((ent = fts_read(fts)) != NULL) {
+			const struct rule *r;
+
+			if (ent->fts_info == FTS_DP || ent->fts_info == FTS_ERR || ent->fts_info == FTS_NS)
+				continue;
+			r = lookup(ent->fts_path + rootlen);
+			if (r != NULL && strcmp(r->label, "*") != 0)
+				mark(ent->fts_accpath, ROOTLESS_XATTR, r->label);
+		}
+		fts_close(fts);
+	}
+	for (i = 0; argc - optind == 1 && i < nrules; i++) {
 		glob_t gl;
 
 		if (strcmp(rules[i].label, "*") == 0)
@@ -159,6 +181,6 @@ main(int argc, char **argv)
 	}
 	return (failed);
 usage:
-	fprintf(stderr, "usage: mkrootless [-nu] [-r root] rootless.conf\n");
+	fprintf(stderr, "usage: mkrootless [-nu] [-r root] rootless.conf [path ...]\n");
 	return (64);
 }

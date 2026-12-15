@@ -64,6 +64,10 @@ static char devices[512];
 SYSCTL_STRING(_security_mac_rootless, OID_AUTO, devices, CTLFLAG_RDTUN, devices, sizeof(devices),
     "device nodes that only an entitled program may open");
 
+static u_long unmarked;
+SYSCTL_ULONG(_security_mac_rootless, OID_AUTO, unmarked, CTLFLAG_RD, &unmarked, 0,
+    "objects an entitled program made in a protected directory since boot: they have no mark until mkrootless runs again");
+
 static u_long denials;
 SYSCTL_ULONG(_security_mac_rootless, OID_AUTO, denials, CTLFLAG_RD, &denials, 0, "operations refused");
 
@@ -283,11 +287,33 @@ r_write(struct ucred *cred, struct ucred *file_cred, struct vnode *vp, struct la
 	return (file_cred == NOCRED ? check_fs(vp, "truncate") : 0);
 }
 
+/*
+ * A new object in a protected directory should be protected too (macOS: it takes the flag of its
+ * directory).  mac(9) gives no hook that sees the new vnode on every file system, so the policy cannot
+ * mark it: it counts what an entitled program made and the installer runs "mkrootless -r / rootless.conf
+ * <dir>" for the directories it changed (docs/development/SIP.md, "Updates").
+ */
+static void
+note_unmarked(struct vnode *dvp, const char *what)
+{
+	char tmp[LABEL_LEN];
+
+	if ((csr_config & CSR_ALLOW_UNRESTRICTED_FS) == 0 && restricted(dvp, tmp)) {
+		atomic_add_long(&unmarked, 1);
+		log(LOG_NOTICE, "rootless: %s in a protected directory by %s[%d]: no mark until mkrootless runs\n",
+		    what, curproc->p_comm, curproc->p_pid);
+	}
+}
+
 static int
 r_create(struct ucred *cred, struct vnode *dvp, struct label *l, struct componentname *cnp,
     struct vattr *vap)
 {
-	return (check_fs(dvp, "create"));
+	int error = check_fs(dvp, "create");
+
+	if (error == 0)
+		note_unmarked(dvp, "create");
+	return (error);
 }
 
 static int
@@ -316,6 +342,8 @@ r_rename_to(struct ucred *cred, struct vnode *dvp, struct label *dl, struct vnod
 
 	if (error == 0 && vp != NULL)
 		error = check_name(vp, "rename over");
+	if (error == 0)
+		note_unmarked(dvp, "rename");
 	return (error);
 }
 

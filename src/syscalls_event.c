@@ -1489,7 +1489,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_OWNERID)	PUT32(sb.st_uid);
 		if (cmn & DA_CMN_GRPID)		PUT32(sb.st_gid);
 		if (cmn & DA_CMN_ACCESSMASK)	PUT32(sb.st_mode);
-		if (cmn & DA_CMN_FLAGS)		PUT32(sb.st_flags);
+		if (cmn & DA_CMN_FLAGS)		PUT32(sb.st_flags | darwin_rootless_flags(td, -1, AT_FDCWD, path, UIO_SYSSPACE, false));	/* + restricted, sunlnk */
 		if (cmn & DA_CMN_GENCOUNT)	PUT32(sb.st_gen);
 		if (cmn & DA_CMN_DOCID)		PUT32(0);
 		if (cmn & DA_CMN_USERACCESS)	PUT32(7);

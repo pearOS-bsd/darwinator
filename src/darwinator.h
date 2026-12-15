@@ -75,6 +75,13 @@ int	darwin_statfs_out(const struct statfs *, void *);
 int	darwin_statfs_out_vol(const struct statfs *, void *, int);
 int	darwin_sigprocmask(struct thread *, struct darwin_args *);
 int	darwin_stat_out(struct thread *, const struct stat *, void *);
+/* rootless.c: System Integrity Protection marks (system extended attributes) shown to Mac programs as flags and attributes */
+#define	DARWIN_SF_RESTRICTED	0x00080000
+enum uio_seg;
+uint32_t darwin_rootless_flags(struct thread *, int fd, int dfd, const char *path, enum uio_seg, bool nofollow);
+bool	darwin_rootless_name(const char *);
+int	darwin_rootless_getxattr(struct thread *, int fd, int dfd, const char *path, bool nofollow, const char *name, void *ubuf, size_t usize);
+size_t	darwin_rootless_listxattr(struct thread *, int fd, int dfd, const char *path, bool nofollow, char *kbuf, size_t klen, size_t kmax);
 int	darwin_msgflags_pub(int);
 void	darwin_event_syscalls_init(void);		/* syscalls_event.c */
 void	darwin_ipc_syscalls_init(void);		/* mach_ipc.c */
