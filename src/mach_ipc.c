@@ -4353,6 +4353,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 	}
 	sx_xunlock(&km_sx);
 	darwin_kq_exit(p);
+	darwin_necp_exit(p);
 	darwin_wq_exit(p);
 	darwin_pth_exit(p);
 }
@@ -4678,6 +4679,19 @@ darwin_task_for_pid_trap(struct thread *td, struct darwin_args *uap)
 	return (kr_ret(td, kr));
 }
 
+/* thread_switch (61)(thread, option, time): a yield (option 0), or a pause of at most the given milliseconds (depress 1, wait 2): the spin loops of the system libraries back off with it (Network.framework's locks) */
+static int
+darwin_thread_switch_trap(struct thread *td, struct darwin_args *uap)
+{
+	uint32_t option = (uint32_t)uap->a[1], ms = (uint32_t)uap->a[2];
+
+	if (option == 0 || ms == 0)
+		kern_yield(PRI_USER);
+	else
+		pause_sbt("thsw", MIN(ms, 10) * SBT_1MS, 0, C_HARDCLOCK);
+	return (kr_ret(td, KERN_SUCCESS));
+}
+
 /* pid_for_task (46)(task, *pid): the pid of the process that a task port names (the own task, or a task port from task_for_pid or one received in a message) */
 static int
 darwin_pid_for_task_trap(struct thread *td, struct darwin_args *uap)
@@ -4720,6 +4734,7 @@ static const struct {
 	E(44, 3, darwin_task_for_pid_trap,	"task_name_for_pid"),
 	E(45, 3, darwin_task_for_pid_trap,	"task_for_pid"),
 	E(46, 2, darwin_pid_for_task_trap,	"pid_for_task"),
+	E(61, 3, darwin_thread_switch_trap,	"thread_switch"),
 	E(76, 3, darwin_port_type_trap,		"_kernelrpc_mach_port_type_trap"),
 	E(77, 7, darwin_port_request_notification_trap,	"_kernelrpc_mach_port_request_notification_trap"),
 	E(91, 0, darwin_mk_timer_create,	"mk_timer_create_trap"),

@@ -216,6 +216,8 @@ filter_from_darwin(int f)
 		return (f);
 	case -10:
 		return (EVFILT_USER);
+	case -13:
+		return (EVFILT_WRITE);		/* EVFILT_SOCK: see darwin_kev_copyin */
 	case -8:
 		return (EVFILT_EMPTY);		/* EVFILT_MACHPORT: the slot is taken by mach_ipc.c */
 	case -12: case -14:
@@ -226,6 +228,8 @@ filter_from_darwin(int f)
 		return (0x7000);		/* unknown to the kernel: the change comes back as an EV_ERROR event */
 	}
 }
+
+#define	DARWIN_EVFILT_SOCK_TAG	0x534f434bU	/* "SOCK": an EVFILT_WRITE that stands for an EVFILT_SOCK note */
 
 static int
 filter_to_darwin(int f)
@@ -411,6 +415,8 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 				}
 			}
 		}
+		if (darwin_necp_trace >= 2 && d.filter != -8 && d.filter != -17)
+			printf("darwinator: %s[%d]: kevent change: ident %#lx filter %d flags %#x fflags %#x data %ld\n", curthread->td_proc->p_comm, curthread->td_proc->p_pid, (u_long)d.ident, d.filter, d.flags, d.fflags, (long)d.data);
 		kevp[i].udata = (void *)d.udata;
 		if (a->nchg < (int)nitems(a->chg)) {
 			a->chg[a->nchg].ident = kevp[i].ident; a->chg[a->nchg].udata = d.udata; a->chg[a->nchg].filter = kevp[i].filter; a->chg[a->nchg].flags = d.flags;
@@ -474,6 +480,14 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 			kevp[i].fflags = 0;
 			kevp[i].data = 0;
 		}
+		if (d.filter == -13) {			/* EVFILT_SOCK (connection events; Network.framework registers it on every socket and waits for NOTE_CONNECTED): done with an EVFILT_WRITE that fires once, tagged in ext[3] so that darwin_kev_copyout turns it back (NOTE_CONNECTED); NOTE_CONNRESET, READCLOSED, DISCONNECTED... are seen by the EVFILT_READ the program has as well */
+			kevp[i].filter = EVFILT_WRITE;
+			kevp[i].ident = d.ident;
+			kevp[i].flags = (d.flags & (EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_RECEIPT)) | ((d.flags & EV_ADD) != 0 ? EV_ONESHOT : 0);
+			kevp[i].fflags = 0;
+			kevp[i].data = 0;
+			kevp[i].ext[3] = DARWIN_EVFILT_SOCK_TAG;
+		}
 		if (d.filter == -8) {			/* EVFILT_MACHPORT: the port, found now, goes with the change; the options of the receive in ext[3] */
 			kevp[i].ext[3] = d.fflags;
 			kevp[i].fflags = 0;
@@ -517,6 +531,9 @@ darwin_kev_copyout(void *argp, struct kevent *kevp, int count)
 		d.udata = (uint64_t)kevp[i].udata;
 		d.ext[0] = kevp[i].ext[0];
 		d.ext[1] = kevp[i].ext[1];
+		if (kevp[i].filter == EVFILT_WRITE && kevp[i].ext[3] == DARWIN_EVFILT_SOCK_TAG && (kevp[i].flags & EV_ERROR) == 0) {	/* the socket is connected (or has failed to: the next read says so) */
+			d.filter = -13; d.fflags = 0x800 /* NOTE_CONNECTED */; d.data = 0; d.ext[0] = d.ext[1] = 0;
+		}
 		if ((kevp[i].flags & EV_ERROR) != 0 && kevp[i].filter == EVFILT_USER && (kevp[i].ident >> 32) == 0x57fffffdULL) {	/* a stale thread request of a workloop: ESTALE on the change as it was given */
 			int q;
 
@@ -1084,6 +1101,75 @@ darwin_connect(struct thread *td, struct darwin_args *uap)
 	error = kern_connectat(td, AT_FDCWD, (int)uap->a[0], sa);
 	free(sa, M_SONAME);
 	return (error);
+}
+
+/*
+ * connectx (447)(socket, endpoints, associd, flags, iov, iovcnt, *len, *connid) and disconnectx (448)(socket, associd, connid): Network.framework connects with it.  The endpoints
+ * are { srcif (u32), srcaddr, srcaddrlen, dstaddr, dstaddrlen }; the source address is bound first, the data of the vectors is written after a connect that finished (a connect
+ * that is still in progress sends none: *len is 0).  There is one connection per socket, its id is 1.
+ */
+static int
+darwin_connectx(struct thread *td, struct darwin_args *uap)
+{
+	struct { uint32_t srcif, pad0; uint64_t src; uint32_t srclen, pad1; uint64_t dst; uint32_t dstlen, pad2; } ep;
+	struct sockaddr *sa;
+	int fd = (int)uap->a[0], error;
+	uint32_t iovcnt = (uint32_t)uap->a[5];
+	uint64_t lenp = uap->a[6], connp = uap->a[7];
+
+	if (uap->a[1] == 0 || copyin((void *)uap->a[1], &ep, sizeof(ep)) != 0)
+		return (EFAULT);
+	if (ep.src != 0 && ep.srclen != 0) {
+		if ((error = getsockaddr(&sa, (const struct sockaddr *)ep.src, ep.srclen)) != 0)
+			return (error);
+		if (sa->sa_family == DARWIN_AF_INET6)
+			sa->sa_family = AF_INET6;
+		error = kern_bindat(td, AT_FDCWD, fd, sa);
+		free(sa, M_SONAME);
+		if (error != 0)
+			return (error);
+	}
+	if (ep.dst == 0 || ep.dstlen == 0)
+		return (EINVAL);
+	if ((error = getsockaddr(&sa, (const struct sockaddr *)ep.dst, ep.dstlen)) != 0)
+		return (error);
+	if (sa->sa_family == DARWIN_AF_INET6)
+		sa->sa_family = AF_INET6;
+	error = kern_connectat(td, AT_FDCWD, fd, sa);
+	free(sa, M_SONAME);
+	if (error == EINPROGRESS) {
+		uint64_t zero = 0;
+
+		if (lenp != 0)
+			(void)copyout(&zero, (void *)lenp, sizeof(zero));
+	} else if (error == 0 && iovcnt > 0 && uap->a[4] != 0) {
+		struct uio *auio;
+		size_t done = 0;
+
+		if (copyinuio((const struct iovec *)uap->a[4], iovcnt, &auio) == 0) {
+			if (kern_writev(td, fd, auio) == 0)
+				done = td->td_retval[0];
+			free(auio, M_IOV);
+		}
+		if (lenp != 0) {
+			uint64_t v = done;
+
+			(void)copyout(&v, (void *)lenp, sizeof(v));
+		}
+	}
+	if ((error == 0 || error == EINPROGRESS) && connp != 0) {
+		uint32_t id = 1;
+
+		(void)copyout(&id, (void *)connp, sizeof(id));
+	}
+	td->td_retval[0] = 0;
+	return (error);
+}
+
+static int
+darwin_disconnectx(struct thread *td, struct darwin_args *uap)
+{
+	return (kern_shutdown(td, (int)uap->a[0], SHUT_RDWR));
 }
 
 /* after a call that gave an address back (accept, getsockname, getpeername, recvfrom): family 28 -> 30 */
@@ -1818,6 +1904,8 @@ static const struct {
 	/* these replace the entries of syscalls_more.c (the address families) */
 	E(104, 3, darwin_bind,		AUE_BIND,		"bind"),
 	E(98,  3, darwin_connect,	AUE_CONNECT,		"connect"),
+	E(447, 8, darwin_connectx,	AUE_CONNECT,		"connectx"),
+	E(448, 3, darwin_disconnectx,	AUE_SHUTDOWN,		"disconnectx"),
 	E(409, 3, darwin_connect,	AUE_CONNECT,		"connect_nocancel"),
 	E(30,  3, darwin_accept,	AUE_ACCEPT,		"accept"),
 	E(404, 3, darwin_accept,	AUE_ACCEPT,		"accept_nocancel"),

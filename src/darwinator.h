@@ -25,6 +25,7 @@ struct darwin_args {
 #define	DARWIN_MACHDEP_BASE	1024
 #define	DARWIN_MACH_BASE	1088
 extern int darwin_debug;
+extern int darwin_necp_trace;
 struct proc;
 void darwin_kq_exit(struct proc *p);
 void darwin_wq_exit(struct proc *p);
@@ -98,6 +99,8 @@ void	darwin_proc_syscalls_init(void);		/* syscalls_proc.c */
 int	darwin_sysctl_proc(struct thread *, int *, u_int, void *, void *, bool);
 int	darwin_sysctl_procargs2(struct thread *, int, void *, void *);
 void	darwin_compat_syscalls_init(void);		/* syscalls_compat.c */
+void	darwin_necp_syscalls_init(void);		/* syscalls_necp.c */
+void	darwin_necp_exit(struct proc *p);		/* its NECP clients go */
 void	darwin_sync_syscalls_init(void);		/* syscalls_sync.c: psynch, workq, the Mach traps */
 void	darwin_posix_syscalls_init(void);		/* syscalls_posix.c */
 void	darwin_more_syscalls_init(void);		/* syscalls_more.c */
