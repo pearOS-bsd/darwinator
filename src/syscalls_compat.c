@@ -506,6 +506,35 @@ darwin_guarded_writev(struct thread *td, struct darwin_args *uap)	/* (fd, guard,
 
 /* ---- small ones ---- */
 
+/*
+ * csrctl(op, buffer, size), as xnu bsd/kern/kern_csr.c: 0 = may the masked things be done, 1 = the configuration.  The configuration is the one of the System Integrity
+ * Protection policy (rootless/); without the policy nothing is protected, which is what a Mac says after "csrutil disable".
+ */
+static int
+darwin_csrctl(struct thread *td, struct darwin_args *uap)
+{
+	u_int config;
+	uint32_t mask;
+	size_t len = sizeof(config);
+	int error;
+
+	if (kernel_sysctlbyname(td, "security.mac.rootless.active_config", &config, &len, NULL, 0, NULL, 0) != 0)
+		config = 0x6f;
+	if ((long)uap->a[0] != 0 && (long)uap->a[0] != 1)
+		return (ENOSYS);
+	if (uap->a[1] == 0 || uap->a[2] != sizeof(mask))
+		return (EINVAL);
+	if ((long)uap->a[0] == 1)
+		return (copyout(&config, (void *)(uintptr_t)uap->a[1], sizeof(mask)));
+	error = copyin((void *)(uintptr_t)uap->a[1], &mask, sizeof(mask));
+	if (error != 0)
+		return (error);
+	/* xnu: kernel debugging is allowed as soon as untrusted extensions or Apple internal are */
+	if ((config & (0x1 | 0x10)) != 0)
+		config |= 0x8;
+	return ((config & mask) == mask ? 0 : EPERM);
+}
+
 /* __mac_syscall(policy, call, arg) (381): the calls to a policy of the MAC framework; "Sandbox" is asked by libsandbox (sandbox_init and the checks), no policy is loaded here, so all of them succeed.  Logged at kern.darwinator.debug >= 1. */
 static int
 darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
@@ -673,12 +702,6 @@ darwin_esrch(struct thread *td __unused, struct darwin_args *uap __unused)
 }
 
 static int
-darwin_eperm(struct thread *td __unused, struct darwin_args *uap __unused)
-{
-	return (EPERM);
-}
-
-static int
 darwin_renameatx(struct thread *td, struct darwin_args *uap)		/* (fromfd, from, tofd, to, flags): the flags (swap, exclusive) are not supported */
 {
 	if ((uint32_t)uap->a[4] != 0)
@@ -841,7 +864,7 @@ static const struct {
 	E(186, 3, darwin_enotsup,	"thread_selfcounts"),
 	E(286, 2, darwin_esrch,		"gettid"),
 	E(38,  3, darwin_enotsup,	"crossarch_trap"),
-	E(483, 3, darwin_eperm,		"csrctl"),
+	E(483, 3, darwin_csrctl,	"csrctl"),
 	E(381, 3, darwin_mac_syscall,	"__mac_syscall"),
 	/* what APFS and HFS+ have and this system has not: ENOTSUP, the answer that programs check for */
 	E(205, 2, darwin_enotsup,	"undelete"),
