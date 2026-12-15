@@ -67,7 +67,7 @@ cp $MK $M/usr/libexec/mkwatch				# the inheritance daemon
 CAMD=
 if [ -n "${CAMD_DIR:-}" ] && [ -f "$CAMD_DIR/main.c" ]; then
 	printf '#!/bin/sh\necho "preflight: auth_value 2 auth_reason 4"\n' >$M/usr/libexec/camd/tccd; chmod 755 $M/usr/libexec/camd/tccd
-	if cc -static -O1 -std=gnu99 -DCAM_WS_SOCKET="\"$W/ws.sock\"" -DCAM_TCCD="\"$M/usr/libexec/camd/tccd\"" -DCAM_DEVICE="\"/dev/$DEV\"" -DCAM_SOCKET="\"$W/cam.sock\"" \
+	if cc -static -O1 -std=gnu99 -DCAM_WS_SOCKET="\"$W/ws.sock\"" -DCAM_WS_EXE="\"$W/fakews\"" -DCAM_TCCD="\"$M/usr/libexec/camd/tccd\"" -DCAM_DEVICE="\"/dev/$DEV\"" -DCAM_SOCKET="\"$W/cam.sock\"" \
 	    -o $M/usr/libexec/camd/cameracaptured $CAMD_DIR/main.c $CAMD_DIR/backends.c $CAMD_DIR/camcore.c &&
 	   cc -O1 -std=gnu99 -o $W/fakews $CAMD_DIR/test/fakews.c && cc -O1 -std=gnu99 -o $W/camclient $CAMD_DIR/test/camclient.c &&
 	   cp $M/usr/libexec/camd/cameracaptured $M/usr/libexec/storage/cameracaptured; then CAMD=1
