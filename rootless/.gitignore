@@ -1,0 +1,13 @@
+mac_rootless.ko
+*.o
+*.kld
+opt_global.h
+vnode_if.h
+export_syms
+machine
+x86
+i386
+.depend*
+mac_rootless.ko.*
+tools/csrutil
+tools/mkrootless
