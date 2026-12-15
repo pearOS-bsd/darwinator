@@ -307,7 +307,7 @@ int cmain(void)
 	  check("fileport_makefd on a name that is no fileport is EINVAL", S(431, 0x1234, 0, 0, 0, 0, 0) == -22, 0);
 	  S(SYS_close, nfd, 0, 0, 0, 0, 0); S(SYS_close, ffd, 0, 0, 0, 0, 0); S(10, "/tmp/darwinator-fp", 0, 0, 0, 0, 0); }
 
-	check("setprivexec ok, mount EPERM, reboot EPERM", S(152, 0, 0, 0, 0, 0, 0) == 0 && S(167, 0, 0, 0, 0, 0, 0) == -1 && S(55, 0, 0, 0, 0, 0, 0) == -1, 0);
+	check("setprivexec ok, mount EPERM", S(152, 0, 0, 0, 0, 0, 0) == 0 && S(167, 0, 0, 0, 0, 0, 0) == -1, 0);	/* reboot (55) is tried in reboot.c: as root it restarts the machine */
 
 	/* signals' mask, limits, ids */
 	{ unsigned set = 1U << 29, old = 0, cur = 0; r = S(SYS_sigprocmask, 1, &set, &old, 0, 0, 0);

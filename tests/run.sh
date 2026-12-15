@@ -80,6 +80,13 @@ if "$T/other" >/dev/null 2>&1; then echo "FAIL other architecture ran"; fail=1; 
 printf '#!/bin/sh\necho script\n' > $T/s.sh; chmod +x $T/s.sh
 [ "$($T/s.sh)" = script ] && echo "ok   script" || { echo "FAIL script"; fail=1; }
 
+# reboot(2): refused without privilege (restart and halt are tried by hand on a test machine: echo r | ./reboot, echo h | ./reboot)
+if sh tests/build-c.sh $T/reboot "" tests/c/reboot.c; then
+	out="$(echo n | $T/reboot 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   reboot (EPERM without privilege)" || { echo "FAIL reboot: $st"; fail=1; }
+else echo "FAIL building reboot"; fail=1; fi
+
 kldunload darwinator && echo "ok   kldunload" || { echo "FAIL kldunload"; fail=1; }
 rm -rf "$T"
 exit $fail
