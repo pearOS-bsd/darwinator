@@ -24,6 +24,9 @@
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/msg.h>
+#include <sys/mbuf.h>
+#include <sys/socket.h>
+#include <sys/socketvar.h>
 #include <sys/signalvar.h>
 #include <sys/stat.h>
 #include <sys/syscallsubr.h>
@@ -734,6 +737,141 @@ darwin_pthread_fchdir(struct thread *td, struct darwin_args *uap)
 	return (sys_fchdir(td, &fa));
 }
 
+
+/*
+ * sendmsg / recvmsg with control messages.  Darwin's cmsghdr is followed by its data at the next multiple of 4 (CMSG_LEN(4) = 16 for one descriptor), FreeBSD's at the next
+ * multiple of 8 (CMSG_LEN(4) = 20), so a Mac program's SCM_RIGHTS message reached the kernel with a data length of 0 and no descriptor came through (libsystem_dnssd sends the descriptor
+ * of its error socket to mDNSResponder this way: "failed to get errsd via SCM_RIGHTS").  The control data is converted here, both ways.  Without control data the calls are FreeBSD's own.
+ */
+#define	DCMSG_HDR	12u		/* sizeof(struct cmsghdr) on Darwin */
+#define	DALIGN(x)	(((x) + 3u) & ~3u)
+#define	FALIGN(x)	(((x) + 7u) & ~7u)
+#define	FCMSG_HDR	16u		/* CMSG_LEN(0) on FreeBSD amd64 */
+
+static int
+darwin_sendmsg(struct thread *td, struct darwin_args *uap)
+{
+	struct sendmsg_args sa = { .s = (int)uap->a[0], .msg = (void *)uap->a[1], .flags = (int)uap->a[2] };
+	struct msghdr msg;
+	struct iovec *iov = NULL;
+	struct mbuf *control = NULL;
+	struct sockaddr *to = NULL;
+	char *kb = NULL, *fb = NULL;
+	u_int off, foff, dl, ctl;
+	int error;
+
+	error = copyin(sa.msg, &msg, sizeof(msg));
+	if (error != 0)
+		return (error);
+	if (msg.msg_control == NULL)
+		return (sys_sendmsg(td, &sa));
+	ctl = msg.msg_controllen;
+	if (ctl < DCMSG_HDR || ctl > MCLBYTES / 2)
+		return (EINVAL);
+	kb = malloc(ctl, M_TEMP, M_WAITOK);
+	fb = malloc(2 * ctl + 16, M_TEMP, M_WAITOK | M_ZERO);
+	error = copyin(msg.msg_control, kb, ctl);
+	for (off = 0, foff = 0; error == 0 && off + DCMSG_HDR <= ctl; ) {
+		u_int dcl = *(u_int *)(kb + off);
+
+		if (dcl < DCMSG_HDR || off + dcl > ctl) { error = EINVAL; break; }
+		dl = dcl - DCMSG_HDR;
+		*(u_int *)(fb + foff) = FCMSG_HDR + dl;
+		bcopy(kb + off + 4, fb + foff + 4, 8);			/* level, type */
+		bcopy(kb + off + DCMSG_HDR, fb + foff + FCMSG_HDR, dl);
+		foff += FALIGN(FCMSG_HDR + dl);
+		off += DALIGN(dcl);
+	}
+	if (error == 0 && foff > MCLBYTES)
+		error = EINVAL;
+	if (error == 0)
+		error = copyiniov(msg.msg_iov, msg.msg_iovlen, &iov, EMSGSIZE);
+	if (error == 0 && msg.msg_name != NULL) {
+		error = getsockaddr(&to, msg.msg_name, msg.msg_namelen);
+		if (error != 0)
+			to = NULL;
+		msg.msg_name = to;
+	}
+	if (error == 0) {
+		control = m_get2(foff, M_WAITOK, MT_CONTROL, 0);
+		bcopy(fb, mtod(control, char *), foff);
+		control->m_len = foff;
+		msg.msg_iov = iov;
+		msg.msg_control = NULL; msg.msg_controllen = 0;
+		error = kern_sendit(td, sa.s, &msg, sa.flags, control, UIO_USERSPACE);
+	}
+	free(to, M_SONAME);
+	free(iov, M_IOV);
+	free(fb, M_TEMP);
+	free(kb, M_TEMP);
+	return (error);
+}
+
+static int
+darwin_recvmsg(struct thread *td, struct darwin_args *uap)
+{
+	struct recvmsg_args ra = { .s = (int)uap->a[0], .msg = (void *)uap->a[1], .flags = (int)uap->a[2] };
+	struct msghdr msg;
+	struct iovec *uiov, *iov;
+	struct mbuf *control = NULL, *m;
+	void *uctl;
+	u_int uctllen, done = 0;
+	int error;
+
+	error = copyin(ra.msg, &msg, sizeof(msg));
+	if (error != 0)
+		return (error);
+	if (msg.msg_control == NULL)
+		return (sys_recvmsg(td, &ra));
+	error = copyiniov(msg.msg_iov, msg.msg_iovlen, &iov, EMSGSIZE);
+	if (error != 0)
+		return (error);
+	msg.msg_flags = ra.flags;
+	uiov = msg.msg_iov; uctl = msg.msg_control; uctllen = msg.msg_controllen;
+	msg.msg_iov = iov;
+	error = kern_recvit(td, ra.s, &msg, UIO_USERSPACE, &control);
+	free(iov, M_IOV);
+	if (error != 0)
+		return (error);
+	for (m = control; m != NULL; m = m->m_next) {	/* each mbuf holds whole messages in FreeBSD's layout (the descriptors are in this process already) */
+		char *p = mtod(m, char *);
+		u_int mo = 0;
+
+		while (mo + FCMSG_HDR <= (u_int)m->m_len) {
+			u_int fl = *(u_int *)(p + mo), dl, need;
+			char tmp[DCMSG_HDR];
+
+			if (fl < FCMSG_HDR || mo + fl > (u_int)m->m_len)
+				break;
+			dl = fl - FCMSG_HDR;
+			need = DALIGN(DCMSG_HDR + dl);
+			if (done + DCMSG_HDR + dl > uctllen) {
+				msg.msg_flags |= MSG_CTRUNC;
+				m_dispose_extcontrolm(m);
+				goto out;
+			}
+			*(u_int *)tmp = DCMSG_HDR + dl;
+			bcopy(p + mo + 4, tmp + 4, 8);
+			error = copyout(tmp, (char *)uctl + done, DCMSG_HDR);
+			if (error == 0 && dl > 0)
+				error = copyout(p + mo + FCMSG_HDR, (char *)uctl + done + DCMSG_HDR, dl);
+			if (error != 0)
+				goto out;
+			done += (done + need <= uctllen) ? need : DCMSG_HDR + dl;
+			mo += FALIGN(fl);
+		}
+	}
+out:
+	m_freem(control);
+	if (error == 0) {
+		msg.msg_iov = uiov;
+		msg.msg_control = uctl;
+		msg.msg_controllen = done;
+		error = copyout(&msg, ra.msg, sizeof(msg));
+	}
+	return (error);
+}
+
 static const struct {
 	int		num, nargs;
 	sy_call_t	*fn;
@@ -741,10 +879,10 @@ static const struct {
 } darwin_compat[] = {
 #define	E(num, nargs, fn, name)	{ (num), (nargs), (sy_call_t *)(fn), (name) }
 	/* the same calls as FreeBSD's */
-	E(27,  3, sys_recvmsg,		"recvmsg"),
-	E(28,  3, sys_sendmsg,		"sendmsg"),
-	E(401, 3, sys_recvmsg,		"recvmsg_nocancel"),
-	E(402, 3, sys_sendmsg,		"sendmsg_nocancel"),
+	E(27,  3, darwin_recvmsg,	"recvmsg"),
+	E(28,  3, darwin_sendmsg,	"sendmsg"),
+	E(401, 3, darwin_recvmsg,	"recvmsg_nocancel"),
+	E(402, 3, darwin_sendmsg,	"sendmsg_nocancel"),
 	E(49,  2, sys_getlogin,		"getlogin"),
 	E(50,  1, sys_setlogin,		"setlogin"),
 	E(56,  1, sys_revoke,		"revoke"),
