@@ -36,6 +36,8 @@ extern uint64_t tsc_freq;
 
 #define	NARGREGS_DARWIN	6
 
+static void darwin_nofollow_prefix(struct syscall_args *sa);
+
 int
 darwin_fetch_syscall_args(struct thread *td)
 {
@@ -128,9 +130,41 @@ darwin_fetch_syscall_args(struct thread *td)
 		if (error != 0)
 			return (error);
 	}
+	darwin_nofollow_prefix(sa);
 	td->td_retval[0] = 0;
 	td->td_retval[1] = frame->tf_rdx;
 	return (0);
+}
+
+/*
+ * "/.nofollow/PATH" (XNU's namei): PATH is an absolute path that is looked up without following a symbolic link in any component (NOFOLLOW_ANY).
+ * WebKit's sandbox directory code (FileSystem::createTemporaryDirectory style) opens the per-user cache and temp directories like that.  Here the prefix is stripped by moving
+ * the user pointer 10 bytes on, for the calls whose first argument (second for the *at calls) is a path; the lookup then follows links as an ordinary one (the check that no
+ * component is a link is not made).
+ */
+static void
+darwin_nofollow_prefix(struct syscall_args *sa)
+{
+	static const char pre[] = "/.nofollow/";
+	char b[sizeof(pre) - 1];
+	int idx;
+
+	if (sa->callp == &nosys_sysent || sa->original_code >> 24 != 2)
+		return;
+	switch (sa->code) {
+	case 5: case 10: case 12: case 15: case 16: case 33: case 34: case 58: case 136: case 137: case 220: case 234: case 236: case 238: case 240:
+	case 338: case 340: case 398: case 188: case 190:
+		idx = 0;
+		break;
+	case 463: case 466: case 467: case 468: case 469: case 470: case 472: case 473: case 475:
+		idx = 1;
+		break;
+	default:
+		return;
+	}
+	if (sa->args[idx] == 0 || copyin((const void *)sa->args[idx], b, sizeof(b)) != 0 || memcmp(b, pre, sizeof(b)) != 0)
+		return;
+	sa->args[idx] += sizeof(pre) - 2;		/* keeps the slash that ends the prefix */
 }
 
 /*
@@ -209,6 +243,20 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	bool siginfo = SIGISMEMBER(psp->ps_siginfo, ksi->ksi_signo);
 	int i;
 
+	if (catcher == DARWIN_EXC_CATCHER) {			/* a fault of a process with Mach exception handlers: the handler port gets the exception, the thread goes on with its answer */
+		int r;
+
+		mtx_unlock(&psp->ps_mtx);
+		PROC_UNLOCK(p);
+		r = darwin_exc_raise(td, ksi);
+		PROC_LOCK(p);
+		mtx_lock(&psp->ps_mtx);
+		if (r == 0)
+			return;
+		mtx_unlock(&psp->ps_mtx);
+		sigexit(td, ksi->ksi_signo);			/* no handler for this fault, or it failed: the signal's default action */
+		/* NOTREACHED */
+	}
 	native_sendsig(catcher, ksi, mask);
 	if (!siginfo)
 		return;

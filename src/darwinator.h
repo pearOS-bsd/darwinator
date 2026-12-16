@@ -25,6 +25,7 @@ struct darwin_args {
 #define	DARWIN_MACHDEP_BASE	1024
 #define	DARWIN_MACH_BASE	1088
 extern int darwin_debug;
+extern int darwin_necp_trace;
 struct proc;
 void darwin_kq_exit(struct proc *p);
 void darwin_wq_exit(struct proc *p);
@@ -60,6 +61,9 @@ struct darwin_auxargs {
 
 int	darwin_oflags(int);				/* Darwin open flags -> FreeBSD's */
 int	darwin_errno(int);				/* FreeBSD errno -> Darwin errno */
+/* the handler of the signals of faults when the process has Mach exception handlers (mach_ipc.c: darwin_exc_catch, darwin_exc_raise) */
+#define	DARWIN_EXC_CATCHER	((sig_t)(uintptr_t)0xda55e1c0)
+int	darwin_exc_raise(struct thread *, ksiginfo_t *);
 void	darwin_sigframe_init(struct sysentvec *);	/* per architecture: the signal frame in Darwin's layout (amd64) */
 void	darwin_machdep_syscalls_init(void);		/* per architecture */
 void	darwin_commpage_init(void);			/* per architecture: the "comm page" that Darwin maps in every process (amd64) */
@@ -103,6 +107,8 @@ void	darwin_proc_syscalls_init(void);		/* syscalls_proc.c */
 int	darwin_sysctl_proc(struct thread *, int *, u_int, void *, void *, bool);
 int	darwin_sysctl_procargs2(struct thread *, int, void *, void *);
 void	darwin_compat_syscalls_init(void);		/* syscalls_compat.c */
+void	darwin_necp_syscalls_init(void);		/* syscalls_necp.c */
+void	darwin_necp_exit(struct proc *p);		/* its NECP clients go */
 void	darwin_sync_syscalls_init(void);		/* syscalls_sync.c: psynch, workq, the Mach traps */
 void	darwin_posix_syscalls_init(void);		/* syscalls_posix.c */
 void	darwin_more_syscalls_init(void);		/* syscalls_more.c */
