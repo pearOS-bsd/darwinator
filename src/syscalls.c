@@ -165,6 +165,8 @@ darwin_stat64(struct thread *td, struct darwin_args *uap)
 	struct stat sb;
 	int error = kern_statat(td, 0, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, &sb);
 
+	if (error == 0)
+		sb.st_flags |= darwin_rootless_flags(td, -1, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, false);
 	if (error == 0 && (error = darwin_stat_out(td, &sb, (void *)uap->a[1])) == 0)
 		darwin_stat_dev_fix((const char *)uap->a[0], (void *)uap->a[1]);
 	return (error);
@@ -176,6 +178,8 @@ darwin_lstat64(struct thread *td, struct darwin_args *uap)
 	struct stat sb;
 	int error = kern_statat(td, AT_SYMLINK_NOFOLLOW, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, &sb);
 
+	if (error == 0)
+		sb.st_flags |= darwin_rootless_flags(td, -1, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, true);
 	if (error == 0 && (error = darwin_stat_out(td, &sb, (void *)uap->a[1])) == 0)
 		darwin_stat_dev_fix((const char *)uap->a[0], (void *)uap->a[1]);
 	return (error);
@@ -187,6 +191,8 @@ darwin_fstat64(struct thread *td, struct darwin_args *uap)
 	struct stat sb;
 	int error = kern_fstat(td, (int)uap->a[0], &sb);
 
+	if (error == 0)
+		sb.st_flags |= darwin_rootless_flags(td, (int)uap->a[0], 0, NULL, UIO_USERSPACE, false);
 	return (error != 0 ? error : darwin_stat_out(td, &sb, (void *)uap->a[1]));
 }
 

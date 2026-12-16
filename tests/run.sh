@@ -93,6 +93,12 @@ if sh tests/build-c.sh $T/reboot "" tests/c/reboot.c; then
 	echo "$out" | sed 's/^/     | /'
 	[ $st -eq 0 ] && echo "ok   reboot (EPERM without privilege)" || { echo "FAIL reboot: $st"; fail=1; }
 else echo "FAIL building reboot"; fail=1; fi
+# csrctl (System Integrity Protection state as a Mac program sees it)
+if sh tests/build-c.sh $T/csrctl "" tests/c/csrctl.c; then
+	out="$($T/csrctl 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   csrctl" || { echo "FAIL csrctl: $st failure(s)"; fail=1; }
+else echo "FAIL building csrctl"; fail=1; fi
 
 kldunload darwinator && echo "ok   kldunload" || { echo "FAIL kldunload"; fail=1; }
 rm -rf "$T"
