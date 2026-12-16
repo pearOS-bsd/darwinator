@@ -46,6 +46,24 @@
 #include "darwinator.h"
 #include "darwin_abi.h"
 
+/* ---- select(nd, in, ou, ex, timeval *): Darwin's timeval has a 32 bit tv_usec and four bytes of padding after it (not zero in what a Mach-O program builds on its stack);
+ * FreeBSD's is 64 bits, and a garbage upper half made the call fail with EINVAL (libsystem's legacy select() raises a short timeout to 10 ms in a local struct) ---- */
+
+static int
+darwin_select(struct thread *td, struct darwin_args *uap)
+{
+	struct timeval tv, *tvp = NULL;
+	int error;
+
+	if (uap->a[4] != 0) {
+		if ((error = copyin((void *)uap->a[4], &tv, sizeof(tv))) != 0)
+			return (error);
+		tv.tv_usec = (int32_t)tv.tv_usec;
+		tvp = &tv;
+	}
+	return (kern_select(td, (int)uap->a[0], (fd_set *)uap->a[1], (fd_set *)uap->a[2], (fd_set *)uap->a[3], tvp, sizeof(long) * 8));
+}
+
 /* ---- fcntl ---- */
 
 static int
@@ -1071,7 +1089,7 @@ static const struct {
 	E(204, 2, sys_munlock,		AUE_MUNLOCK,		"munlock"),
 	E(48,  3, darwin_sigprocmask,	AUE_SIGPROCMASK,	"sigprocmask"),
 	E(329, 3, darwin_sigprocmask,	AUE_SIGPROCMASK,	"pthread_sigmask"),
-	E(93,  5, sys_select,		AUE_SELECT,		"select"),
+	E(93,  5, darwin_select,	AUE_SELECT,		"select"),
 	E(230, 3, sys_poll,		AUE_POLL,		"poll"),
 	/* sockets */
 	E(97,  3, darwin_socket,	AUE_SOCKET,		"socket"),
@@ -1099,7 +1117,7 @@ static const struct {
 	E(404, 3, sys_accept,		AUE_ACCEPT,		"accept_nocancel"),
 	E(405, 3, darwin_msync,		AUE_MSYNC,		"msync_nocancel"),
 	E(406, 3, darwin_fcntl,		AUE_FCNTL,		"fcntl_nocancel"),
-	E(407, 5, sys_select,		AUE_SELECT,		"select_nocancel"),
+	E(407, 5, darwin_select,	AUE_SELECT,		"select_nocancel"),
 	E(408, 1, sys_fsync,		AUE_FSYNC,		"fsync_nocancel"),
 	E(409, 3, sys_connect,		AUE_CONNECT,		"connect_nocancel"),
 	E(411, 3, sys_readv,		AUE_READV,		"readv_nocancel"),
