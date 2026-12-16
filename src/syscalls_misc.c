@@ -1,7 +1,7 @@
 /*
  * The calls that are left and can be answered: POSIX AIO (done at once, in the call: the result is kept until aio_return), terminate_with_payload and
  * abort_with_payload, pid_suspend/pid_resume, open_dprotected_np, initgroups, memorystatus_available_memory, getauid/setauid, and the privileged system
- * management calls (mount, unmount, reboot, acct, swapon, quotactl ...), which fail with EPERM as they do for a user who is not allowed to.
+ * management calls (mount, unmount, acct, swapon, quotactl ...), which fail with EPERM as they do for a user who is not allowed to.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -12,6 +12,7 @@
 #include <sys/malloc.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/reboot.h>
 #include <sys/signalvar.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysent.h>
@@ -181,6 +182,26 @@ static int darwin_m_ok(struct thread *td, struct darwin_args *uap __unused) { td
 static int darwin_m_eperm(struct thread *td __unused, struct darwin_args *uap __unused) { return (EPERM); }
 static int darwin_m_enotsup(struct thread *td __unused, struct darwin_args *uap __unused) { return (ENOTSUP); }
 
+/*
+ * reboot(opt, message), Darwin system call 55.  The flags are the BSD ones; RB_HALT powers a Mac off, which is RB_HALT | RB_POWEROFF here (a halted
+ * FreeBSD machine waits for a key).  FreeBSD's reboot() checks the privilege (PRIV_REBOOT).  As on the Mac, the caller stops the programs itself.
+ */
+#define	DARWIN_RB_NOSYNC	0x0004
+#define	DARWIN_RB_HALT		0x0008
+
+static int
+darwin_reboot(struct thread *td, struct darwin_args *uap)
+{
+	int opt = (int)uap->a[0];
+	struct reboot_args ra = { .opt = RB_AUTOBOOT };
+
+	if (opt & DARWIN_RB_HALT)
+		ra.opt |= RB_HALT | RB_POWEROFF;
+	if (opt & DARWIN_RB_NOSYNC)
+		ra.opt |= RB_NOSYNC;
+	return (sys_reboot(td, &ra));
+}
+
 /* terminate_with_payload(pid, namespace, code, payload, size, string, flags): SIGKILL */
 static int
 darwin_terminate_with_payload(struct thread *td, struct darwin_args *uap)
@@ -284,9 +305,9 @@ static const struct {
 	E(530, 3, darwin_m_ok,			"kqueue_workloop_ctl"),
 	E(535, 3, darwin_m_ok,			"objc_bp_assist_cfg_np"),
 	E(152, 1, darwin_m_ok,			"setprivexec"),
+	E(55,  2, darwin_reboot,		"reboot"),
 	/* system management: not for this user */
 	E(51,  1, darwin_m_eperm,		"acct"),
-	E(55,  2, darwin_m_eperm,		"reboot"),
 	E(85,  1, darwin_m_eperm,		"swapon"),
 	E(159, 2, darwin_m_eperm,		"unmount"),
 	E(164, 2, darwin_m_eperm,		"funmount"),
