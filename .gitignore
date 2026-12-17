@@ -20,3 +20,4 @@ dyld_shared_cache*
 *.dmg
 macbins/
 maclibs/
+__pycache__/
