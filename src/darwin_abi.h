@@ -102,6 +102,10 @@ struct darwin_termios {
 #define	DARWIN_TIOCSETA		0x80487414UL
 #define	DARWIN_TIOCSETAW	0x80487415UL
 #define	DARWIN_TIOCSETAF	0x80487416UL
+/* the pty master of Darwin (/dev/ptmx): grant, unlock and name of the slave (xnu bsd/sys/ttycom.h) */
+#define	DARWIN_TIOCPTYGRANT	0x20007454UL
+#define	DARWIN_TIOCPTYGNAME	0x40807453UL
+#define	DARWIN_TIOCPTYUNLK	0x20007452UL
 
 /* the head of a directory entry of getdirentries64 (the name follows at offset 21; reclen is rounded up to 4) */
 struct darwin_dirent_head {

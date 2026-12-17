@@ -203,6 +203,19 @@ darwin_ioctl(struct thread *td, struct darwin_args *uap)
 		td->td_retval[0] = 0;
 		return (error);
 	}
+	case DARWIN_TIOCPTYGRANT:		/* grantpt(3): devfs already gives the slave to the owner of the master */
+	case DARWIN_TIOCPTYUNLK:		/* unlockpt(3): a FreeBSD slave is never locked */
+		return (0);
+	case DARWIN_TIOCPTYGNAME: {		/* ptsname(3): the slave's path, 128 bytes; FreeBSD names it /dev/pts/N */
+		char name[128];
+		int unit;
+
+		if ((error = kern_ioctl(td, fd, TIOCGPTN, (caddr_t)&unit)) != 0)
+			return (error);
+		memset(name, 0, sizeof(name));
+		snprintf(name, sizeof(name), "/dev/pts/%d", unit);
+		return (copyout(name, (void *)uap->a[2], sizeof(name)));
+	}
 	case DARWIN_TIOCGETA:
 		error = kern_ioctl(td, fd, TIOCGETA, (caddr_t)&t);
 		if (error == 0) {
