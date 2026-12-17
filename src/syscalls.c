@@ -91,7 +91,11 @@ darwin_open(struct thread *td, struct darwin_args *uap)
 	}
 	/* /dev/ptmx: the cloning pty master of Darwin (openpty, forkpty, posix_openpt); FreeBSD makes it with posix_openpt(2).  The slave name and the grant and unlock requests are answered in darwin_ioctl */
 	if (strcmp(path, "/dev/ptmx") == 0) {
-		int error = kern_posix_openpt(td, darwin_oflags((int)uap->a[1]) & (O_RDWR | O_NOCTTY | O_CLOEXEC));
+		struct posix_openpt_args pa;
+		int error;
+
+		pa.flags = darwin_oflags((int)uap->a[1]) & (O_RDWR | O_NOCTTY | O_CLOEXEC);
+		error = sys_posix_openpt(td, &pa);
 
 		if (darwin_debug >= 1)
 			printf("darwinator: %s[%d]: /dev/ptmx opened: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, error);
