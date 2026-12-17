@@ -851,6 +851,17 @@ int cmain(void)
 	  q.flags = 0; q.fflags = 0x01000000; r = dsys8(375, 0x7007, (i64)&q, 1, (i64)&ev, 1, 0, 0, 1); check("  triggered: the event comes back (72 bytes: ident, filter -10, udata)", r == 1 && ev.ident == 7 && ev.filter == -10 && ev.udata == 0xfeed, r);
 	  q.flags = 0x21; q.ident = 8; r = dsys8(375, 0x7b5911, (i64)&q, 1, 0, 0, 0, 0, 1); check("kevent_id (a workloop id): EVFILT_USER added", r == 0, r); }
 
+	/* /dev/ptmx: the pty master of Darwin (openpty, forkpty); TIOCPTYGRANT / TIOCPTYUNLK are accepted and TIOCPTYGNAME names the slave */
+	{ i64 m = S(SYS_open, "/dev/ptmx", 2 /* O_RDWR */, 0, 0, 0, 0); char nm[128];
+	  check("open /dev/ptmx (a pty master)", m >= 0, m);
+	  r = S(SYS_ioctl, m, 0x20007454UL, 0, 0, 0, 0); check("  ioctl TIOCPTYGRANT", r == 0, r);
+	  r = S(SYS_ioctl, m, 0x20007452UL, 0, 0, 0, 0); check("  ioctl TIOCPTYUNLK", r == 0, r);
+	  nm[0] = 0; r = S(SYS_ioctl, m, 0x40807453UL, nm, 0, 0, 0); check("  ioctl TIOCPTYGNAME gives /dev/pts/N", r == 0 && nm[0] == '/' && nm[5] == 'p' && nm[6] == 't' && nm[7] == 's', r);
+	  i64 sl = S(SYS_open, nm, 2, 0, 0, 0, 0); check("  the slave opens", sl >= 0, sl);
+	  { unsigned char t[72]; r = S(SYS_ioctl, sl, 0x40487413UL, t, 0, 0, 0); check("  ioctl TIOCGETA on the slave", r == 0, r); }
+	  S(SYS_write, m, "x\n", 2, 0, 0, 0); { char rb[8]; r = S(SYS_read_nocancel, sl, rb, 8, 0, 0, 0); check("  a byte written to the master is read from the slave", r > 0, r); }
+	  S(SYS_close, sl, 0, 0, 0, 0, 0); S(SYS_close, m, 0, 0, 0, 0, 0); }
+
 	/* AF_INET6: Darwin's family number in the address */
 	{ unsigned char a6[28] = { 28, 30 }; unsigned char b6[28] = { 0 }; unsigned bl = 28; i64 s6 = S(SYS_socket, 30, 1, 0, 0, 0, 0);
 	  check("socket AF_INET6 (stream)", s6 >= 0, s6);

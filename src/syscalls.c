@@ -79,7 +79,7 @@ darwin_oflags(int d)
 static int
 darwin_open(struct thread *td, struct darwin_args *uap)
 {
-	char path[32];
+	char path[32] = "";
 
 	/* /dev/fsevents (coreservicesd's file watch): a descriptor that takes the FSEVENTS_CLONE ioctl (see darwin_ioctl); /dev/null is its body */
 	if (copyinstr((const char *)uap->a[0], path, sizeof(path), NULL) == 0 && strcmp(path, "/dev/fsevents") == 0) {
@@ -87,6 +87,14 @@ darwin_open(struct thread *td, struct darwin_args *uap)
 
 		if (darwin_debug >= 1)
 			printf("darwinator: %s[%d]: /dev/fsevents opened: error %d fd %ld\n", td->td_proc->p_comm, td->td_proc->p_pid, error, (long)td->td_retval[0]);
+		return (error);
+	}
+	/* /dev/ptmx: the cloning pty master of Darwin (openpty, forkpty, posix_openpt); FreeBSD makes it with posix_openpt(2).  The slave name and the grant and unlock requests are answered in darwin_ioctl */
+	if (strcmp(path, "/dev/ptmx") == 0) {
+		int error = kern_posix_openpt(td, darwin_oflags((int)uap->a[1]) & (O_RDWR | O_NOCTTY | O_CLOEXEC));
+
+		if (darwin_debug >= 1)
+			printf("darwinator: %s[%d]: /dev/ptmx opened: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, error);
 		return (error);
 	}
 	return (kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[2]));
