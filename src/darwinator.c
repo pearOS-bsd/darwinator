@@ -30,6 +30,8 @@ SYSCTL_INT(_kern_darwinator, OID_AUTO, debug, CTLFLAG_RWTUN, &darwin_debug, 0, "
 int darwin_stop;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, stop, CTLFLAG_RWTUN, &darwin_stop, 0, "debugging: a Mach-O program stops (SIGSTOP) before its first instruction, so that a debugger can attach");
 int darwin_dyld;
+int darwin_entitlements;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, entitlements, CTLFLAG_RWTUN, &darwin_entitlements, 0, "1: csops(CS_OPS_ENTITLEMENTS_BLOB / CS_OPS_DER_ENTITLEMENTS_BLOB) answers with the entitlements of the executable's code signature, as XNU; 0 (the default): ENOENT, as before 2026-12-15.  A program that finds com.apple.security.app-sandbox there asks com.apple.secinitd for its sandbox and aborts when nobody serves it (QuickLookUIService on ISO 36), so keep 0 until pearOS has a secinitd");
 extern int darwin_fast_sleep_ms;
 extern int darwin_realtime;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, realtime, CTLFLAG_RWTUN, &darwin_realtime, 0, "1: a thread that asks for THREAD_TIME_CONSTRAINT_POLICY runs in the real-time class");

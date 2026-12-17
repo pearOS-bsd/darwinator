@@ -517,6 +517,7 @@ darwin_pthread_kill(struct thread *td, struct darwin_args *uap)	/* the "thread p
 
 /* The entitlements of a program, read as XNU does: from the code signature (LC_CODE_SIGNATURE) of the executable file that the process runs: the SuperBlob's slot 5 (the XML plist,
  * magic 0xfade7171) or slot 7 (the DER form, magic 0xfade7172).  The blob comes back with its header (magic, length: both big endian).  ENOENT: no signature or no such slot. */
+extern int darwin_entitlements;		/* kern.darwinator.entitlements (darwinator.c) */
 #define	CS_ENT_MAXBLOB		(1024 * 1024)
 #define	CS_BE32(p)		be32toh(*(const uint32_t *)(const void *)(p))
 
@@ -698,6 +699,10 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 		void *blob;
 		size_t blen;
 
+		if (darwin_entitlements == 0) {		/* kern.darwinator.entitlements: off by default, no program sees an entitlement (libsecinit would send every app-sandbox program to com.apple.secinitd, which pearOS does not serve) */
+			error = ENOENT;
+			break;
+		}
 		error = darwin_cs_entitlements(td, pid, ops == 7 ? 5 : 7, &blob, &blen);
 		if (error != 0)
 			break;
