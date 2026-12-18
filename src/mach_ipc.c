@@ -156,6 +156,10 @@ struct kool { uint8_t *data; uint32_t size; uint32_t off; int type; int disp; ui
 /* the port descriptors a message may carry.  8 was too few: a CoreAnimation commit of a window with text sends one memory entry for each image of its layer tree (the menu-bar
  * images of AppKit, 1280 x 30 with a title in each layer: 9 ports + the stream), and the send failed with MACH_SEND_INVALID_DATA, so the window server never got those layers */
 #define	KMSG_MAXCARRY	64
+/* A message with more port descriptors than that is allocated bigger (kmsg_send: the table carry[] is the last member, the allocation is longer).  XNU has no such limit: CoreAnimation sends one memory entry for each image of a layer tree,
+ * and the commit of a window with a grid of 12 or more tiles (Font Book) had 65 or more ports: the send failed with MACH_SEND_INVALID_DATA and the window server never got the commit that makes the window (no render window, no picture).
+ * The bound below is a sanity limit for the memory one message may pin (8192 descriptors are 98 kB of 12 byte descriptors in the message and 196 kB here). */
+#define	KMSG_MAXCARRY_BIG	8192
 struct kmsg {
 	TAILQ_ENTRY(kmsg)	link;
 	uint64_t		seq;			/* arrival order over all ports (MQ_ENQ): a receive on a port set takes the port whose first message is the oldest */
@@ -165,9 +169,10 @@ struct kmsg {
 	int32_t			sasid;			/* the audit session of the sender: 100000 + its real uid, the id getaudit_addr gives */
 	struct kcarry		reply;		/* the local port of the header: the reply right */
 	int			ncarry;
-	struct kcarry		carry[KMSG_MAXCARRY];
+	int			maxcarry;		/* the length of carry[]: KMSG_MAXCARRY, more for a message that came with more port descriptors (0: a message made by the kernel, one right) */
 	int			nool;
 	struct kool		ool[32];
+	struct kcarry		carry[KMSG_MAXCARRY];	/* last: see KMSG_MAXCARRY_BIG */
 };
 
 /* every queued message gets the next number: a port set is served in the order the messages arrived (XNU's port set wakes its members in the order they got a message), not by the position of the port's name */
@@ -1648,6 +1653,7 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 	if (size > MACH_MSG_MAXSIZE)
 		return (MACH_SEND_TOO_LARGE);
 	m = malloc(sizeof(*m), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	m->maxcarry = KMSG_MAXCARRY;
 	m->data = malloc(size, M_DARWIN_IPC, M_WAITOK);
 	m->size = size;
 	m->spid = td->td_proc->p_pid == launchd_pid ? 1 : td->td_proc->p_pid;
@@ -1718,13 +1724,22 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 	if (bits & MACH_MSGH_BITS_COMPLEX) {
 		if (size < 28) { kp_unref(dp); sx_xunlock(&km_sx); kmsg_free(m); return (MACH_SEND_MSG_TOO_SMALL); }
 		ndesc = rd32(d, 24); off = 28;
+		if (ndesc > (size - 28) / 12 || ndesc > KMSG_MAXCARRY_BIG) goto bad_data;
+		if (ndesc > KMSG_MAXCARRY) {			/* more rights than the table of a message holds: the same message in a longer allocation */
+			struct kmsg *bm = malloc(sizeof(*bm) + (ndesc - KMSG_MAXCARRY) * sizeof(struct kcarry), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+
+			memcpy(bm, m, sizeof(*m));
+			bm->maxcarry = (int)ndesc;
+			free(m, M_DARWIN_IPC);
+			m = bm;
+		}
 		for (i = 0; i < ndesc; i++) {
 			uint8_t type;
 
 			if (off + 12 > size) goto bad_data;
 			type = d[off + 11];
 			if (type == 0) {					/* a port */
-				if (m->ncarry == KMSG_MAXCARRY) goto bad_data;
+				if (m->ncarry >= m->maxcarry) goto bad_data;
 				if ((kr = right_out(t, rd32(d, off), d[off + 10], &m->carry[m->ncarry])) != 0) { kp_unref(dp); sx_xunlock(&km_sx); m->ncarry++; kmsg_free(m); return (MACH_SEND_INVALID_RIGHT); }
 				m->carry[m->ncarry].nameoff = off;
 				m->ncarry++;
@@ -1815,7 +1830,7 @@ bad_right:
 	return (MACH_SEND_INVALID_RIGHT);
 bad_data:
 	{
-		static int nbad;			/* a message that the kernel cannot take (more than KMSG_MAXCARRY ports, 32 out-of-line areas, a bad right or area): the sender sees MACH_SEND_INVALID_DATA, the receiver never gets it */
+		static int nbad;			/* a message that the kernel cannot take (more than KMSG_MAXCARRY_BIG ports, 32 out-of-line areas, a bad right or area): the sender sees MACH_SEND_INVALID_DATA, the receiver never gets it */
 		if (nbad++ < 50 || (nbad & 255) == 0) printf("darwinator: %s[%d]: message id %#x to the name %#x: invalid data (%d port descriptors, %d out-of-line, %u bytes), the message is dropped (%d so far)\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), rname, m->ncarry, m->nool, size, nbad);
 	}
 	kp_unref(dp);
