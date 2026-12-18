@@ -734,6 +734,8 @@ darwin_sockopt_name(int level, int name)
 {
 	if (level == SOL_SOCKET && name == DARWIN_SO_NOSIGPIPE)
 		return (SO_NOSIGPIPE);
+	if (level == 0)			/* IPPROTO_IP */
+		return (darwin_ipopt_to_bsd(name));
 	return (name);
 }
 

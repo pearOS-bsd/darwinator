@@ -810,7 +810,7 @@ darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 		f = (struct cmsghdr *)(out + used);
 		f->cmsg_len = CMSG_LEN(len);
 		f->cmsg_level = h.cmsg_level;
-		f->cmsg_type = h.cmsg_type;
+		f->cmsg_type = h.cmsg_level == 0 ? darwin_ipopt_to_bsd(h.cmsg_type) : h.cmsg_type;
 		memcpy(CMSG_DATA(f), in + off + DARWIN_CMSG_HDR, len);
 		used += CMSG_SPACE(len);
 		off += DARWIN_CMSG_ALIGN(h.cmsg_len);
@@ -872,7 +872,7 @@ darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 			if (used + DARWIN_CMSG_HDR + len <= room) {
 				h.cmsg_len = DARWIN_CMSG_HDR + len;
 				h.cmsg_level = f->cmsg_level;
-				h.cmsg_type = f->cmsg_type;
+				h.cmsg_type = f->cmsg_level == 0 ? darwin_ipopt_from_bsd(f->cmsg_type) : f->cmsg_type;
 				memcpy(out + used, &h, sizeof(h));
 				memcpy(out + used + DARWIN_CMSG_HDR, CMSG_DATA(f), len);
 				used = MIN(used + DARWIN_CMSG_ALIGN((int)h.cmsg_len), room);

@@ -7,6 +7,23 @@
 
 MALLOC_DECLARE(M_DARWIN);
 
+/*
+ * IPPROTO_IP (level 0) option and control-message numbers: Darwin's are not FreeBSD's for the ones a UDP / QUIC socket sets (Darwin netinet/in.h: IP_RECVTTL 24, IP_RECVTOS 27,
+ * IP_DONTFRAG 28; FreeBSD: IP_RECVTTL 65, IP_DONTFRAG 67, IP_RECVTOS 68).  Without this setsockopt(IP_DONTFRAG) failed with ENOPROTOOPT on every UDP socket of Network.framework.
+ * The control message of IP_RECVTTL / IP_RECVTOS carries the option's number as its type.
+ */
+static inline int
+darwin_ipopt_to_bsd(int n)
+{
+	return (n == 24 ? 65 : n == 27 ? 68 : n == 28 ? 67 : n);
+}
+
+static inline int
+darwin_ipopt_from_bsd(int n)
+{
+	return (n == 65 ? 24 : n == 68 ? 27 : n == 67 ? 28 : n);
+}
+
 struct thread;
 struct image_params;
 struct sysentvec;
