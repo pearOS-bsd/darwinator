@@ -3,8 +3,8 @@
  * adds a client (a TLV list of parameters: the remote endpoint, the interface it wants ...), reads the result (which interface, whether the path is satisfied) and removes it.  The
  * sockets themselves are normal sockets; the kernel only keeps the clients and answers the path with the interface that the remote address is reachable on.
  *
- * This is the kernel side of the question "is there a path": ADD, REMOVE, COPY_PARAMETERS, COPY_RESULT / COPY_UPDATED_RESULT(_FINAL), COPY_LIST, COPY_INTERFACE, CLAIM, ADD_FLOW /
- * REMOVE_FLOW, AGENT (accepted, nothing is done), MAP_SYSCTLS (ENOTSUP).  There are no agents, no policy session and no nexus: a path is always satisfied when an interface is up.  The
+ * This is the kernel side of the question "is there a path": ADD, REMOVE, COPY_PARAMETERS, COPY_RESULT / COPY_UPDATED_RESULT(_FINAL), COPY_LIST, COPY_INTERFACE, ADD_FLOW /
+ * REMOVE_FLOW (registration id and the statistics blocks), CLAIM, AGENT (accepted, nothing is done), MAP_SYSCTLS (ENOTSUP).  There are no agents, no policy session and no nexus: a path is always satisfied when an interface is up.  The
  * constants and the layout of the result are those of Apple's public header bsd/net/necp.h (APSL, read for the numbers only; no code is copied).
  */
 #include <sys/param.h>
@@ -23,6 +23,11 @@
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
 #include <sys/queue.h>
+#include <sys/mman.h>
+#include <vm/vm.h>
+#include <vm/vm_param.h>
+#include <vm/pmap.h>
+#include <vm/vm_map.h>
 #include <net/if.h>
 #include <net/if_var.h>
 #include <net/vnet.h>
@@ -88,6 +93,26 @@ struct necp_client {
 	uint32_t		ifindex;	/* what the result said at the last copy */
 };
 
+/*
+ * A flow (NECP_CLIENT_ACTION_ADD_FLOW): the kernel makes the registration id and, for every statistics request, maps a zeroed block of the caller's memory and gives its address back
+ * (stats_addr).  Network.framework keeps the address (nw_path_flow_registration_get_stats_area) and reads and writes the counters there.  When the call did nothing, stats_addr stayed
+ * what the caller had in its buffer (stack or heap garbage) and Networking wrote through it: random heap objects were overwritten (found 2026-12-18: objc_retain of a freed
+ * object, "class" arguments that were heap pointers).
+ */
+#define	NECP_FLOW_MAX_STATS	4
+#define	NECP_FLOW_HDR		36		/* uuid agent, uuid registration id, u16 flags, u16 stats request count */
+#define	NECP_FLOW_STATS_REQ	24		/* u32 type, u32 version, u32 size, (pad), u64 address */
+#define	NECP_STATS_MAX_SIZE	4096
+
+struct necp_flow {
+	LIST_ENTRY(necp_flow)	link;
+	uint8_t			id[16];		/* registration id */
+	pid_t			pid;
+	uint64_t		addr[NECP_FLOW_MAX_STATS];
+	uint32_t		size[NECP_FLOW_MAX_STATS];
+};
+
+static LIST_HEAD(, necp_flow) necp_flows = LIST_HEAD_INITIALIZER(necp_flows);
 static LIST_HEAD(, necp_client) necp_clients = LIST_HEAD_INITIALIZER(necp_clients);
 static struct mtx necp_mtx;
 static int necp_nclients;
@@ -209,6 +234,119 @@ necp_build_result(struct necp_client *c, uint8_t *b)
 		off = tlv_put(b, off, R_MTU, &mtu, 4);
 	}
 	return (off);
+}
+
+/* the blocks of a flow go back to the system (the caller's address space) */
+static void
+necp_flow_unmap(struct proc *p, struct necp_flow *f)
+{
+	u_int i;
+
+	for (i = 0; i < NECP_FLOW_MAX_STATS; i++)
+		if (f->addr[i] != 0)
+			vm_map_remove(&p->p_vmspace->vm_map, (vm_offset_t)f->addr[i], (vm_offset_t)(f->addr[i] + round_page(f->size[i])));
+}
+
+/*
+ * ADD_FLOW, input and output: struct necp_client_add_flow { uuid agent_uuid; uuid registration_id; u16 flags; u16 stats_request_count; struct { u32 type; u32 version; u32 size; u64 stats_addr } [count] }
+ * (packed outside, the requests are 24 bytes each).  The registration id is made here; every request gets a zeroed block of the caller's memory with the statistics header (type, version)
+ * and its address in stats_addr.
+ */
+static int
+necp_add_flow(struct thread *td, uint64_t baddr, uint32_t bsize)
+{
+	struct necp_flow *f;
+	uint8_t *b;
+	uint16_t count;
+	uint32_t i, nflows = 0;
+	int error = 0;
+
+	if (bsize < NECP_FLOW_HDR || bsize > NECP_FLOW_HDR + NECP_FLOW_MAX_STATS * NECP_FLOW_STATS_REQ + 256)
+		return (EINVAL);
+	b = malloc(bsize, M_DARWIN_NECP, M_WAITOK | M_ZERO);
+	if ((error = copyin((void *)(uintptr_t)baddr, b, bsize)) != 0)
+		goto out;
+	memcpy(&count, b + 34, 2);
+	if (count > NECP_FLOW_MAX_STATS || NECP_FLOW_HDR + (uint32_t)count * NECP_FLOW_STATS_REQ > bsize) {
+		error = EINVAL;
+		goto out;
+	}
+	f = malloc(sizeof(*f), M_DARWIN_NECP, M_WAITOK | M_ZERO);
+	f->pid = td->td_proc->p_pid;
+	arc4rand(f->id, 16, 0);
+	f->id[6] = (f->id[6] & 0x0f) | 0x40; f->id[8] = (f->id[8] & 0x3f) | 0x80;
+	memcpy(b + 16, f->id, 16);
+	for (i = 0; i < count && error == 0; i++) {
+		uint8_t *r = b + NECP_FLOW_HDR + i * NECP_FLOW_STATS_REQ;
+		uint32_t type, ver, size;
+		struct mmap_req mr = { 0 };
+		uint64_t addr;
+		uint32_t hdr[4] = { 0 };
+
+		memcpy(&type, r, 4); memcpy(&ver, r + 4, 4); memcpy(&size, r + 8, 4);
+		if (size < 16 || size > NECP_STATS_MAX_SIZE) {
+			error = EINVAL;
+			break;
+		}
+		mr.mr_hint = 0;
+		mr.mr_len = round_page(size);
+		mr.mr_prot = PROT_READ | PROT_WRITE;
+		mr.mr_flags = MAP_ANON | MAP_PRIVATE;
+		mr.mr_fd = -1;
+		if ((error = kern_mmap(td, &mr)) != 0)
+			break;
+		addr = (uint64_t)td->td_retval[0];
+		f->addr[i] = addr;
+		f->size[i] = size;
+		hdr[0] = type; hdr[1] = ver;
+		if ((error = copyout(hdr, (void *)(uintptr_t)addr, sizeof(hdr))) != 0)
+			break;
+		memcpy(r + 16, &addr, 8);
+	}
+	td->td_retval[0] = 0;
+	if (error == 0)
+		error = copyout(b, (void *)(uintptr_t)baddr, bsize);
+	if (error == 0) {
+		struct necp_flow *o;
+
+		mtx_lock(&necp_mtx);
+		LIST_FOREACH(o, &necp_flows, link)
+			if (o->pid == f->pid)
+				nflows++;
+		if (nflows >= 512)
+			error = ENOMEM;
+		else
+			LIST_INSERT_HEAD(&necp_flows, f, link);
+		mtx_unlock(&necp_mtx);
+	}
+	if (error != 0) {
+		necp_flow_unmap(td->td_proc, f);
+		free(f, M_DARWIN_NECP);
+	}
+out:
+	free(b, M_DARWIN_NECP);
+	return (error);
+}
+
+/* REMOVE_FLOW: the registration id; the blocks of the flow are unmapped */
+static int
+necp_remove_flow(struct thread *td, const uint8_t *id, uint32_t idlen)
+{
+	struct necp_flow *f, *found = NULL;
+
+	if (idlen < 16)
+		return (EINVAL);
+	mtx_lock(&necp_mtx);
+	LIST_FOREACH(f, &necp_flows, link)
+		if (f->pid == td->td_proc->p_pid && memcmp(f->id, id, 16) == 0) { found = f; break; }
+	if (found != NULL)
+		LIST_REMOVE(found, link);
+	mtx_unlock(&necp_mtx);
+	if (found == NULL)
+		return (ENOENT);
+	necp_flow_unmap(td->td_proc, found);
+	free(found, M_DARWIN_NECP);
+	return (0);
 }
 
 /*
@@ -355,11 +493,15 @@ darwin_necp_client_action(struct thread *td, struct darwin_args *uap)
 			td->td_retval[0] = sizeof(det);
 		return (error);
 	}
+	case NECP_ACTION_ADD_FLOW:
+		if (c == NULL)
+			return (ENOENT);
+		return (necp_add_flow(td, baddr, bsize));
+	case NECP_ACTION_REMOVE_FLOW:
+		return (necp_remove_flow(td, id, idlen));	/* the "client id" is the registration id here */
 	case NECP_ACTION_CLAIM:
 	case NECP_ACTION_AGENT:
 	case NECP_ACTION_UPDATE_CACHE:
-	case NECP_ACTION_ADD_FLOW:
-	case NECP_ACTION_REMOVE_FLOW:
 		return (0);
 	case NECP_ACTION_MAP_SYSCTLS:
 		return (ENOTSUP);
@@ -374,10 +516,16 @@ void
 darwin_necp_exit(struct proc *p)
 {
 	struct necp_client *c, *t;
+	struct necp_flow *f, *ft;
 
 	if (!necp_inited)
 		return;
 	mtx_lock(&necp_mtx);
+	LIST_FOREACH_SAFE(f, &necp_flows, link, ft)
+		if (f->pid == p->p_pid) {
+			LIST_REMOVE(f, link);
+			free(f, M_DARWIN_NECP);		/* the address space goes with the process */
+		}
 	LIST_FOREACH_SAFE(c, &necp_clients, link, t)
 		if (c->pid == p->p_pid) {
 			LIST_REMOVE(c, link);
