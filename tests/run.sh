@@ -79,6 +79,14 @@ if [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null;
 	else echo "FAIL vmremap: $out"; fail=1; fi
 else echo "skip rlimit (no Mac dyld)"; fi
 
+# a message with more than 64 port descriptors arrives complete (CoreAnimation commits: Font Book's grid of tiles; MACH_SEND_INVALID_DATA before; needs ld64.lld and the stub libSystem.tbd, x86_64)
+if [ $ARCH = x86_64 ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
+	if cc --target=x86_64-apple-macosx12.0 -O1 -ffreestanding -fno-builtin -fno-stack-protector -c tests/c/portmany.c -o $T/portmany.o 2>/dev/null &&
+	   /usr/local/llvm21/bin/ld64.lld -arch x86_64 -platform_version macos 12.0 12.0 -e _main -o $T/portmany $T/portmany.o -Ltests/c/mqfull-tbd -lSystem 2>/dev/null &&
+	   out="$($T/portmany 2>&1)"; then echo "ok   portmany (messages with many port descriptors)"
+	else echo "FAIL portmany: $out"; fail=1; fi
+else echo "skip portmany (no ld64.lld)"; fi
+
 # a Mach-O file of the other architecture is refused, ELF programs and scripts still run
 OTHER=arm64; [ $ARCH = arm64 ] && OTHER=x86_64
 python3 tools/mkmacho.py --arch $OTHER -o $T/other
