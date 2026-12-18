@@ -210,6 +210,27 @@ static struct ktask *kt_tab[KT_N];
 static pid_t port_receiver_pid(struct kport *p, int *inset);
 extern int darwin_realtime;
 static int thsusp[256];			/* a thread that suspended itself (thread_suspend on its own port) sleeps while its slot (tid & 255) is set */
+/* The thread that a thread port names.  A port with kpid 0 is NAME_THREAD_SELF, "the thread that asks".  But libpthread keeps that same name in the TSD of the MAIN thread
+ * (pthread_mach_thread_np(main) is 0x103), so when another thread passes it to thread_suspend / thread_get_state it means the main thread: libpas' scavenger (bmalloc, in
+ * WebContent) suspends every thread with a local cache that way, and darwinator parked the scavenger itself while it held the heap lock: the whole process stopped
+ * (tests/webkit/thr.c).  Another thread's use of the name therefore gets the first (main) thread of the process. */
+static lwpid_t
+kport_thread_tid(const struct kport *dest, struct thread *td)
+{
+	struct thread *t2;
+	lwpid_t main_tid;
+
+	if (dest->kpid != 0)
+		return ((lwpid_t)dest->kpid);
+	/* the main thread is the oldest: thread ids rise with creation, so it has the lowest id of the live threads */
+	main_tid = td->td_tid;
+	PROC_LOCK(td->td_proc);
+	FOREACH_THREAD_IN_PROC(td->td_proc, t2)
+		if (t2->td_tid < main_tid)
+			main_tid = t2->td_tid;
+	PROC_UNLOCK(td->td_proc);
+	return (main_tid);
+}
 static uint32_t rd32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return (v); }
 static void wr32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
 
@@ -2508,13 +2529,15 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 				struct trapframe *tf = td->td_frame, own;
 				struct thread *t2;
 
-				if (dest->kpid != 0 && dest->kpid != (pid_t)td->td_tid) {	/* another thread of this process: the user registers it left in the kernel (it sleeps in a call, like a
+				lwpid_t gtid = kport_thread_tid(dest, td);
+
+				if (gtid != td->td_tid) {	/* another thread of this process: the user registers it left in the kernel (it sleeps in a call, like a
 												 * thread that XNU has suspended; a thread that runs in user space gives the registers of its last entry) */
 					bool found = false;
 
 					PROC_LOCK(td->td_proc);
 					FOREACH_THREAD_IN_PROC(td->td_proc, t2)
-						if (t2->td_tid == (lwpid_t)dest->kpid && t2->td_frame != NULL) { own = *t2->td_frame; found = true; break; }
+						if (t2->td_tid == gtid && t2->td_frame != NULL) { own = *t2->td_frame; found = true; break; }
 					PROC_UNLOCK(td->td_proc);
 					if (!found) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
 					tf = &own;
@@ -2539,7 +2562,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 		}
 	case 3605:					/* thread_suspend: of the calling thread (a thread parks itself: HIServices' SOME_OTHER_THREAD_SWALLOWED_AT_LEAST_ONE_EXCEPTION): it sleeps until thread_resume or a signal; of another thread: accepted, nothing happens */
 		if (dest->kind != KP_THREAD) return (false);
-		if (dest->kpid == 0 || dest->kpid == (pid_t)td->td_tid) {
+		if (kport_thread_tid(dest, td) == td->td_tid) {
 			int slot = (int)(td->td_tid & 255);
 
 			thsusp[slot] = 1;
@@ -2552,7 +2575,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 		return (true);
 	case 3606:					/* thread_resume */
 		if (dest->kind != KP_THREAD) return (false);
-		if (dest->kpid != 0) { int slot = (int)(dest->kpid & 255); if (thsusp[slot] != 0) { thsusp[slot] = 0; wakeup(&thsusp[slot]); } }
+		{ lwpid_t rt = kport_thread_tid(dest, td); if (rt != td->td_tid) { int slot = (int)(rt & 255); if (thsusp[slot] != 0) { thsusp[slot] = 0; wakeup(&thsusp[slot]); } } }
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
 	case 3613:					/* thread_set_exception_ports(thread, mask, new_port, behavior, flavor): stored per thread; nothing sends the exception message yet */
