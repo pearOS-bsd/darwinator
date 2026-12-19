@@ -1396,6 +1396,12 @@ da_is_root(const char *path)		/* "/", "/..", "/./.." ...: the root */
 	return (1);
 }
 
+static bool
+da_is_devpath(const char *path)		/* /dev and below: devfs, a volume of its own on a Mac (type 19, fsid of its own), not part of the data volume */
+{
+	return (strncmp(path, "/dev", 4) == 0 && (path[4] == 0 || path[4] == '/'));
+}
+
 static int
 da_vol_of_path(const char *path)
 {
@@ -1629,6 +1635,12 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_DEVID)		PUT32(darwin_from_dev(sb.st_dev) == 16777225 && da_vol_of_path(path) >= 3 ? da_fsid[da_vol_of_path(path)] : darwin_from_dev(sb.st_dev));
 		if (cmn & DA_CMN_FSID) {		/* the fsid of the volume as statfs says it (the pair must be the same, CarbonCore keys its volumes by it) */
 			if (darwin_from_dev(sb.st_dev) == 16777225) { PUT32(da_vol_of_path(path) >= 3 ? da_fsid[da_vol_of_path(path)] : 16777225); PUT32(26); }	/* a Mac says the data volume (or Preboot) for the files of the system volume too; only statfs says 16777231 */
+			else if (da_is_devpath(path)) {		/* devfs: the fsid statfs / getfsstat say and its type 19 (a Mac: {a1573aa4, 0x13}) */
+				struct statfs *dsf = malloc(sizeof(*dsf), M_DARWIN, M_WAITOK);
+
+				PUT32(kern_statfs(td, "/dev", UIO_SYSSPACE, dsf) == 0 ? (uint32_t)dsf->f_fsid.val[0] : (uint32_t)darwin_from_dev(sb.st_dev)); PUT32(19);
+				free(dsf, M_DARWIN);
+			}
 			else { PUT32(darwin_from_dev(sb.st_dev)); PUT32(0); }
 		}
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
@@ -1758,7 +1770,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 				strlcpy(nbuf, path, sizeof(nbuf));
 			} else {
 				strlcpy(rbuf, path, sizeof(rbuf));
-				if (pvi == 2) { strlcpy(nbuf, "/System/Volumes/Data", sizeof(nbuf)); if (strcmp(path, "/") != 0) strlcat(nbuf, path, sizeof(nbuf)); }
+				if (pvi == 2 && !da_is_devpath(path)) { strlcpy(nbuf, "/System/Volumes/Data", sizeof(nbuf)); if (strcmp(path, "/") != 0) strlcat(nbuf, path, sizeof(nbuf)); }
 				else strlcpy(nbuf, path, sizeof(nbuf));
 			}
 			if (relref != NULL) {

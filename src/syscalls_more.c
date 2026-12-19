@@ -443,8 +443,11 @@ darwin_statfs_out_vol(const struct statfs *s, void *ubuf, int vol)
 	strlcpy(d->f_fstypename, s->f_fstypename, sizeof(d->f_fstypename));
 	strlcpy(d->f_mntonname, s->f_mntonname, sizeof(d->f_mntonname));
 	strlcpy(d->f_mntfromname, s->f_mntfromname, sizeof(d->f_mntfromname));
-	if (strcmp(s->f_fstypename, "devfs") == 0)
-		d->f_flags = 0x04101000;	/* a Mac's devfs: MNT_LOCAL | MNT_DONTBROWSE (nobrowse) and the journaling bit it shows ("devfs on /dev (devfs, local, nobrowse)"); DesktopServicesPriv makes no node for a nobrowse volume, +[FINode fiNodeFromURL:/dev] is nil there, here it was a node without a record (the open panel's service died in TNode::GetPermissions on it) */
+	if (strcmp(s->f_fstypename, "devfs") == 0) {
+		d->f_fsid[1] = 19;	/* a Mac's fsid of devfs is {x, 0x13}: the second word is the file system type */
+		d->f_type = 19;
+		d->f_flags = 0x04101000;	/* a Mac's devfs: "devfs on /dev (devfs, local, nobrowse)", flags 0x4101000 */
+	}
 	darwin_apfsify(d, vol);
 	if (darwin_debug >= 2)
 		printf("darwinator: %s[%d]: statfs out: %s on %s fsid %d,%d type %s\n", curproc->p_comm, curproc->p_pid, d->f_mntfromname, d->f_mntonname, d->f_fsid[0], d->f_fsid[1], d->f_fstypename);
