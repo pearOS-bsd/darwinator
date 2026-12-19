@@ -1453,6 +1453,7 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 	struct stat sb;
 	u_int k, i;
 	uint32_t vol;
+	uint64_t eid;
 	char *cand;
 	int error = ENOENT;
 
@@ -1465,7 +1466,9 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 	for (k = 0; k < DA_IDPATHS; k++) {
 		mtx_lock(&da_idpath_mtx);
 		i = (da_idpath_next - 1 - k) % DA_IDPATHS;	/* newest first */
-		if (da_idpaths[i].path == NULL || da_idpaths[i].ino != ino) {
+		eid = da_idpaths[i].ino;
+		/* the open panel's service asks fsgetpath for the low 24 bits of a tmpfs / nullfs id (669 for 0x8e00029d): accept it for a tagged id with those bits */
+		if (da_idpaths[i].path == NULL || (eid != ino && !(ino < 0x1000000 && (eid & 0x80000000) != 0 && (eid & 0xffffff) == ino))) {
 			mtx_unlock(&da_idpath_mtx);
 			continue;
 		}
@@ -1474,7 +1477,7 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 		if (ino == 2 && strcmp(cand, "/") == 0) {	/* the id a Mac gives to the parent of the root: no file here has it */
 			vol = 16777225;
 		} else {
-			if (kern_statat(td, 0, AT_FDCWD, cand, UIO_SYSSPACE, &sb) != 0 || darwin_file_id(&sb) != ino)
+			if (kern_statat(td, 0, AT_FDCWD, cand, UIO_SYSSPACE, &sb) != 0 || darwin_file_id(&sb) != eid)
 				continue;
 			vol = darwin_from_dev(sb.st_dev);
 			if (vol == 16777225 && da_vol_of_path(cand) >= 3)
