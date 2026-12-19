@@ -291,6 +291,7 @@ darwin_getdirentries64(struct thread *td, struct darwin_args *uap)
 	char *kbuf, *dbuf;
 	off_t base = 0;
 	ssize_t resid = 0;
+	dev_t memfs_dev;
 	int error;
 
 	if (size < sizeof(struct darwin_dirent_head) + 4)
@@ -319,6 +320,19 @@ darwin_getdirentries64(struct thread *td, struct darwin_args *uap)
 	if (error != 0)
 		goto out;
 	got = size - resid;
+	{	/* the directory's file system: the ids of a tmpfs / nullfs directory's entries are the ones stat and getattrlist give (darwin_file_id), else TNode asks fsgetpath for the raw inode (2 = "/") */
+		struct file *dfp2;
+		cap_rights_t dr2;
+
+		memfs_dev = NODEV;
+		if (getvnode(td, (int)uap->a[0], cap_rights_init_one(&dr2, CAP_FSTAT), &dfp2) == 0) {
+			struct stat dsb;
+
+			if (kern_fstat(td, (int)uap->a[0], &dsb) == 0)
+				memfs_dev = dsb.st_dev;
+			fdrop(dfp2, td);
+		}
+	}
 	while (off + offsetof(struct dirent, d_name) <= got) {
 		struct dirent *de = (struct dirent *)(kbuf + off);
 		struct darwin_dirent_head *dd = (struct darwin_dirent_head *)(dbuf + o);
@@ -329,7 +343,15 @@ darwin_getdirentries64(struct thread *td, struct darwin_args *uap)
 		reclen = roundup2(DARWIN_DIRENT_NAME + namlen + 1, 4);
 		if (o + reclen > size)
 			break;
-		dd->d_ino = de->d_fileno;
+		if (memfs_dev != NODEV) {
+			struct stat fk;
+
+			memset(&fk, 0, sizeof(fk));
+			fk.st_dev = memfs_dev;
+			fk.st_ino = de->d_fileno;
+			dd->d_ino = darwin_file_id(&fk);
+		} else
+			dd->d_ino = de->d_fileno;
 		dd->d_seekoff = de->d_off;
 		dd->d_reclen = reclen;
 		dd->d_namlen = namlen;
