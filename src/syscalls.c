@@ -138,7 +138,7 @@ darwin_stat_out(struct thread *td, const struct stat *sb, void *ubuf)
 	d.st_dev = darwin_from_dev(sb->st_dev);
 	d.st_mode = sb->st_mode;
 	d.st_nlink = sb->st_nlink > 0xffff ? 0xffff : (uint16_t)sb->st_nlink;
-	d.st_ino = sb->st_ino;
+	d.st_ino = darwin_file_id(sb);
 	d.st_uid = sb->st_uid;
 	d.st_gid = sb->st_gid;
 	d.st_rdev = darwin_from_dev(sb->st_rdev);

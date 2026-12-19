@@ -54,12 +54,45 @@ darwin_to_dev(int32_t d)
 	return (makedev((d >> 24) & 0xff, d & 0xffffff));
 }
 
+/* a tmpfs mount (home, /tmp, /var ... on the ISO) is part of the data volume for a Darwin program, as the statfs of its paths says (darwin_vol_of_path: the data volume):
+ * st_dev of its files must be the data volume's number too, else the volume of a path is unknown (FileIDTreeGetVRefNumForDevice answered -35 and the open panel's view service died in TNode::GetPath) */
+static bool
+darwin_dev_is_tmpfs(dev_t d)
+{
+	struct mount *mp;
+	bool r = false;
+
+	mtx_lock(&mountlist_mtx);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == (uint32_t)d && (strcmp(mp->mnt_stat.f_fstypename, "tmpfs") == 0 || strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0)) {	/* nullfs: /System/Library, /usr/lib ... are nullfs mounts here and a nullfs vnode's st_dev is the mount's own (the open panel's service looped on /System/Library: no volume for the device) */
+			r = true;
+			break;
+		}
+	}
+	mtx_unlock(&mountlist_mtx);
+	return (r);
+}
+
+/* The file id a Darwin program sees.  File ids are unique per volume on a Mac; every tmpfs mount shows as the data volume here, and each of them numbers its root 2 (and its
+ * files from a small number): the ids of two mounts collided (fsgetpath(2) of the home directory gave "/", the open panel's view service built the paths "/Desktop" and
+ * "/Documents" and died).  A tmpfs file's id gets the mount's number in bits 24..31 (bit 31 set), also for stat, getattrlist and the id -> path table. */
+uint64_t
+darwin_file_id(const struct stat *sb)
+{
+	if (darwin_dev_is_tmpfs(sb->st_dev))
+		return (0x80000000u | (((uint32_t)sb->st_dev & 0x7f) << 24) | ((uint32_t)sb->st_ino & 0xffffff));
+	return (sb->st_ino);
+}
+
 /* the device of the root file system is what a Mac says for its data volume (16777225 = 0x1000009), the number that the fsid of the statfs of that volume has: CarbonCore finds the volume of a file by it */
 int32_t
 darwin_from_dev(dev_t d)
 {
 	static dev_t root_dev = NODEV;
 	static bool root_known;
+
+	if (darwin_dev_is_tmpfs(d))
+		return (16777225);
 
 	if (!root_known) {
 		struct stat sb;
@@ -120,7 +153,7 @@ SYSCTL_INT(_kern_darwinator, OID_AUTO, two_volumes, CTLFLAG_RW, &darwin_two_volu
 static bool
 darwin_mount_hidden(const struct statfs *f)
 {
-	return (strcmp(f->f_fstypename, "msdosfs") == 0 || (strcmp(f->f_fstypename, "nullfs") == 0 && strcmp(f->f_mntonname, "/System/Volumes/Data") == 0) ||
+	return (strcmp(f->f_fstypename, "msdosfs") == 0 || strcmp(f->f_fstypename, "tmpfs") == 0 || strcmp(f->f_fstypename, "nullfs") == 0 ||
 	    strncmp(f->f_mntonname, "/compat/", 8) == 0);
 }
 
@@ -1241,7 +1274,6 @@ struct darwin_attrlist {
 #define	DA_CMN_OBJTYPE		0x00000008
 #define	DA_CMN_OBJTAG		0x00000010
 #define	DA_CMN_OBJID		0x00000020
-#define	DA_CMN_OBJPERMANENTID	0x00000040	/* the id a file reference URL (/.file/id=VOLUME.ID) is made of: the same as OBJID here (a Mac's APFS: the file id) */
 #define	DA_CMN_PAROBJID		0x00000080
 #define	DA_CMN_SCRIPT		0x00000100
 #define	DA_CMN_CRTIME		0x00000200
@@ -1255,9 +1287,13 @@ struct darwin_attrlist {
 #define	DA_CMN_ACCESSMASK	0x00020000
 #define	DA_CMN_FLAGS		0x00040000
 #define	DA_CMN_FILEID		0x02000000
-#define	DA_CMN_SUPPORTED	(DA_CMN_NAME | DA_CMN_DEVID | DA_CMN_FSID | DA_CMN_OBJTYPE | DA_CMN_OBJTAG | DA_CMN_OBJID | DA_CMN_OBJPERMANENTID | DA_CMN_PAROBJID | DA_CMN_SCRIPT | DA_CMN_FNDRINFO | DA_CMN_PARENTID | \
+#define	DA_CMN_SUPPORTED	(DA_CMN_NAME | DA_CMN_DEVID | DA_CMN_FSID | DA_CMN_OBJTYPE | DA_CMN_OBJTAG | DA_CMN_OBJID | DA_CMN_PAROBJID | DA_CMN_SCRIPT | DA_CMN_FNDRINFO | DA_CMN_PARENTID | \
 	DA_CMN_CRTIME | DA_CMN_MODTIME | DA_CMN_CHGTIME | DA_CMN_ACCTIME | DA_CMN_BKUPTIME | DA_CMN_OWNERID | DA_CMN_GRPID | \
 	DA_CMN_ACCESSMASK | DA_CMN_FLAGS | DA_CMN_FILEID)
+#define	DA_CMN_OBJPERMID	0x00000040
+#define	DA_CMN_EXTSEC		0x00400000
+#define	DA_CMN_UUID		0x00800000
+#define	DA_CMN_GRPUUID		0x01000000
 #define	DA_CMN_GENCOUNT		0x00080000
 #define	DA_CMN_DOCID		0x00100000
 #define	DA_CMN_USERACCESS	0x00200000
@@ -1267,8 +1303,8 @@ struct darwin_attrlist {
 #define	DA_CMN_ERROR		0x20000000
 #define	DA_CMN_DATAPROT		0x40000000
 #define	DA_CMN_RETURNED		0x80000000
-#define	DA_CMN_SUPPORTED_EXT	(DA_CMN_SUPPORTED | DA_CMN_GENCOUNT | DA_CMN_DOCID | DA_CMN_USERACCESS | DA_CMN_PARENTID | DA_CMN_FULLPATH | DA_CMN_ADDEDTIME | DA_CMN_ERROR | DA_CMN_DATAPROT | DA_CMN_RETURNED)
-#define	DA_DIR_SUPPORTED	0x00000007	/* link count, entry count, mount status */
+#define	DA_CMN_SUPPORTED_EXT	(DA_CMN_SUPPORTED | DA_CMN_OBJPERMID | DA_CMN_EXTSEC | DA_CMN_UUID | DA_CMN_GRPUUID | DA_CMN_GENCOUNT | DA_CMN_DOCID | DA_CMN_USERACCESS | DA_CMN_PARENTID | DA_CMN_FULLPATH | DA_CMN_ADDEDTIME | DA_CMN_ERROR | DA_CMN_DATAPROT | DA_CMN_RETURNED)
+#define	DA_DIR_SUPPORTED	0x0000003f	/* link count, entry count, mount status, alloc size, io block size, data length */
 #define	DA_FILE_LINKCOUNT	0x00000001
 #define	DA_FILE_TOTALSIZE	0x00000002
 #define	DA_FILE_ALLOCSIZE	0x00000004
@@ -1299,8 +1335,16 @@ struct darwin_attrlist {
 #define	DA_VOL_OBJCOUNT		0x00000100
 #define	DA_VOL_FILECOUNT	0x00000200
 #define	DA_VOL_DIRCOUNT		0x00000400
+#define	DA_VOL_MAXOBJCOUNT	0x00000800
+#define	DA_VOL_80000		0x00080000	/* a u32 the Mac gives (0 for the system volume, 1 for the data volume) */
+#define	DA_VOL_FSTYPENAME	0x00100000
+#define	DA_VOL_FSSUBTYPE	0x00200000
+#define	DA_VOL_400000		0x00400000	/* a u32, 0 on a Mac */
+#define	DA_VOL_SPACEUSED	0x00800000
+#define	DA_VOL_QUOTA		0x10000000
+#define	DA_VOL_RESERVED		0x20000000
 #define	DA_VOL_INFO		0x80000000
-#define	DA_VOL_SUPPORTED	(DA_VOL_INFO | DA_VOL_OBJCOUNT | DA_VOL_FILECOUNT | DA_VOL_DIRCOUNT | DA_VOL_FSTYPE | DA_VOL_SIGNATURE | DA_VOL_MINALLOC | DA_VOL_ALLOCCLUMP | DA_VOL_MOUNTFLAGS | DA_VOL_MOUNTEDDEVICE | DA_VOL_ENCODINGSUSED | DA_VOL_SIZE | DA_VOL_SPACEFREE | DA_VOL_SPACEAVAIL | DA_VOL_IOBLOCKSIZE | DA_VOL_MOUNTPOINT | DA_VOL_NAME | DA_VOL_CAPABILITIES | DA_VOL_UUID | DA_VOL_ATTRIBUTES)
+#define	DA_VOL_SUPPORTED	(DA_VOL_INFO | DA_VOL_OBJCOUNT | DA_VOL_FILECOUNT | DA_VOL_DIRCOUNT | DA_VOL_FSTYPE | DA_VOL_SIGNATURE | DA_VOL_MINALLOC | DA_VOL_ALLOCCLUMP | DA_VOL_MOUNTFLAGS | DA_VOL_MOUNTEDDEVICE | DA_VOL_ENCODINGSUSED | DA_VOL_SIZE | DA_VOL_SPACEFREE | DA_VOL_SPACEAVAIL | DA_VOL_IOBLOCKSIZE | DA_VOL_MOUNTPOINT | DA_VOL_NAME | DA_VOL_CAPABILITIES | DA_VOL_UUID | DA_VOL_ATTRIBUTES | DA_VOL_MAXOBJCOUNT | DA_VOL_80000 | DA_VOL_FSTYPENAME | DA_VOL_FSSUBTYPE | DA_VOL_400000 | DA_VOL_SPACEUSED | DA_VOL_QUOTA | DA_VOL_RESERVED)
 
 /* the volumes of the container of a Mac that has a sealed system: 1 system, 2 data, 3 Preboot, 4 VM, 5 Update, 6 Update/mnt1 (the values of a Mac VM) */
 static const struct { const char *on, *name, *dev; uint8_t uuid[16]; uint32_t flags; } da_vols[] = {
@@ -1365,7 +1409,7 @@ da_parent_ino(struct thread *td, const char *path)
 	if (sl == pp) pp[1] = 0; else if (sl != NULL) *sl = 0;
 	if (kern_statat(td, 0, AT_FDCWD, pp, UIO_SYSSPACE, &psb) != 0)
 		return (2);
-	return ((uint64_t)psb.st_ino);
+	return (darwin_file_id(&psb));
 }
 
 /*
@@ -1421,6 +1465,7 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 	struct stat sb;
 	u_int k, i;
 	uint32_t vol;
+	uint64_t eid;
 	char *cand;
 	int error = ENOENT;
 
@@ -1433,7 +1478,9 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 	for (k = 0; k < DA_IDPATHS; k++) {
 		mtx_lock(&da_idpath_mtx);
 		i = (da_idpath_next - 1 - k) % DA_IDPATHS;	/* newest first */
-		if (da_idpaths[i].path == NULL || da_idpaths[i].ino != ino) {
+		eid = da_idpaths[i].ino;
+		/* the open panel's service asks fsgetpath for the low 24 bits of a tmpfs / nullfs id (669 for 0x8e00029d): accept it for a tagged id with those bits */
+		if (da_idpaths[i].path == NULL || (eid != ino && !(ino < 0x1000000 && (eid & 0x80000000) != 0 && (eid & 0xffffff) == ino))) {
 			mtx_unlock(&da_idpath_mtx);
 			continue;
 		}
@@ -1442,7 +1489,7 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 		if (ino == 2 && strcmp(cand, "/") == 0) {	/* the id a Mac gives to the parent of the root: no file here has it */
 			vol = 16777225;
 		} else {
-			if (kern_statat(td, 0, AT_FDCWD, cand, UIO_SYSSPACE, &sb) != 0 || (uint64_t)sb.st_ino != ino)
+			if (kern_statat(td, 0, AT_FDCWD, cand, UIO_SYSSPACE, &sb) != 0 || darwin_file_id(&sb) != eid)
 				continue;
 			vol = darwin_from_dev(sb.st_dev);
 			if (vol == 16777225 && da_vol_of_path(cand) >= 3)
@@ -1516,6 +1563,8 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		file = S_ISDIR(sb.st_mode) ? 0 : (file & DA_FILE_SUPPORTED);
 		al.forkattr = (uap->a[4] & 0x20) ? (al.forkattr & DA_CMNEXT_SUPPORTED) : 0;		/* FSOPT_ATTR_CMN_EXTENDED */
 	}
+	/* attributes of the other kind of object (file attributes of a directory, directory attributes of a file) are not an error on a Mac: they are left out (CarbonCore's FSGetCatalogInfo asks for both kinds of "/" at once and failed with -1401 here) */
+	if (S_ISDIR(sb.st_mode)) { if (file & DA_FILE_SUPPORTED) file = 0; } else if (!(al.dirattr & ~DA_DIR_SUPPORTED)) al.dirattr = 0;
 	fndreq = (cmn & DA_CMN_RETURNED) && (cmn & DA_CMN_FNDRINFO);	/* (APFS gives no Finder info here: the Mac leaves it out of the set that comes back, but the 32 bytes are there, zero) */
 	if (fndreq) cmn &= ~DA_CMN_FNDRINFO;
 	if ((cmn & ~DA_CMN_SUPPORTED_EXT) || (al.volattr & ~DA_VOL_SUPPORTED) || ((al.dirattr & ~DA_DIR_SUPPORTED) || (al.dirattr && !S_ISDIR(sb.st_mode) && !(cmn & DA_CMN_RETURNED))) || (al.forkattr & ~((uap->a[4] & 0x20) ? DA_CMNEXT_SUPPORTED : 0u)) || (file & ~DA_FILE_SUPPORTED)) {
@@ -1548,7 +1597,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 	{
 		char *nameref = NULL;
 
-		char *pathref = NULL, *vmpref = NULL, *vnmref = NULL, *vmdref = NULL, *relref = NULL, *nfref = NULL;
+		char *pathref = NULL, *vmpref = NULL, *vnmref = NULL, *vmdref = NULL, *relref = NULL, *nfref = NULL, *vfnref = NULL, *esref = NULL;
 		int vidx = 2;
 
 		if (cmn & DA_CMN_RETURNED) {	/* attribute_set_t: what is in the buffer */
@@ -1562,9 +1611,9 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		}
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
 		if (cmn & DA_CMN_OBJTAG)	PUT32(0);
-		if (cmn & DA_CMN_OBJID)		{ PUT32(sb.st_ino); PUT32(sb.st_gen); }
-		if (cmn & DA_CMN_OBJPERMANENTID)	{ PUT32(sb.st_ino); PUT32(sb.st_gen); }
-		if (cmn & (DA_CMN_OBJID | DA_CMN_OBJPERMANENTID | DA_CMN_FILEID))	da_idpath_add(sb.st_ino, path);	/* for fsgetpath */
+		if (cmn & DA_CMN_OBJID)		{ PUT32(darwin_file_id(&sb)); PUT32(sb.st_gen); }
+		if (cmn & DA_CMN_OBJPERMID)	{ PUT32(darwin_file_id(&sb)); PUT32(0); }		/* the Mac's value for a file without a permanent id of its own: the object id, generation 0 */
+		if (cmn & (DA_CMN_OBJID | DA_CMN_FILEID))	da_idpath_add(darwin_file_id(&sb), path);	/* for fsgetpath */
 		if (cmn & (DA_CMN_PAROBJID | DA_CMN_PARENTID))	da_idpath_parent(td, path);
 		if (cmn & DA_CMN_PAROBJID)	{ PUT32((uint32_t)da_parent_ino(td, path)); PUT32(0); }		/* the parent: as PARENTID, not looked up */
 		if (cmn & DA_CMN_SCRIPT)	PUT32(0);			/* the text encoding: MacRoman */
@@ -1581,14 +1630,17 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_GENCOUNT)	PUT32(sb.st_gen);
 		if (cmn & DA_CMN_DOCID)		PUT32(0);
 		if (cmn & DA_CMN_USERACCESS)	PUT32(7);
-		if (cmn & DA_CMN_FILEID)	PUT64(sb.st_ino);
+		if (cmn & DA_CMN_EXTSEC)	{ esref = p; p += 8; }		/* an attrreference of length 0 (no ACL): measured on the Mac, offset 8 len 0 */
+		if (cmn & DA_CMN_UUID)		{ memset(p, 0, 16); p += 16; }
+		if (cmn & DA_CMN_GRPUUID)	{ memset(p, 0, 16); p += 16; }
+		if (cmn & DA_CMN_FILEID)	PUT64(darwin_file_id(&sb));
 		if (cmn & DA_CMN_PARENTID)	PUT64(da_parent_ino(td, path));
 		if (cmn & DA_CMN_FULLPATH)	{ pathref = p; p += 8; }
 		if (cmn & DA_CMN_ADDEDTIME)	PUTTS(sb.st_mtim);
 		if (cmn & DA_CMN_ERROR)		PUT32(0);
 		if (cmn & DA_CMN_DATAPROT)	PUT32(0);
 		if (al.volattr != 0) {
-			char *mpref = NULL, *nmref = NULL, *mdref = NULL;
+			char *mpref = NULL, *nmref = NULL, *mdref = NULL, *fnref = NULL;
 			int vi = da_vol_of_path(path);
 			bool sysv = vi == 1;
 
@@ -1603,6 +1655,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			if (al.volattr & DA_VOL_OBJCOUNT)	PUT32(1200000);
 			if (al.volattr & DA_VOL_FILECOUNT)	PUT32(1000000);
 			if (al.volattr & DA_VOL_DIRCOUNT)	PUT32(200000);
+			if (al.volattr & DA_VOL_MAXOBJCOUNT)	PUT32(0xffffffff);
 			if (al.volattr & DA_VOL_MOUNTPOINT)	{ mpref = p; p += 8; }
 			if (al.volattr & DA_VOL_NAME)		{ nmref = p; p += 8; }
 			if (al.volattr & DA_VOL_MOUNTFLAGS)	PUT32(da_vols[vi].flags);
@@ -1614,16 +1667,26 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 				memcpy(p, sysv ? cs : cd, 32); p += 32;
 			}
 			if (al.volattr & DA_VOL_UUID)		{ memcpy(p, da_vols[vi].uuid, 16); p += 16; }
+			if (al.volattr & DA_VOL_80000)		PUT32(vi == 2 ? 1 : 0);
+			if (al.volattr & DA_VOL_FSTYPENAME)	{ fnref = p; p += 8; }
+			if (al.volattr & DA_VOL_FSSUBTYPE)	PUT32(1);
+			if (al.volattr & DA_VOL_400000)		PUT32(0);
+			if (al.volattr & DA_VOL_SPACEUSED)	PUT64(((uint64_t)500 << 30) - ((uint64_t)100 << 30));
+			if (al.volattr & DA_VOL_QUOTA)		PUT64(0);
+			if (al.volattr & DA_VOL_RESERVED)	PUT64(0);
 			if (al.volattr & DA_VOL_ATTRIBUTES) {		/* vol_attributes_attr_t: the valid and the native attributes (attribute_set_t each) */
 				static const uint32_t va[10] = { 0xffffffff, 0x709fffff, 0x00000007, 0x0000362f, 0x00001ffc, 0x3efffeff, 0x7086fffd, 0x00000007, 0x0000062f, 0x00001ffc };
 
 				memcpy(p, va, 40); p += 40;
 			}
-			vmpref = mpref; vnmref = nmref; vmdref = mdref; vidx = vi;
+			vmpref = mpref; vnmref = nmref; vmdref = mdref; vfnref = fnref; vidx = vi;
 		}
 		if (al.dirattr & 1)		PUT32(da_mntpoint(path) ? 1 : sb.st_nlink);
 		if (al.dirattr & 2)		PUT32(sb.st_nlink > 2 ? sb.st_nlink - 2 : 0);
 		if (al.dirattr & 4)		PUT32(da_mntpoint(path) ? 1 : 0);		/* DIR_MNTSTATUS_MNTPOINT: the root of a volume (the Finder stops climbing there) */
+		if (al.dirattr & 8)		PUT64(0);				/* DIR_ALLOCSIZE */
+		if (al.dirattr & 0x10)		PUT32(4096);				/* DIR_IOBLOCKSIZE */
+		if (al.dirattr & 0x20)		PUT64(sb.st_size);			/* DIR_DATALENGTH */
 		if (file & DA_FILE_LINKCOUNT)	PUT32(sb.st_nlink);
 		if (file & DA_FILE_TOTALSIZE)	PUT64(sb.st_size);
 		if (file & DA_FILE_ALLOCSIZE)	PUT64(sb.st_blocks * 512);
@@ -1688,6 +1751,16 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 
 				memcpy(nfref, &off, 4); memcpy(nfref + 4, &l, 4); memcpy(p, nbuf, l); p += roundup2(l, 4);
 			}
+		}
+		if (esref != NULL) {		/* ATTR_CMN_EXTENDED_SECURITY: no ACL, a reference of length 0 at the end of what is written so far */
+			int32_t off = (int32_t)(p - esref); uint32_t l = 0;
+
+			memcpy(esref, &off, 4); memcpy(esref + 4, &l, 4);
+		}
+		if (vfnref != NULL) {		/* ATTR_VOL_FSTYPENAME: "apfs" (what statfs says) */
+			int32_t off = (int32_t)(p - vfnref); uint32_t l = 5;
+
+			memcpy(vfnref, &off, 4); memcpy(vfnref + 4, &l, 4); memcpy(p, "apfs", 5); p += roundup2(l, 4);
 		}
 		if (vmdref != NULL) {
 			const char *dv = da_vols[vidx].dev;
