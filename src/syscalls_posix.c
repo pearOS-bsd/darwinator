@@ -700,10 +700,12 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 		size_t blen;
 
 		if (darwin_entitlements == 0) {		/* kern.darwinator.entitlements: off by default, no program sees an entitlement (libsecinit would send every app-sandbox program to com.apple.secinitd, which pearOS does not serve) */
-			error = ENOENT;
+			error = EINVAL;			/* XNU: a process that is not CS_VALID gets EINVAL (measured on the Mac VM for an unsigned program: csops 7 and 16 return -1 / EINVAL, flags 0).  ENOENT made Security's SecTask report an error for the process's entitlements and AppKit refuse +[NSOpenPanel openPanel] ("Unable to obtain entitlements for process") */
 			break;
 		}
 		error = darwin_cs_entitlements(td, pid, ops == 7 ? 5 : 7, &blob, &blen);
+		if (error == ENOENT)			/* no code signature, or none with entitlements: the same answer as an unsigned process */
+			error = EINVAL;
 		if (error != 0)
 			break;
 		if (ubuf == NULL || usize < 8)
