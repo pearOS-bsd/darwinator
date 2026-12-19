@@ -1773,6 +1773,12 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 				if (pvi == 2 && !da_is_devpath(path)) { strlcpy(nbuf, "/System/Volumes/Data", sizeof(nbuf)); if (strcmp(path, "/") != 0) strlcat(nbuf, path, sizeof(nbuf)); }
 				else strlcpy(nbuf, path, sizeof(nbuf));
 			}
+			{	/* a path with a trailing slash ("/dev/", as Foundation asks): a Mac answers without it */
+				size_t rl2 = strlen(rbuf), nl2 = strlen(nbuf);
+
+				while (rl2 > 1 && rbuf[rl2 - 1] == '/') rbuf[--rl2] = '\0';
+				while (nl2 > 1 && nbuf[nl2 - 1] == '/') nbuf[--nl2] = '\0';
+			}
 			if (relref != NULL) {
 				int32_t off = (int32_t)(p - relref);
 				uint32_t l = (uint32_t)strlen(rbuf) + 1;
