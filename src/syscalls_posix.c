@@ -634,7 +634,7 @@ darwin_cs_entitlements(struct thread *td, int pid, uint32_t slot, void **blobp, 
 		goto out;
 	bmagic = CS_BE32(hdr);
 	blen = CS_BE32(hdr + 4);
-	if (bmagic != (slot == 5 ? 0xfade7171 : 0xfade7172) || blen < 8 || blen > CS_ENT_MAXBLOB || (uint64_t)boff + blen > sig_size)
+	if (bmagic != (slot == 5 ? 0xfade7171 : slot == 0 ? 0xfade0c02 : 0xfade7172) || blen < 8 || blen > CS_ENT_MAXBLOB || (uint64_t)boff + blen > sig_size)
 		goto out;
 	blob = malloc(blen, M_TEMP, M_WAITOK);
 	if (darwin_cs_rd(vp, blob, blen, base + sig_off + boff, td) != 0) {
@@ -649,6 +649,72 @@ out:
 	free(idx, M_TEMP);
 	VOP_CLOSE(vp, FREAD, td->td_ucred, td);
 	vput(vp);
+	return (error);
+}
+
+/* The signing identifier of a program (CS_OPS_IDENTITY): the identifier of the CodeDirectory in the code signature of its executable.  A program of pearOS has no signature (the build
+ * does not sign: nothing here checks one), but the programs that ask for it compare it with the bundle identifier: IMKLaunchAgentEndpointRegistry -setIMKXPCEndpoint:forBundleIdentifier:
+ * invalidates the connection of an input method whose SecTaskCopySigningIdentifier differs from its bundle identifier (found with dtrace: csops op 11 of the agent for AinuIM, answered
+ * ENOENT).  A program without a signature that stands in an application bundle (.../X.app/Contents/MacOS/exe) therefore gets what an ad-hoc signature made by the install tool has:
+ * the CFBundleIdentifier of its bundle.  ENOENT for anything else. */
+static int
+darwin_cs_identity(struct thread *td, int pid, char *id, size_t idsz)
+{
+	void *blob;
+	size_t blen;
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, pid == 0 ? td->td_proc->p_pid : pid };
+	char *path, *app, *plist, *k, *s, *e;
+	size_t plen = MAXPATHLEN, rd = 0;
+	struct nameidata nd;
+	struct vnode *vp;
+	int error;
+
+	if (darwin_cs_entitlements(td, pid, 0, &blob, &blen) == 0) {		/* slot 0: the CodeDirectory; identOffset (big endian) at +20 */
+		uint32_t io = blen >= 24 ? CS_BE32((const uint8_t *)blob + 20) : 0;
+
+		if (io > 0 && io < blen && memchr((const uint8_t *)blob + io, 0, blen - io) != NULL) {
+			strlcpy(id, (const char *)blob + io, idsz);
+			free(blob, M_TEMP);
+			return (0);
+		}
+		free(blob, M_TEMP);
+	}
+	path = malloc(MAXPATHLEN, M_TEMP, M_WAITOK | M_ZERO);
+	if (kernel_sysctl(td, mib, 4, path, &plen, NULL, 0, &plen, 0) != 0 || path[0] == 0 ||
+	    (app = strstr(path, ".app/Contents/MacOS/")) == NULL) {
+		free(path, M_TEMP);
+		return (ENOENT);
+	}
+	strlcpy(app + 5, "Contents/Info.plist", MAXPATHLEN - (size_t)(app + 5 - path));
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKSHARED | LOCKLEAF, UIO_SYSSPACE, path);
+	error = namei(&nd);
+	free(path, M_TEMP);
+	if (error != 0)
+		return (ENOENT);
+	NDFREE_PNBUF(&nd);
+	vp = nd.ni_vp;
+	if (vp->v_type != VREG || VOP_ACCESS(vp, VREAD, td->td_ucred, td) != 0 || VOP_OPEN(vp, FREAD, td->td_ucred, td, NULL) != 0) {
+		vput(vp);
+		return (ENOENT);
+	}
+	plist = malloc(65536 + 1, M_TEMP, M_WAITOK | M_ZERO);
+	{
+		ssize_t resid = 0;
+
+		if (vn_rdwr(UIO_READ, vp, plist, 65536, 0, UIO_SYSSPACE, IO_NODELOCKED, td->td_ucred, NOCRED, &resid, td) == 0)
+			rd = 65536 - (size_t)resid;
+	}
+	VOP_CLOSE(vp, FREAD, td->td_ucred, td);
+	vput(vp);
+	plist[rd] = 0;
+	error = ENOENT;
+	if ((k = strstr(plist, "<key>CFBundleIdentifier</key>")) != NULL &&
+	    (s = strstr(k, "<string>")) != NULL && (e = strstr(s, "</string>")) != NULL && e > s + 8 && (size_t)(e - s - 8) < idsz) {
+		memcpy(id, s + 8, (size_t)(e - s - 8));
+		id[e - s - 8] = 0;
+		error = 0;
+	}
+	free(plist, M_TEMP);
 	return (error);
 }
 
@@ -717,6 +783,28 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 		} else
 			error = copyout(blob, ubuf, blen);
 		free(blob, M_TEMP);
+		break;
+	}
+	case 11: {					/* CS_OPS_IDENTITY: an 8 byte blob header (magic 0xfade0cc0, length incl. the header, big endian: XNU's "fakeheader") and the identifier */
+		char id[256];
+		uint32_t hdr2[2];
+		size_t n;
+
+		error = darwin_cs_identity(td, pid, id, sizeof(id));
+		if (error != 0)
+			break;
+		n = strlen(id) + 1;
+		hdr2[0] = htobe32(0xfade0cc0);
+		hdr2[1] = htobe32((uint32_t)(8 + n));
+		if (ubuf == NULL || usize < 8)
+			error = ERANGE;
+		else {
+			error = copyout(hdr2, ubuf, 8);
+			if (error == 0 && usize < 8 + n)
+				error = ERANGE;
+			else if (error == 0)
+				error = copyout(id, (char *)ubuf + 8, n);
+		}
 		break;
 	}
 	case 1: case 2: case 3: case 8: case 9: case 12: case 13: case 15:	/* MARKINVALID, MARKHARD, MARKKILL, MARKRESTRICT, SET_STATUS, CLEARINSTALLER, CLEARPLATFORM, CLEAR_LV */
