@@ -64,7 +64,7 @@ darwin_dev_is_tmpfs(dev_t d)
 
 	mtx_lock(&mountlist_mtx);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
-		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == (uint32_t)d && strcmp(mp->mnt_stat.f_fstypename, "tmpfs") == 0) {
+		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == (uint32_t)d && (strcmp(mp->mnt_stat.f_fstypename, "tmpfs") == 0 || strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0)) {	/* nullfs: /System/Library, /usr/lib ... are nullfs mounts here and a nullfs vnode's st_dev is the mount's own (the open panel's service looped on /System/Library: no volume for the device) */
 			r = true;
 			break;
 		}
@@ -153,7 +153,7 @@ SYSCTL_INT(_kern_darwinator, OID_AUTO, two_volumes, CTLFLAG_RW, &darwin_two_volu
 static bool
 darwin_mount_hidden(const struct statfs *f)
 {
-	return (strcmp(f->f_fstypename, "msdosfs") == 0 || strcmp(f->f_fstypename, "tmpfs") == 0 || (strcmp(f->f_fstypename, "nullfs") == 0 && strcmp(f->f_mntonname, "/System/Volumes/Data") == 0) ||
+	return (strcmp(f->f_fstypename, "msdosfs") == 0 || strcmp(f->f_fstypename, "tmpfs") == 0 || strcmp(f->f_fstypename, "nullfs") == 0 ||
 	    strncmp(f->f_mntonname, "/compat/", 8) == 0);
 }
 
