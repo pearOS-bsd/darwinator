@@ -1290,6 +1290,10 @@ struct darwin_attrlist {
 #define	DA_CMN_SUPPORTED	(DA_CMN_NAME | DA_CMN_DEVID | DA_CMN_FSID | DA_CMN_OBJTYPE | DA_CMN_OBJTAG | DA_CMN_OBJID | DA_CMN_PAROBJID | DA_CMN_SCRIPT | DA_CMN_FNDRINFO | DA_CMN_PARENTID | \
 	DA_CMN_CRTIME | DA_CMN_MODTIME | DA_CMN_CHGTIME | DA_CMN_ACCTIME | DA_CMN_BKUPTIME | DA_CMN_OWNERID | DA_CMN_GRPID | \
 	DA_CMN_ACCESSMASK | DA_CMN_FLAGS | DA_CMN_FILEID)
+#define	DA_CMN_OBJPERMID	0x00000040
+#define	DA_CMN_EXTSEC		0x00400000
+#define	DA_CMN_UUID		0x00800000
+#define	DA_CMN_GRPUUID		0x01000000
 #define	DA_CMN_GENCOUNT		0x00080000
 #define	DA_CMN_DOCID		0x00100000
 #define	DA_CMN_USERACCESS	0x00200000
@@ -1299,8 +1303,8 @@ struct darwin_attrlist {
 #define	DA_CMN_ERROR		0x20000000
 #define	DA_CMN_DATAPROT		0x40000000
 #define	DA_CMN_RETURNED		0x80000000
-#define	DA_CMN_SUPPORTED_EXT	(DA_CMN_SUPPORTED | DA_CMN_GENCOUNT | DA_CMN_DOCID | DA_CMN_USERACCESS | DA_CMN_PARENTID | DA_CMN_FULLPATH | DA_CMN_ADDEDTIME | DA_CMN_ERROR | DA_CMN_DATAPROT | DA_CMN_RETURNED)
-#define	DA_DIR_SUPPORTED	0x00000007	/* link count, entry count, mount status */
+#define	DA_CMN_SUPPORTED_EXT	(DA_CMN_SUPPORTED | DA_CMN_OBJPERMID | DA_CMN_EXTSEC | DA_CMN_UUID | DA_CMN_GRPUUID | DA_CMN_GENCOUNT | DA_CMN_DOCID | DA_CMN_USERACCESS | DA_CMN_PARENTID | DA_CMN_FULLPATH | DA_CMN_ADDEDTIME | DA_CMN_ERROR | DA_CMN_DATAPROT | DA_CMN_RETURNED)
+#define	DA_DIR_SUPPORTED	0x0000003f	/* link count, entry count, mount status, alloc size, io block size, data length */
 #define	DA_FILE_LINKCOUNT	0x00000001
 #define	DA_FILE_TOTALSIZE	0x00000002
 #define	DA_FILE_ALLOCSIZE	0x00000004
@@ -1559,6 +1563,8 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		file = S_ISDIR(sb.st_mode) ? 0 : (file & DA_FILE_SUPPORTED);
 		al.forkattr = (uap->a[4] & 0x20) ? (al.forkattr & DA_CMNEXT_SUPPORTED) : 0;		/* FSOPT_ATTR_CMN_EXTENDED */
 	}
+	/* attributes of the other kind of object (file attributes of a directory, directory attributes of a file) are not an error on a Mac: they are left out (CarbonCore's FSGetCatalogInfo asks for both kinds of "/" at once and failed with -1401 here) */
+	if (S_ISDIR(sb.st_mode)) { if (file & DA_FILE_SUPPORTED) file = 0; } else if (!(al.dirattr & ~DA_DIR_SUPPORTED)) al.dirattr = 0;
 	fndreq = (cmn & DA_CMN_RETURNED) && (cmn & DA_CMN_FNDRINFO);	/* (APFS gives no Finder info here: the Mac leaves it out of the set that comes back, but the 32 bytes are there, zero) */
 	if (fndreq) cmn &= ~DA_CMN_FNDRINFO;
 	if ((cmn & ~DA_CMN_SUPPORTED_EXT) || (al.volattr & ~DA_VOL_SUPPORTED) || ((al.dirattr & ~DA_DIR_SUPPORTED) || (al.dirattr && !S_ISDIR(sb.st_mode) && !(cmn & DA_CMN_RETURNED))) || (al.forkattr & ~((uap->a[4] & 0x20) ? DA_CMNEXT_SUPPORTED : 0u)) || (file & ~DA_FILE_SUPPORTED)) {
@@ -1591,7 +1597,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 	{
 		char *nameref = NULL;
 
-		char *pathref = NULL, *vmpref = NULL, *vnmref = NULL, *vmdref = NULL, *relref = NULL, *nfref = NULL, *vfnref = NULL;
+		char *pathref = NULL, *vmpref = NULL, *vnmref = NULL, *vmdref = NULL, *relref = NULL, *nfref = NULL, *vfnref = NULL, *esref = NULL;
 		int vidx = 2;
 
 		if (cmn & DA_CMN_RETURNED) {	/* attribute_set_t: what is in the buffer */
@@ -1606,6 +1612,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
 		if (cmn & DA_CMN_OBJTAG)	PUT32(0);
 		if (cmn & DA_CMN_OBJID)		{ PUT32(darwin_file_id(&sb)); PUT32(sb.st_gen); }
+		if (cmn & DA_CMN_OBJPERMID)	{ PUT32(darwin_file_id(&sb)); PUT32(0); }		/* the Mac's value for a file without a permanent id of its own: the object id, generation 0 */
 		if (cmn & (DA_CMN_OBJID | DA_CMN_FILEID))	da_idpath_add(darwin_file_id(&sb), path);	/* for fsgetpath */
 		if (cmn & (DA_CMN_PAROBJID | DA_CMN_PARENTID))	da_idpath_parent(td, path);
 		if (cmn & DA_CMN_PAROBJID)	{ PUT32((uint32_t)da_parent_ino(td, path)); PUT32(0); }		/* the parent: as PARENTID, not looked up */
@@ -1623,6 +1630,9 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_GENCOUNT)	PUT32(sb.st_gen);
 		if (cmn & DA_CMN_DOCID)		PUT32(0);
 		if (cmn & DA_CMN_USERACCESS)	PUT32(7);
+		if (cmn & DA_CMN_EXTSEC)	{ esref = p; p += 8; }		/* an attrreference of length 0 (no ACL): measured on the Mac, offset 8 len 0 */
+		if (cmn & DA_CMN_UUID)		{ memset(p, 0, 16); p += 16; }
+		if (cmn & DA_CMN_GRPUUID)	{ memset(p, 0, 16); p += 16; }
 		if (cmn & DA_CMN_FILEID)	PUT64(darwin_file_id(&sb));
 		if (cmn & DA_CMN_PARENTID)	PUT64(da_parent_ino(td, path));
 		if (cmn & DA_CMN_FULLPATH)	{ pathref = p; p += 8; }
@@ -1674,6 +1684,9 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (al.dirattr & 1)		PUT32(da_mntpoint(path) ? 1 : sb.st_nlink);
 		if (al.dirattr & 2)		PUT32(sb.st_nlink > 2 ? sb.st_nlink - 2 : 0);
 		if (al.dirattr & 4)		PUT32(da_mntpoint(path) ? 1 : 0);		/* DIR_MNTSTATUS_MNTPOINT: the root of a volume (the Finder stops climbing there) */
+		if (al.dirattr & 8)		PUT64(0);				/* DIR_ALLOCSIZE */
+		if (al.dirattr & 0x10)		PUT32(4096);				/* DIR_IOBLOCKSIZE */
+		if (al.dirattr & 0x20)		PUT64(sb.st_size);			/* DIR_DATALENGTH */
 		if (file & DA_FILE_LINKCOUNT)	PUT32(sb.st_nlink);
 		if (file & DA_FILE_TOTALSIZE)	PUT64(sb.st_size);
 		if (file & DA_FILE_ALLOCSIZE)	PUT64(sb.st_blocks * 512);
@@ -1738,6 +1751,11 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 
 				memcpy(nfref, &off, 4); memcpy(nfref + 4, &l, 4); memcpy(p, nbuf, l); p += roundup2(l, 4);
 			}
+		}
+		if (esref != NULL) {		/* ATTR_CMN_EXTENDED_SECURITY: no ACL, a reference of length 0 at the end of what is written so far */
+			int32_t off = (int32_t)(p - esref); uint32_t l = 0;
+
+			memcpy(esref, &off, 4); memcpy(esref + 4, &l, 4);
 		}
 		if (vfnref != NULL) {		/* ATTR_VOL_FSTYPENAME: "apfs" (what statfs says) */
 			int32_t off = (int32_t)(p - vfnref); uint32_t l = 5;
