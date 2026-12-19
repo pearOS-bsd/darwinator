@@ -94,6 +94,35 @@ rl_get(struct vnode *vp, const char *name, char *buf, int *len)
 	return (vn_extattr_get(vp, IO_NODELOCKED, EXTATTR_NAMESPACE_SYSTEM, name, len, buf, curthread));
 }
 
+/* The entries of "/" a Mac marks UF_HIDDEN (measured with ls -lAO / on macOS 26.7: .vol bin cores dev etc home opt private sbin tmp usr var Volumes).  The ISO's root is read only
+ * (cd9660 keeps no BSD flags) and /dev is devfs, so the flag is answered here; DesktopServicesPriv makes no node for a hidden /dev (+[FINode fiNodeFromURL:/dev] is nil on a Mac;
+ * the open panel's view service died in TNode::GetPermissions on the node pearOS made for it).  Only for a path given by name (stat, lstat, getattrlist). */
+static uint32_t
+rl_hidden(const char *path, enum uio_seg seg)
+{
+	static const char *const names[] = { ".vol", "bin", "cores", "dev", "etc", "home", "opt", "private", "sbin", "tmp", "usr", "var", "Volumes" };
+	char kp[PATH_MAX];
+	size_t l;
+	u_int i;
+
+	if (path == NULL)
+		return (0);
+	if (seg == UIO_USERSPACE) {
+		if (copyinstr(path, kp, sizeof(kp), NULL) != 0)
+			return (0);
+	} else
+		strlcpy(kp, path, sizeof(kp));
+	l = strlen(kp);
+	while (l > 1 && kp[l - 1] == '/')
+		kp[--l] = '\0';
+	if (kp[0] != '/')
+		return (0);
+	for (i = 0; i < nitems(names); i++)
+		if (strcmp(kp + 1, names[i]) == 0)
+			return (UF_HIDDEN);
+	return (0);
+}
+
 /* SF_RESTRICTED / SF_NOUNLINK of an object, 0 when the policy is not loaded */
 uint32_t
 darwin_rootless_flags(struct thread *td, int fd, int dfd, const char *path, enum uio_seg seg, bool nofollow)
@@ -104,8 +133,9 @@ darwin_rootless_flags(struct thread *td, int fd, int dfd, const char *path, enum
 	int len;
 	uint32_t flags = 0;
 
+	flags |= rl_hidden(path, seg);
 	if (!rl_active(td))
-		return (0);
+		return (flags);
 	if ((vp = rl_vnode(td, fd, dfd, path, seg, nofollow, &fp)) == NULL)
 		return (0);
 	len = sizeof(buf);
