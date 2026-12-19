@@ -100,7 +100,7 @@ darwin_file_id(const struct stat *sb)
 	darwin_root_known();
 	if (darwin_root_dev != NODEV && sb->st_dev == darwin_root_dev && sb->st_ino == darwin_root_raw_ino)
 		return (2);
-	if (darwin_dev_is_tmpfs(sb->st_dev))
+	if (darwin_dev_is_tmpfs(sb->st_dev) || (sb->st_ino == 2 && darwin_root_dev != NODEV && sb->st_dev != darwin_root_dev))	/* the root of another mount (devfs /dev, procfs ...) numbers itself 2 too: that is the id of the volume's root, the open panel's node for /dev ('.file/id=<volume>.2/dev/') had no volume */
 		return (0x80000000u | (((uint32_t)sb->st_dev & 0x7f) << 24) | ((uint32_t)sb->st_ino & 0xffffff));
 	return (sb->st_ino);
 }
