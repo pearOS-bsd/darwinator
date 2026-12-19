@@ -1680,7 +1680,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			if (al.volattr & DA_VOL_MAXOBJCOUNT)	PUT32(0xffffffff);
 			if (al.volattr & DA_VOL_MOUNTPOINT)	{ mpref = p; p += 8; }
 			if (al.volattr & DA_VOL_NAME)		{ nmref = p; p += 8; }
-			if (al.volattr & DA_VOL_MOUNTFLAGS)	PUT32(da_vols[vi].flags);
+			if (al.volattr & DA_VOL_MOUNTFLAGS)	PUT32(strncmp(path, "/dev", 4) == 0 && (path[4] == 0 || path[4] == '/') ? 0x04101000 : da_vols[vi].flags);	/* devfs: local, nobrowse as on a Mac */
 			if (al.volattr & DA_VOL_MOUNTEDDEVICE)	{ mdref = p; p += 8; }
 			if (al.volattr & DA_VOL_ENCODINGSUSED)	PUT64(0x1);
 			if (al.volattr & DA_VOL_CAPABILITIES) {		/* vol_capabilities_attr_t of the APFS volumes of a Mac (taken from one): capabilities[4], valid[4] */
