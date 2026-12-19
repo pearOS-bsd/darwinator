@@ -54,12 +54,45 @@ darwin_to_dev(int32_t d)
 	return (makedev((d >> 24) & 0xff, d & 0xffffff));
 }
 
+/* a tmpfs mount (home, /tmp, /var ... on the ISO) is part of the data volume for a Darwin program, as the statfs of its paths says (darwin_vol_of_path: the data volume):
+ * st_dev of its files must be the data volume's number too, else the volume of a path is unknown (FileIDTreeGetVRefNumForDevice answered -35 and the open panel's view service died in TNode::GetPath) */
+static bool
+darwin_dev_is_tmpfs(dev_t d)
+{
+	struct mount *mp;
+	bool r = false;
+
+	mtx_lock(&mountlist_mtx);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == (uint32_t)d && strcmp(mp->mnt_stat.f_fstypename, "tmpfs") == 0) {
+			r = true;
+			break;
+		}
+	}
+	mtx_unlock(&mountlist_mtx);
+	return (r);
+}
+
+/* The file id a Darwin program sees.  File ids are unique per volume on a Mac; every tmpfs mount shows as the data volume here, and each of them numbers its root 2 (and its
+ * files from a small number): the ids of two mounts collided (fsgetpath(2) of the home directory gave "/", the open panel's view service built the paths "/Desktop" and
+ * "/Documents" and died).  A tmpfs file's id gets the mount's number in bits 24..31 (bit 31 set), also for stat, getattrlist and the id -> path table. */
+uint64_t
+darwin_file_id(const struct stat *sb)
+{
+	if (darwin_dev_is_tmpfs(sb->st_dev))
+		return (0x80000000u | (((uint32_t)sb->st_dev & 0x7f) << 24) | ((uint32_t)sb->st_ino & 0xffffff));
+	return (sb->st_ino);
+}
+
 /* the device of the root file system is what a Mac says for its data volume (16777225 = 0x1000009), the number that the fsid of the statfs of that volume has: CarbonCore finds the volume of a file by it */
 int32_t
 darwin_from_dev(dev_t d)
 {
 	static dev_t root_dev = NODEV;
 	static bool root_known;
+
+	if (darwin_dev_is_tmpfs(d))
+		return (16777225);
 
 	if (!root_known) {
 		struct stat sb;
@@ -120,7 +153,7 @@ SYSCTL_INT(_kern_darwinator, OID_AUTO, two_volumes, CTLFLAG_RW, &darwin_two_volu
 static bool
 darwin_mount_hidden(const struct statfs *f)
 {
-	return (strcmp(f->f_fstypename, "msdosfs") == 0 || (strcmp(f->f_fstypename, "nullfs") == 0 && strcmp(f->f_mntonname, "/System/Volumes/Data") == 0) ||
+	return (strcmp(f->f_fstypename, "msdosfs") == 0 || strcmp(f->f_fstypename, "tmpfs") == 0 || (strcmp(f->f_fstypename, "nullfs") == 0 && strcmp(f->f_mntonname, "/System/Volumes/Data") == 0) ||
 	    strncmp(f->f_mntonname, "/compat/", 8) == 0);
 }
 
@@ -1364,7 +1397,7 @@ da_parent_ino(struct thread *td, const char *path)
 	if (sl == pp) pp[1] = 0; else if (sl != NULL) *sl = 0;
 	if (kern_statat(td, 0, AT_FDCWD, pp, UIO_SYSSPACE, &psb) != 0)
 		return (2);
-	return ((uint64_t)psb.st_ino);
+	return (darwin_file_id(&psb));
 }
 
 /*
@@ -1441,7 +1474,7 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 		if (ino == 2 && strcmp(cand, "/") == 0) {	/* the id a Mac gives to the parent of the root: no file here has it */
 			vol = 16777225;
 		} else {
-			if (kern_statat(td, 0, AT_FDCWD, cand, UIO_SYSSPACE, &sb) != 0 || (uint64_t)sb.st_ino != ino)
+			if (kern_statat(td, 0, AT_FDCWD, cand, UIO_SYSSPACE, &sb) != 0 || darwin_file_id(&sb) != ino)
 				continue;
 			vol = darwin_from_dev(sb.st_dev);
 			if (vol == 16777225 && da_vol_of_path(cand) >= 3)
@@ -1561,8 +1594,8 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		}
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
 		if (cmn & DA_CMN_OBJTAG)	PUT32(0);
-		if (cmn & DA_CMN_OBJID)		{ PUT32(sb.st_ino); PUT32(sb.st_gen); }
-		if (cmn & (DA_CMN_OBJID | DA_CMN_FILEID))	da_idpath_add(sb.st_ino, path);	/* for fsgetpath */
+		if (cmn & DA_CMN_OBJID)		{ PUT32(darwin_file_id(&sb)); PUT32(sb.st_gen); }
+		if (cmn & (DA_CMN_OBJID | DA_CMN_FILEID))	da_idpath_add(darwin_file_id(&sb), path);	/* for fsgetpath */
 		if (cmn & (DA_CMN_PAROBJID | DA_CMN_PARENTID))	da_idpath_parent(td, path);
 		if (cmn & DA_CMN_PAROBJID)	{ PUT32((uint32_t)da_parent_ino(td, path)); PUT32(0); }		/* the parent: as PARENTID, not looked up */
 		if (cmn & DA_CMN_SCRIPT)	PUT32(0);			/* the text encoding: MacRoman */
@@ -1579,7 +1612,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_GENCOUNT)	PUT32(sb.st_gen);
 		if (cmn & DA_CMN_DOCID)		PUT32(0);
 		if (cmn & DA_CMN_USERACCESS)	PUT32(7);
-		if (cmn & DA_CMN_FILEID)	PUT64(sb.st_ino);
+		if (cmn & DA_CMN_FILEID)	PUT64(darwin_file_id(&sb));
 		if (cmn & DA_CMN_PARENTID)	PUT64(da_parent_ino(td, path));
 		if (cmn & DA_CMN_FULLPATH)	{ pathref = p; p += 8; }
 		if (cmn & DA_CMN_ADDEDTIME)	PUTTS(sb.st_mtim);
