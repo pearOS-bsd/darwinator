@@ -1241,6 +1241,7 @@ struct darwin_attrlist {
 #define	DA_CMN_OBJTYPE		0x00000008
 #define	DA_CMN_OBJTAG		0x00000010
 #define	DA_CMN_OBJID		0x00000020
+#define	DA_CMN_OBJPERMANENTID	0x00000040	/* the id a file reference URL (/.file/id=VOLUME.ID) is made of: the same as OBJID here (a Mac's APFS: the file id) */
 #define	DA_CMN_PAROBJID		0x00000080
 #define	DA_CMN_SCRIPT		0x00000100
 #define	DA_CMN_CRTIME		0x00000200
@@ -1254,7 +1255,7 @@ struct darwin_attrlist {
 #define	DA_CMN_ACCESSMASK	0x00020000
 #define	DA_CMN_FLAGS		0x00040000
 #define	DA_CMN_FILEID		0x02000000
-#define	DA_CMN_SUPPORTED	(DA_CMN_NAME | DA_CMN_DEVID | DA_CMN_FSID | DA_CMN_OBJTYPE | DA_CMN_OBJTAG | DA_CMN_OBJID | DA_CMN_PAROBJID | DA_CMN_SCRIPT | DA_CMN_FNDRINFO | DA_CMN_PARENTID | \
+#define	DA_CMN_SUPPORTED	(DA_CMN_NAME | DA_CMN_DEVID | DA_CMN_FSID | DA_CMN_OBJTYPE | DA_CMN_OBJTAG | DA_CMN_OBJID | DA_CMN_OBJPERMANENTID | DA_CMN_PAROBJID | DA_CMN_SCRIPT | DA_CMN_FNDRINFO | DA_CMN_PARENTID | \
 	DA_CMN_CRTIME | DA_CMN_MODTIME | DA_CMN_CHGTIME | DA_CMN_ACCTIME | DA_CMN_BKUPTIME | DA_CMN_OWNERID | DA_CMN_GRPID | \
 	DA_CMN_ACCESSMASK | DA_CMN_FLAGS | DA_CMN_FILEID)
 #define	DA_CMN_GENCOUNT		0x00080000
@@ -1562,7 +1563,8 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
 		if (cmn & DA_CMN_OBJTAG)	PUT32(0);
 		if (cmn & DA_CMN_OBJID)		{ PUT32(sb.st_ino); PUT32(sb.st_gen); }
-		if (cmn & (DA_CMN_OBJID | DA_CMN_FILEID))	da_idpath_add(sb.st_ino, path);	/* for fsgetpath */
+		if (cmn & DA_CMN_OBJPERMANENTID)	{ PUT32(sb.st_ino); PUT32(sb.st_gen); }
+		if (cmn & (DA_CMN_OBJID | DA_CMN_OBJPERMANENTID | DA_CMN_FILEID))	da_idpath_add(sb.st_ino, path);	/* for fsgetpath */
 		if (cmn & (DA_CMN_PAROBJID | DA_CMN_PARENTID))	da_idpath_parent(td, path);
 		if (cmn & DA_CMN_PAROBJID)	{ PUT32((uint32_t)da_parent_ino(td, path)); PUT32(0); }		/* the parent: as PARENTID, not looked up */
 		if (cmn & DA_CMN_SCRIPT)	PUT32(0);			/* the text encoding: MacRoman */
