@@ -117,8 +117,10 @@ rl_hidden(const char *path, enum uio_seg seg)
 		kp[--l] = '\0';
 	if (kp[0] != '/')
 		return (0);
+	for (l = 0; kp[l] == '/'; l++)		/* "//dev" (CFURL asks that) is "/dev" */
+		;
 	for (i = 0; i < nitems(names); i++)
-		if (strcmp(kp + 1, names[i]) == 0)
+		if (strcmp(kp + l, names[i]) == 0)
 			return (UF_HIDDEN);
 	return (0);
 }
