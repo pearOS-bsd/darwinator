@@ -424,6 +424,10 @@ int cmain(void)
 	  al.cmn = 0x00400000u; r = S(SYS_getattrlist, "/tmp/dsc/a", &al, ab, sizeof(ab), 0, 0);
 	  check("  an attribute that is not supported is EINVAL", r == -22, r);
 	  al.cmn = 1; r = S(SYS_getattrlist, "/tmp/dsc/none", &al, ab, sizeof(ab), 0, 0); check("  a missing file is ENOENT", r == -2, r);
+	  /* ATTR_CMN_OBJPERMANENTID (0x40) is what a file reference URL (/.file/id=VOLUME.ID) is made of; NSFileWrapper's lazy read needs it; it is the OBJID */
+	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } pal = { 5, 0, 0x20 | 0x40, 0, 0, 0, 0 }; static char pb[64];
+	    r = S(SYS_getattrlist, "/tmp/dsc/a", &pal, pb, sizeof(pb), 0, 0);
+	    check("getattrlist ATTR_CMN_OBJPERMANENTID is the OBJID", r == 0 && *(unsigned *)pb == 20 && *(u64 *)(pb + 4) == *(u64 *)(pb + 12) && *(unsigned *)(pb + 4) != 0, r); }
 	  /* fsgetpath of the parent id getattrlist gave: CFURL walks up a path this way when it makes bookmark data */
 	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } pal = { 5, 0, 0x04000000, 0, 0, 0, 0 }; static char pb[64], pp[256]; int fsid[2] = { 0, 0 };
 	    r = S(SYS_getattrlist, "/tmp/dsc/a", &pal, pb, sizeof(pb), 0, 0);
