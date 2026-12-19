@@ -76,9 +76,30 @@ darwin_dev_is_tmpfs(dev_t d)
 /* The file id a Darwin program sees.  File ids are unique per volume on a Mac; every tmpfs mount shows as the data volume here, and each of them numbers its root 2 (and its
  * files from a small number): the ids of two mounts collided (fsgetpath(2) of the home directory gave "/", the open panel's view service built the paths "/Desktop" and
  * "/Documents" and died).  A tmpfs file's id gets the mount's number in bits 24..31 (bit 31 set), also for stat, getattrlist and the id -> path table. */
+static dev_t darwin_root_dev = NODEV;
+static ino_t darwin_root_raw_ino;
+
+/* the root directory of the root file system as FreeBSD numbers it (on the ISO: the offset of its directory record, 270225408), NODEV before it is known */
+static void
+darwin_root_known(void)
+{
+	struct stat rsb;
+
+	if (darwin_root_dev == NODEV && kern_statat(curthread, 0, AT_FDCWD, "/", UIO_SYSSPACE, &rsb) == 0) {
+		darwin_root_raw_ino = rsb.st_ino;
+		darwin_root_dev = rsb.st_dev;
+	}
+}
+
+/* The file id of the root of a volume is 2 on a Mac (stat("/").st_ino == 2, FSRef object id 2, the URL file:///.file/id=<volume>.2/): CarbonCore, FileIDTree and the TNode code of
+ * DesktopServicesPriv know "id 2 = the volume's root node".  The open panel's view service was handed `.file/id=6571367.270225408/` for "/" (the ISO's root record), made a volume
+ * node without a record and died in TNode::GetPermissions.  The raw number is still answered by fsgetpath (darwin_idpath_lookup) for ids handed out before. */
 uint64_t
 darwin_file_id(const struct stat *sb)
 {
+	darwin_root_known();
+	if (darwin_root_dev != NODEV && sb->st_dev == darwin_root_dev && sb->st_ino == darwin_root_raw_ino)
+		return (2);
 	if (darwin_dev_is_tmpfs(sb->st_dev))
 		return (0x80000000u | (((uint32_t)sb->st_dev & 0x7f) << 24) | ((uint32_t)sb->st_ino & 0xffffff));
 	return (sb->st_ino);
@@ -1470,7 +1491,8 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 	int error = ENOENT;
 
 	/* id 2 is the root of a volume; "/" is what a Mac's parent id of the root must give back, whatever its number is here */
-	if (ino == 2 && (fsid == 16777225 || fsid == 16777231) && len >= 2) {
+	darwin_root_known();
+	if ((ino == 2 || (darwin_root_dev != NODEV && ino == darwin_root_raw_ino)) && (fsid == 16777225 || fsid == 16777231) && len >= 2) {	/* the raw number of the root: the id handed out before the root was 2 */
 		strlcpy(buf, "/", len);
 		return (0);
 	}

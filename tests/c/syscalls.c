@@ -433,6 +433,16 @@ int cmain(void)
 	    r = S(SYS_getattrlist, "/tmp/dsc/a", &pal, pb, sizeof(pb), 0, 0);
 	    i64 pl = r == 0 ? S(427, pp, sizeof(pp), fsid, *(u64 *)(pb + 4), 0, 0) : r;
 	    check("fsgetpath of ATTR_CMN_PARENTID is the directory", pl == 9 && seq(pp, "/tmp/dsc"), pl); } }
+
+	/* the root of the volume is file id 2 for stat, getattrlist (FILEID), fsgetpath and the "." entry of getdirentries64, as on a Mac (the open panel's TNode knows the volume root by it) */
+	{ struct dstat64 st; static char pb[64], pp[256], db[2048]; int fsid[2] = { 16777225, 0 };
+	  struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } ral = { 5, 0, 0x02000000, 0, 0, 0, 0 };
+	  r = S(SYS_stat64, "/", &st, 0, 0, 0, 0); check("stat / has st_ino 2", r == 0 && st.st_ino == 2, st.st_ino);
+	  r = S(SYS_getattrlist, "/", &ral, pb, sizeof(pb), 0, 0); check("getattrlist / FILEID is 2", r == 0 && *(u64 *)(pb + 4) == 2, r == 0 ? (i64)*(u64 *)(pb + 4) : r);
+	  r = S(427, pp, sizeof(pp), fsid, 2, 0, 0); check("fsgetpath(volume, 2) is /", r == 2 && seq(pp, "/"), r);
+	  { i64 d = S(SYS_open, "/", 0, 0, 0, 0, 0); i64 base = 0, n = d >= 0 ? S(SYS_getdirentries64, d, db, sizeof(db), &base, 0, 0) : d; u64 dot = 0; i64 o = 0;
+	    while (n > 0 && o < n) { unsigned short rl = *(unsigned short *)(db + o + 16); if (db[o + 21] == '.' && db[o + 22] == 0) dot = *(u64 *)(db + o); if (rl == 0) break; o += rl; }
+	    check("getdirentries64 of / : . is id 2", n > 0 && dot == 2, (i64)dot); if (d >= 0) S(SYS_close, d, 0, 0, 0, 0, 0); } }
 	  /* id 2 is the root of the volume of the fsid, whatever other volume with a root 2 was looked at last (CFURL recursed without end) */
 	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } fal = { 5, 0, 0x04000004, 0, 0, 0, 0 }; static char fb[64], fp[256]; int fsid[2] = { 0, 0 };	/* ATTR_CMN_FSID | ATTR_CMN_PARENTID */
 	    r = S(SYS_getattrlist, "/", &fal, fb, sizeof(fb), 0, 0);
