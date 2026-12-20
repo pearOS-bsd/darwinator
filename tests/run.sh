@@ -110,18 +110,18 @@ else echo "FAIL building csrctl"; fail=1; fi
 
 # /dev/fsevents: the records of the file calls are what a Mac's xnu sends for the same calls (tests/data/fsevents-mac*.txt were made on macOS 26.7.2 with tests/mac/fsevents-dump.c: the
 # freestanding build of the same source must print the same bytes), then the parts of the interface that a list of calls does not show
-if sh tests/build-c.sh $T/fsevents "" tests/c/fsevents.c; then
-	mkdir -p /private/tmp
-	for mode in "" "-x" "-c"; do
-		name="fsevents$mode"
-		case "$mode" in "") golden=tests/data/fsevents-mac.txt ;; -x) golden=tests/data/fsevents-mac-x.txt ;; -c) golden=tests/data/fsevents-mac-c.txt ;; esac
+mkdir -p /private/tmp
+for v in "" -x -c; do
+	name="fsevents$v"; src=tests/c/fsevents$v.c; golden=tests/data/fsevents-mac$v.txt
+	[ -z "$v" ] && golden=tests/data/fsevents-mac.txt
+	if sh tests/build-c.sh $T/fsevents$v "" $src; then
 		rm -rf /private/tmp/fskd
-		$T/fsevents /private/tmp/fskd $mode > $T/fsevents.out 2>&1
+		$T/fsevents$v > $T/fsevents.out 2>&1
 		if diff $T/fsevents.out $golden > $T/fsevents.diff; then echo "ok   $name (records equal to the Mac's)"
 		else echo "FAIL $name: records differ from the Mac's"; head -20 $T/fsevents.diff | sed 's/^/     | /'; fail=1; fi
-	done
-	rm -rf /private/tmp/fskd
-else echo "FAIL building fsevents"; fail=1; fi
+	else echo "FAIL building $name"; fail=1; fi
+done
+rm -rf /private/tmp/fskd
 if sh tests/build-c.sh $T/fsevents-api "" tests/c/fsevents-api.c; then
 	out="$($T/fsevents-api 2>&1)"; st=$?
 	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'

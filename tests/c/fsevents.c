@@ -10,14 +10,15 @@ __asm__(".globl _start\n_start:\n\tmov %rsp, %rdi\n\tandq $-16, %rsp\n\tcall cst
 #else
 __asm__(".globl _start\n_start:\n\tmov x0, sp\n\tand sp, x0, #-16\n\tbl cstart\n");
 #endif
-/* the kernel starts the program with argc, argv on the stack */
+/* The flags are compiled in (fsevents-x.c, fsevents-c.c define FSE_FLAG): the arguments of the process are not looked at, a CI machine and the lab VM did not agree on them. */
+#ifndef FSE_FLAG
+#define FSE_FLAG 0
+#endif
 void cstart(long *sp)
 {
-	int argc = (int)sp[0];
-	char **argv = (char **)(sp + 1);
-	static char *dflt[] = { "fsevents", "/private/tmp/fskd", 0 };
+	static char *args[] = { "fsevents", "/private/tmp/fskd", FSE_FLAG, 0 };
 
-	if (argc < 2 || argc > 16) { argc = 2; argv = dflt; }
-	dsys(SYS_exit, main(argc, argv), 0, 0, 0, 0, 0);
+	(void)sp;
+	dsys(SYS_exit, main(FSE_FLAG ? 3 : 2, args), 0, 0, 0, 0, 0);
 	for (;;) ;
 }
