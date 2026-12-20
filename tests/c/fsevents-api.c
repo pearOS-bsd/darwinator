@@ -178,6 +178,35 @@ int cmain(void)
 	  S(SYS_close, kq, 0, 0, 0, 0, 0); }
 	S(SYS_close, w1, 0, 0, 0, 0, 0);
 
+	/* the other spellings of the calls send the same events: *at forms (AT_FDCWD is -2), mkfifo, link */
+	w1 = clone_with(0, 0, FSE_MAX);
+	{ char d1[64], d2[64], d3[64]; int dir; path(d1, "q1"); path(d2, "q2"); path(d3, "q3");
+	  dir = S(SYS_open, D, 0, 0, 0, 0, 0);
+	  S(132, d1, 0644, 0, 0, 0, 0);							/* mkfifo */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("mkfifo: CREATE_FILE", m == 1u << 0, m);
+	  S(474, "q1", dir, "q2", 0, 0, 0);						/* symlinkat(target, fd, name) */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("symlinkat: CREATE_FILE", m == 1u << 0, m);
+	  S(471, dir, "q1", dir, "q3", 0, 0);						/* linkat */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("linkat: CREATE_FILE", (m & 1) != 0, m);
+	  S(467, dir, "q1", 0600, 0, 0, 0);						/* fchmodat */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("fchmodat: CHOWN", (m & (1u << 8)) != 0, m);
+	  S(465, dir, "q3", dir, "q4", 0, 0);						/* renameat */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("renameat: RENAME", m == 1u << 3, m);
+	  S(472, dir, "q4", 0, 0, 0, 0);							/* unlinkat */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("unlinkat: DELETE", m == 1u << 1, m);
+	  S(475, dir, "q5", 0755, 0, 0, 0);						/* mkdirat */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("mkdirat: CREATE_DIR", m == 1u << 7, m);
+	  S(472, dir, "q5", 0x80, 0, 0, 0);						/* unlinkat AT_REMOVEDIR */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("unlinkat AT_REMOVEDIR: DELETE", m == 1u << 1, m);
+	  f = S(463, dir, "q6", O_CREAT | O_WRONLY, 0644, 0, 0);			/* openat */
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("openat O_CREAT: CREATE_FILE", m == 1u << 0, m);
+	  S(201, f, 5, 0, 0, 0, 0);							/* ftruncate */
+	  S(SYS_close, f, 0, 0, 0, 0, 0);
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("ftruncate + close: STAT_CHANGED, CONTENT_MODIFIED", m == ((1u << 2) | (1u << 4)), m);
+	  S(SYS_unlink, d1, 0, 0, 0, 0, 0); S(SYS_unlink, d2, 0, 0, 0, 0, 0); S(SYS_unlink, d3, 0, 0, 0, 0, 0); path(d1, "q6"); S(SYS_unlink, d1, 0, 0, 0, 0, 0);
+	  S(SYS_close, dir, 0, 0, 0, 0, 0); get(w1, buf, sizeof(buf), 300); }
+	S(SYS_close, w1, 0, 0, 0, 0, 0);
+
 	/* a file that a process wrote and never closed: its end sends FSE_CONTENT_MODIFIED with the pid of that process */
 	w1 = clone_with(0, 0, FSE_MAX);
 	r = S(SYS_fork, 0, 0, 0, 0, 0, 0);
