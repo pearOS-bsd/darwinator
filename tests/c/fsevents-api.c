@@ -35,6 +35,8 @@ static void check(const char *name, int cond, i64 detail)
 #define	SYS_poll	230
 #define	SYS_fstat64	339
 #define	SYS_fsync	95
+#define	SYS_fork	2
+#define	SYS_wait4	7
 #define	ENOTTY		25
 #define	EINVAL		22
 #define	ENOSPC		28
@@ -47,6 +49,8 @@ static void check(const char *name, int cond, i64 detail)
 
 struct clone_args { signed char *list; int nev; int depth; int *fd; };
 struct pollfd { int fd; short events, revents; };
+struct dkev { u64 ident; short filter; unsigned short flags; unsigned fflags; i64 data; u64 udata; };	/* Darwin's struct kevent: 32 bytes */
+struct dtv { i64 sec; int usec; int pad; };
 
 static const char *D = "/private/tmp/fska";
 
@@ -162,6 +166,29 @@ int cmain(void)
 	  S(SYS_chmod, b, 0640, 0, 0, 0, 0);
 	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("device filter cleared: the events come again", (m & (1u << 8)) != 0, m); }
 
+	/* kqueue: EVFILT_READ on the watcher, with the number of waiting events as data */
+	w1 = clone_with(0, 0, FSE_MAX);
+	{ i64 kq = S(362, 0, 0, 0, 0, 0, 0); struct dkev c = { (u64)w1, -1, 0x1, 0, 0, 0x77 }, e[2]; struct dtv t0 = { 0, 0, 0 }, t1 = { 1, 0, 0 };
+	  check("kqueue", kq >= 0, kq);
+	  r = S(363, kq, &c, 1, 0, 0, 0); check("kevent EV_ADD EVFILT_READ on the watcher", r == 0, r);
+	  r = S(363, kq, 0, 0, e, 1, &t0); check("  nothing yet", r == 0, r);
+	  S(SYS_chmod, b, 0600, 0, 0, 0, 0);
+	  r = S(363, kq, 0, 0, e, 1, &t1); check("  readable, with a count", r == 1 && e[0].filter == -1 && e[0].ident == (u64)w1 && e[0].data >= 1 && e[0].udata == 0x77, r);
+	  get(w1, buf, sizeof(buf), 100);
+	  S(SYS_close, kq, 0, 0, 0, 0, 0); }
+	S(SYS_close, w1, 0, 0, 0, 0, 0);
+
+	/* a file that a process wrote and never closed: its end sends FSE_CONTENT_MODIFIED with the pid of that process */
+	w1 = clone_with(0, 0, FSE_MAX);
+	r = S(SYS_fork, 0, 0, 0, 0, 0, 0);
+	if (r == 0) { int g = S(SYS_open, c, O_CREAT | O_WRONLY, 0644, 0, 0, 0); S(SYS_write, g, "x", 1, 0, 0, 0); S(SYS_exit, 0, 0, 0, 0, 0, 0); }
+	{ int st = 0; S(SYS_wait4, r, &st, 0, 0, 0, 0); }
+	n = get(w1, buf, sizeof(buf), 500); m = types(buf, n);
+	check("exit of a process closes its written file: CONTENT_MODIFIED", (m & (1u << 4)) != 0, m);
+	{ int pid_ok = 0, off = 0; while (off + 8 <= n) { int t = *(int *)(buf + off), p = *(int *)(buf + off + 4); if (t == 4 && p == r) pid_ok = 1; off += 8; for (;;) { unsigned short at, l; at = *(unsigned short *)(buf + off); off += 2; if (at == DONE) break; l = *(unsigned short *)(buf + off); off += 2 + l; } }
+	  check("  with the pid of the child", pid_ok, r); }
+	S(SYS_close, w1, 0, 0, 0, 0, 0); S(SYS_unlink, c, 0, 0, 0, 0, 0);
+
 	/* a watcher that does not read: the queue (depth 8) overflows and the next read starts with FSE_EVENTS_DROPPED */
 	S(SYS_close, w1, 0, 0, 0, 0, 0); S(SYS_close, w2, 0, 0, 0, 0, 0);
 	w1 = clone_with(0, 8, FSE_MAX);
@@ -169,12 +196,17 @@ int cmain(void)
 	n = get(w1, buf, sizeof(buf), 300); m = types(buf, n);
 	check("full queue: FSE_EVENTS_DROPPED comes first", n >= 10 && *(int *)buf == 999, n);
 
-	/* at most 8 watchers */
-	{ int ws[10], k, ok = 0;
-	  S(SYS_close, w1, 0, 0, 0, 0, 0);
-	  for (k = 0; k < 10; k++) { ws[k] = clone_with(0, 0, FSE_MAX); if (ws[k] >= 0) ok++; }
-	  check("at most 8 watchers", ok == 8, ok);
-	  for (k = 0; k < 10; k++) if (ws[k] >= 0) S(SYS_close, ws[k], 0, 0, 0, 0, 0); }
+	/* at most 8 watchers at a time (other programs may hold some: the ninth clone, at the latest, is refused with ENOSPC) */
+	{ int ws[10], k, ok = 0, fdz, lasterr = 0; signed char l2[FSE_MAX]; struct clone_args c2; int cf = -1;
+	  for (k = 0; k < FSE_MAX; k++) l2[k] = 1;
+	  for (k = 0; k < 10; k++) {
+		fdz = S(SYS_open, "/dev/fsevents", 0, 0, 0, 0, 0); c2.list = l2; c2.nev = FSE_MAX; c2.depth = 0; c2.fd = &cf;
+		lasterr = (int)S(SYS_ioctl, fdz, CLONE, &c2, 0, 0, 0); S(SYS_close, fdz, 0, 0, 0, 0, 0);
+		if (lasterr < 0) break;
+		ws[ok++] = cf;
+	  }
+	  check("at most 8 watchers: the clone that does not fit gets ENOSPC", ok <= 8 && lasterr == -ENOSPC, ok * 1000 + -lasterr);
+	  for (k = 0; k < ok; k++) S(SYS_close, ws[k], 0, 0, 0, 0, 0); }
 
 	/* a read with too small a buffer */
 	w1 = clone_with(0, 0, FSE_MAX);

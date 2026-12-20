@@ -898,7 +898,7 @@ fse_vp_path(struct vnode *vp, char *out, size_t outlen)
 	char *fullpath, *freepath;
 	int error;
 
-	error = vn_fullpath(vp, &fullpath, &freepath);
+	error = vn_fullpath_global(vp, &fullpath, &freepath);	/* not vn_fullpath: that one reads the process's root directory, which is gone while the process exits (and its files are closed) */
 	if (error == 0) {
 		strlcpy(out, fullpath, outlen);
 		free(freepath, M_TEMP);
