@@ -1563,8 +1563,12 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		file = S_ISDIR(sb.st_mode) ? 0 : (file & DA_FILE_SUPPORTED);
 		al.forkattr = (uap->a[4] & 0x20) ? (al.forkattr & DA_CMNEXT_SUPPORTED) : 0;		/* FSOPT_ATTR_CMN_EXTENDED */
 	}
-	/* attributes of the other kind of object (file attributes of a directory, directory attributes of a file) are not an error on a Mac: they are left out (CarbonCore's FSGetCatalogInfo asks for both kinds of "/" at once and failed with -1401 here) */
-	if (S_ISDIR(sb.st_mode)) { if (file & DA_FILE_SUPPORTED) file = 0; } else if (!(al.dirattr & ~DA_DIR_SUPPORTED)) al.dirattr = 0;
+	/* directory attributes asked of a FILE are not an error on a Mac: they are left out (measured on macOS 26.7.2, tools: getattrlist("/System/Library/Caches/com.apple.IntlDataCache.le", ATTR_CMN_OBJTYPE, dir LINKCOUNT)
+	 * answers 0 with the object type only; CarbonCore's FSGetCatalogInfo asks for both kinds of "/" at once and failed with -1401 here).  The same for file attributes asked of a DIRECTORY is NOT done:
+	 * the Mac answers 0 there too, but HIToolbox's TISFileInterrogator, with that answer for /System, /Library, "Input Methods" (getattrlist cmn 60600aa dir 5 file 1 NOFOLLOW, extended), takes the
+	 * path that scans the input method folders and ignores com.apple.IntlDataCache.le (243 sources, no palette: Edit > Emoji & Symbols finds no Character Palette); with EINVAL, as before 5acba4e,
+	 * it uses the cache (318 sources, as on the Mac).  What the Mac's TIS compares with the cache there is not known (bisect of 2026-12-20: tests/c/syscalls.c, docs INPUT-METHODS.md). */
+	if (!S_ISDIR(sb.st_mode) && !(al.dirattr & ~DA_DIR_SUPPORTED)) al.dirattr = 0;
 	fndreq = (cmn & DA_CMN_RETURNED) && (cmn & DA_CMN_FNDRINFO);	/* (APFS gives no Finder info here: the Mac leaves it out of the set that comes back, but the 32 bytes are there, zero) */
 	if (fndreq) cmn &= ~DA_CMN_FNDRINFO;
 	if ((cmn & ~DA_CMN_SUPPORTED_EXT) || (al.volattr & ~DA_VOL_SUPPORTED) || ((al.dirattr & ~DA_DIR_SUPPORTED) || (al.dirattr && !S_ISDIR(sb.st_mode) && !(cmn & DA_CMN_RETURNED))) || (al.forkattr & ~((uap->a[4] & 0x20) ? DA_CMNEXT_SUPPORTED : 0u)) || (file & ~DA_FILE_SUPPORTED)) {

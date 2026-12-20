@@ -421,8 +421,16 @@ int cmain(void)
 		  const char *nm = ab + 4 + off; unsigned mode = *(unsigned *)(ab + 12 + 4 + 16); u64 fid = *(u64 *)(ab + 12 + 4 + 16 + 4); u64 dl = *(u64 *)(ab + 12 + 4 + 16 + 4 + 8);
 		  check("getattrlist (name, objtype, modtime, mode, fileid, datalength)", seq(nm, "a") && nl == 2 && type == 1 && (mode & 0777) == 0640 && fid != 0 && dl == 5 && total == 56, (i64)dl); }
 	  else check("getattrlist", 0, r);
-	  al.cmn = 0x00400000u; r = S(SYS_getattrlist, "/tmp/dsc/a", &al, ab, sizeof(ab), 0, 0);
-	  check("  an attribute that is not supported is EINVAL", r == -22, r);
+	  { unsigned c = al.cmn, f = al.file; al.cmn = 1; al.file = 0x40000000u; r = S(SYS_getattrlist, "/tmp/dsc/a", &al, ab, sizeof(ab), 0, 0); al.cmn = c; al.file = f;
+	    check("  an attribute that is not supported is EINVAL", r == -22, r); }
+	  /* the other kind of object (bisect 2026-12-20, 5acba4e: HIToolbox's TISFileInterrogator reads com.apple.IntlDataCache.le only while a file attribute asked of a directory is EINVAL): */
+	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } ok = { 5, 0, 0x8, 0, 0x1, 0, 0 }, fk = { 5, 0, 0x8, 0, 0, 0x1, 0 }, rk = { 5, 0, 0x80000008u, 0, 0, 0x1, 0 }; static char ob[64];
+	    r = S(SYS_getattrlist, "/tmp/dsc/a", &ok, ob, sizeof(ob), 0, 0);
+	    check("  a directory attribute asked of a file is left out (as on the Mac), not EINVAL", r == 0 && *(unsigned *)ob == 8 && *(unsigned *)(ob + 4) == 1, r);
+	    r = S(SYS_getattrlist, "/tmp/dsc", &fk, ob, sizeof(ob), 0, 0);
+	    check("  a file attribute asked of a directory is EINVAL (the Mac leaves it out, but TIS then ignores its cache: 243 input sources instead of 318)", r == -22, r);
+	    r = S(SYS_getattrlist, "/tmp/dsc", &rk, ob, sizeof(ob), 0, 0);
+	    check("  with ATTR_CMN_RETURNED a file attribute asked of a directory is left out", r == 0 && *(unsigned *)(ob + 16) == 0, r); }
 	  al.cmn = 1; r = S(SYS_getattrlist, "/tmp/dsc/none", &al, ab, sizeof(ab), 0, 0); check("  a missing file is ENOENT", r == -2, r);
 	  /* ATTR_CMN_OBJPERMANENTID (0x40) is what a file reference URL (/.file/id=VOLUME.ID) is made of; NSFileWrapper's lazy read needs it; it is the OBJID */
 	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } pal = { 5, 0, 0x20 | 0x40, 0, 0, 0, 0 }; static char pb[64];
