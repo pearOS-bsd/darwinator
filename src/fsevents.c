@@ -935,8 +935,13 @@ fse_path(struct thread *td, int dirfd, const char *kpath, bool follow, char *out
 
 	if (kpath[0] == '\0')
 		return (ENOENT);
-	if (follow)
-		return (fse_lookup_path(td, dirfd, kpath, true, out, outlen));
+	if (follow) {
+		struct stat sb;
+
+		/* only a symbolic link is followed to the path of its target; any other name is told as it was given (a file with two names has two paths, and the vnode knows just one) */
+		if (kern_statat(td, AT_SYMLINK_NOFOLLOW, dirfd, kpath, UIO_SYSSPACE, &sb) != 0 || S_ISLNK(sb.st_mode))
+			return (fse_lookup_path(td, dirfd, kpath, true, out, outlen));
+	}
 	tmp = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 	strlcpy(tmp, kpath, MAXPATHLEN);
 	n = strlen(tmp);
@@ -1463,15 +1468,15 @@ fse_wrap(struct thread *td, struct darwin_args *uap)
 		if (is_open) {
 			int fd = (int)td->td_retval[0];
 
-			if (kp1 != NULL) {
+			if (kp1 != NULL && ((oflags & 3) != 0 || (oflags & (DARWIN_O_CREAT | DARWIN_O_TRUNC)) != 0)) {	/* a read only open of an existing file is nothing to tell */
 				bool created = !pre.existed, trunc = (oflags & DARWIN_O_TRUNC) != 0 && pre.existed;	/* xnu drops O_TRUNC for a file it just made */
 				char *np = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 				struct fse_finfo fi;
 				struct stat sb;
 				bool haveinfo = false;
 
-				/* the name the file was opened by: a symbolic link is followed, else the directory of the name and the name (the name cache may not know a new file) */
-				if (fse_lookup_path(td, dfd1, kp1, true, np, MAXPATHLEN) != 0 && fse_path(td, dfd1, kp1, false, np, MAXPATHLEN) != 0)
+				/* the name the file was opened by (the name cache may not know a new file) */
+				if (fse_path(td, dfd1, kp1, true, np, MAXPATHLEN) != 0)
 					np[0] = '\0';
 				fse_track_file(td, fd, trunc, np[0] != '\0' ? np : NULL);
 				if (np[0] != '\0' && (created || trunc) && kern_fstat(td, fd, &sb) == 0) {
