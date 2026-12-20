@@ -1387,6 +1387,17 @@ da_vol_of_path(const char *path)
 	return (strcmp(path, "/") == 0 || strncmp(path, "/System", 7) == 0 || strncmp(path, "/usr", 4) == 0 || strncmp(path, "/bin", 4) == 0 || strncmp(path, "/sbin", 5) == 0 ? 1 : 2);
 }
 
+/* The path as the volume shows it (xnu reports the "no firmlink" path of an event): a file of the data volume is under /System/Volumes/Data, the
+ * system volume ("/", /System, /usr, /bin, /sbin) and the other volumes of the container are not.  With kern.darwinator.two_volumes=0 the root is one
+ * volume and the path stays as it is.  Returns the length of OUT, 0 when PATH is not changed. */
+size_t
+darwin_volume_path(const char *path, char *out, size_t outlen)
+{
+	if (!darwin_two_volumes || da_vol_of_path(path) != 2 || strncmp(path, "/System/Volumes/Data", 20) == 0)
+		return (0);
+	return (snprintf(out, outlen, "/System/Volumes/Data%s", path));
+}
+
 static bool
 da_on_system_volume(const char *path)
 {

@@ -18,6 +18,7 @@
 #include <sys/errno.h>
 
 #include "darwinator.h"
+#include "darwin_fsevents.h"
 #include "iosurface.h"
 
 MALLOC_DEFINE(M_DARWIN, "darwinator", "Mach-O loader and Darwin system call layer");
@@ -183,6 +184,8 @@ darwinator_modevent(module_t mod, int type, void *data)
 		break;
 	case MOD_UNLOAD:
 		if (darwin_in_use())
+			return (EBUSY);
+		if (darwin_fsevents_fini() != 0)
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
