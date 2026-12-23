@@ -766,12 +766,12 @@ darwin_cs_identity(struct thread *td, int pid, char *id, size_t idsz)
 }
 
 /* The XML entitlements as the kernel of the Mac hands them out: AMFI serializes the dictionary again, so the blob is not the file's (measured on the Mac VM, x86_64 program signed by codesign): no newline after
- * the XML declaration and the DOCTYPE, the DTD address with https, no newline at the end.  The dictionary is left as it is (a compact plist stays compact; the order of the keys and white space inside a
+ * the XML declaration and the DOCTYPE, the DTD address with https, no newline at the end, one NUL byte after the text (counted in the length).  The dictionary is left as it is (a compact plist stays compact; the order of the keys and white space inside a
  * pretty printed one are not normalized: the readers parse it).  blob = 8 byte header (magic, length) + text; the result has the new length in its header.  Free with M_TEMP. */
 static void *
 darwin_cs_xml_normalize(const uint8_t *blob, size_t n, size_t *outlen)
 {
-	uint8_t *out = malloc(n + 8, M_TEMP, M_WAITOK);
+	uint8_t *out = malloc(n + 10, M_TEMP, M_WAITOK);
 	size_t i = 8, o = 8;
 
 	memcpy(out, blob, 8);
@@ -789,6 +789,7 @@ darwin_cs_xml_normalize(const uint8_t *blob, size_t n, size_t *outlen)
 	}
 	while (o > 8 && (out[o - 1] == '\n' || out[o - 1] == '\r' || out[o - 1] == ' ' || out[o - 1] == '\t'))
 		o--;
+	out[o++] = 0;				/* the kernel's text ends in a NUL that its length counts (301 bytes where the text is 300) */
 	out[4] = (uint8_t)(o >> 24); out[5] = (uint8_t)(o >> 16); out[6] = (uint8_t)(o >> 8); out[7] = (uint8_t)o;
 	*outlen = o;
 	return (out);
