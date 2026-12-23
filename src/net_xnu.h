@@ -129,6 +129,9 @@ struct nxnu_rt_msghdr2 {		/* 92 */
 #define	NXNU_RTF_IFSCOPE	0x1000000
 #define	NXNU_RTF_GLOBAL		0x40000000
 
+/* net_xnu_sockopt.c */
+int	nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res);
+
 /* net_xnu_ioctl.c */
 int	nxnu_ioctl(struct thread *td, int fd, u_long com, void *uaddr, bool *handled);
 

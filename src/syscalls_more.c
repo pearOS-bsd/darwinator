@@ -765,22 +765,35 @@ darwin_sendto(struct thread *td, struct darwin_args *uap)
 	return (sys_sendto(td, (struct sendto_args *)&a));
 }
 
+/* select(nd, in, ou, ex, timeval *): Darwin's timeval has a 32 bit tv_usec and four bytes of padding after it that are not zero (what a program computes a time-out in): read as FreeBSD's
+ * 64 bit tv_usec the call failed with EINVAL, and Apple's ping (select loop, "n < 0: must be EINTR, continue") spun */
 static int
-darwin_sockopt_name(int level, int name)
+darwin_select(struct thread *td, struct darwin_args *uap)
 {
-	if (level == SOL_SOCKET && name == DARWIN_SO_NOSIGPIPE)
-		return (SO_NOSIGPIPE);
-	if (level == 0)			/* IPPROTO_IP */
-		return (darwin_ipopt_to_bsd(name));
-	return (name);
+	struct { int64_t sec; int32_t usec; int32_t pad; } dtv;
+	struct timeval tv, *tvp = NULL;
+	int error;
+
+	if (uap->a[4] != 0) {
+		if ((error = copyin((void *)uap->a[4], &dtv, sizeof(dtv))) != 0)
+			return (error);
+		tv.tv_sec = dtv.sec;
+		tv.tv_usec = dtv.usec;
+		tvp = &tv;
+	}
+	return (kern_select(td, (int)uap->a[0], (fd_set *)uap->a[1], (fd_set *)uap->a[2], (fd_set *)uap->a[3], tvp, sizeof(long) * 8));
 }
 
 static int
 darwin_setsockopt(struct thread *td, struct darwin_args *uap)
 {
 	struct darwin_args a = *uap;
+	int res;
 
-	a.a[2] = darwin_sockopt_name((int)a.a[1], (int)a.a[2]);
+	if (nxnu_sockopt(td, &a, true, &res) == 0)		/* net_xnu_sockopt.c */
+		return (res);
+	if ((int)a.a[1] == SOL_SOCKET && (int)a.a[2] == DARWIN_SO_NOSIGPIPE)
+		a.a[2] = SO_NOSIGPIPE;
 	return (sys_setsockopt(td, (struct setsockopt_args *)&a));
 }
 
@@ -788,8 +801,12 @@ static int
 darwin_getsockopt(struct thread *td, struct darwin_args *uap)
 {
 	struct darwin_args a = *uap;
+	int res;
 
-	a.a[2] = darwin_sockopt_name((int)a.a[1], (int)a.a[2]);
+	if (nxnu_sockopt(td, &a, false, &res) == 0)
+		return (res);
+	if ((int)a.a[1] == SOL_SOCKET && (int)a.a[2] == DARWIN_SO_NOSIGPIPE)
+		a.a[2] = SO_NOSIGPIPE;
 	return (sys_getsockopt(td, (struct getsockopt_args *)&a));
 }
 
@@ -1179,7 +1196,7 @@ static const struct {
 	E(204, 2, sys_munlock,		AUE_MUNLOCK,		"munlock"),
 	E(48,  3, darwin_sigprocmask,	AUE_SIGPROCMASK,	"sigprocmask"),
 	E(329, 3, darwin_sigprocmask,	AUE_SIGPROCMASK,	"pthread_sigmask"),
-	E(93,  5, sys_select,		AUE_SELECT,		"select"),
+	E(93,  5, darwin_select,	AUE_SELECT,		"select"),
 	E(230, 3, sys_poll,		AUE_POLL,		"poll"),
 	/* sockets */
 	E(97,  3, darwin_socket,	AUE_SOCKET,		"socket"),
@@ -1207,7 +1224,7 @@ static const struct {
 	E(404, 3, sys_accept,		AUE_ACCEPT,		"accept_nocancel"),
 	E(405, 3, darwin_msync,		AUE_MSYNC,		"msync_nocancel"),
 	E(406, 3, darwin_fcntl,		AUE_FCNTL,		"fcntl_nocancel"),
-	E(407, 5, sys_select,		AUE_SELECT,		"select_nocancel"),
+	E(407, 5, darwin_select,	AUE_SELECT,		"select_nocancel"),
 	E(408, 1, sys_fsync,		AUE_FSYNC,		"fsync_nocancel"),
 	E(409, 3, sys_connect,		AUE_CONNECT,		"connect_nocancel"),
 	E(411, 3, sys_readv,		AUE_READV,		"readv_nocancel"),
