@@ -101,9 +101,9 @@ if [ -n "$MACOS" ]; then
 		else echo "$out" | sed 's/^/     | /'; bad "Mac program ($who)"; fi
 	done
 	rm -f /tmp/rootless-test
-	# dyld asks AMFI: a restricted program (protected executable) ignores DYLD_*, any other keeps everything
+	# dyld asks AMFI: a restricted program (protected executable) ignores DYLD_*, any other gets what AMFI answers on the Mac (kern.darwinator.amfi_dyld_flags, default 0x3df)
 	says "dyld: a protected program is restricted (only @-paths)" "amfi 0x1" $M/usr/bin/rootlessdyld
-	says "dyld: an unprotected program keeps its variables" "amfi 0xff" $M/tmp/rootlessdyld
+	says "dyld: an unprotected program keeps its variables" "amfi 0x3df" $M/tmp/rootlessdyld
 fi
 refused "a protected program inside the /usr/local exception (WindowServer)"	sh -c "echo evil >$M/usr/local/sbin/WindowServer"
 allowed "its neighbour in the exception is free"	sh -c "echo new >$M/usr/local/sbin/other"
