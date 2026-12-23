@@ -42,6 +42,10 @@ struct darwin_args {
 #define	DARWIN_MACHDEP_BASE	1024
 #define	DARWIN_MACH_BASE	1088
 extern int darwin_debug;
+/* applekeystore.c: one call of the AppleKeyStore user client (selector, scalars, input struct) -> IOReturn */
+int darwin_aks_call(struct thread *td, uint32_t sel, const uint64_t *sc, uint32_t nsc, const uint8_t *in, uint32_t inlen, uint64_t *osc, uint32_t *nosc, uint8_t *out, uint32_t *outlen);
+bool darwin_entitled(struct thread *td, const char *key);
+bool darwin_has_signature(struct thread *td);
 extern int darwin_necp_trace;
 struct proc;
 void darwin_kq_exit(struct proc *p);
