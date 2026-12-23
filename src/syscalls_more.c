@@ -1050,10 +1050,32 @@ darwin_getaudit_addr(struct thread *td, struct darwin_args *uap)
 	if (uap->a[1] < sizeof(ai))
 		return (EOVERFLOW);
 	memset(ai, 0, sizeof(ai));
-	*(uint32_t *)(ai + 0) = 0xffffffffu;						/* ai_auid: AU_DEFAUDITID */
-	*(uint32_t *)(ai + 36) = 100000 + td->td_ucred->cr_ruid;			/* ai_asid */
+	*(uint32_t *)(ai + 36) = DARWIN_ASID_BASE + td->td_ucred->cr_ruid;		/* ai_asid */
+	*(uint32_t *)(ai + 0) = darwin_auid_of_asid(*(int32_t *)(ai + 36));		/* ai_auid: the user of the session, AU_DEFAUDITID for root's */
 	td->td_retval[0] = 0;
 	return (copyout(ai, (void *)uap->a[0], sizeof(ai)));
+}
+
+/* auditon(cmd, data, length) (350): only A_GETSINFO_ADDR (32), what authd asks for the owner of a session: the auditinfo_addr_t of the session in ai_asid (offset 36), the answer fills ai_auid (the user
+ * of a session of a user; AU_DEFAUDITID for the session of root) and leaves the rest as it is, so the rights of a session owner (is-root, session-owner rules) are the ones of the logged in user and not of root.
+ * Every other command: ENOSYS (there is no audit subsystem). */
+#define	DARWIN_A_GETSINFO_ADDR	32
+static int
+darwin_auditon(struct thread *td __unused, struct darwin_args *uap)
+{
+	uint8_t ai[48];
+	int error;
+
+	if ((int)uap->a[0] != DARWIN_A_GETSINFO_ADDR)
+		return (ENOSYS);
+	if (uap->a[2] < sizeof(ai))
+		return (EOVERFLOW);
+	error = copyin((void *)uap->a[1], ai, sizeof(ai));
+	if (error != 0)
+		return (error);
+	*(uint32_t *)(ai + 0) = darwin_auid_of_asid(*(int32_t *)(ai + 36));
+	td->td_retval[0] = 0;
+	return (copyout(ai, (void *)uap->a[1], sizeof(ai)));
 }
 
 /* audit_session_join(port) (351): the session of the port becomes the one of the process, and the id comes back; there is one session per user here (100000 + uid, the id of getaudit_addr).
@@ -1093,6 +1115,7 @@ static const struct {
 #define	E(num, nargs, fn, ev, name)	{ (num), (nargs), (sy_call_t *)(fn), (ev), (name) }
 	E(499, 4, darwin_work_interval_ctl,	AUE_NULL,		"work_interval_ctl"),
 	E(357, 2, darwin_getaudit_addr,	AUE_NULL,		"getaudit_addr"),
+	E(350, 3, darwin_auditon,		AUE_NULL,		"auditon"),
 	E(351, 1, darwin_audit_session_join,	AUE_NULL,		"audit_session_join"),
 	E(116, 3, darwin_gettimeofday,	AUE_GETTIMEOFDAY,	"gettimeofday"),
 	/* processes and ids */

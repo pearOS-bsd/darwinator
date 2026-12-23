@@ -108,6 +108,13 @@ if sh tests/build-c.sh $T/csrctl "" tests/c/csrctl.c; then
 	[ $st -eq 0 ] && echo "ok   csrctl" || { echo "FAIL csrctl: $st failure(s)"; fail=1; }
 else echo "FAIL building csrctl"; fail=1; fi
 
+# the audit session: owner of a session (getaudit_addr, getauid, auditon A_GETSINFO_ADDR), what Apple's authd asks
+if sh tests/build-c.sh $T/auditsession "" tests/c/auditsession.c; then
+	out="$($T/auditsession 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   auditsession" || { echo "FAIL auditsession: $st failure(s)"; fail=1; }
+else echo "FAIL building auditsession"; fail=1; fi
+
 # /dev/fsevents: the records of the file calls are what a Mac's xnu sends for the same calls (tests/data/fsevents-mac*.txt were made on macOS 26.7.2 with tests/mac/fsevents-dump.c: the
 # freestanding build of the same source must print the same bytes), then the parts of the interface that a list of calls does not show
 mkdir -p /private/tmp

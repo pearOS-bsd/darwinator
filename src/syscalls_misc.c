@@ -265,9 +265,9 @@ darwin_memorystatus_available(struct thread *td, struct darwin_args *uap __unuse
 
 /* getauid(au_id_t *): AU_DEFAUDITID */
 static int
-darwin_getauid(struct thread *td __unused, struct darwin_args *uap)
+darwin_getauid(struct thread *td, struct darwin_args *uap)
 {
-	uint32_t v = 0xffffffffu;
+	uint32_t v = darwin_auid_of_asid(DARWIN_ASID_BASE + (int32_t)td->td_ucred->cr_ruid);
 
 	return (copyout(&v, (void *)uap->a[0], 4));
 }
