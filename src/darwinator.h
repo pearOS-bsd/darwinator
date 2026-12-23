@@ -34,6 +34,12 @@ extern struct sysent darwin_sysent[];
 extern const char *darwin_syscallnames[];
 extern const int darwin_nsyscalls;
 /* the argument registers of a call, as td->td_sa.args holds them: what every function of the table receives */
+/* the audit session of a process: one session for each user (asid 100000 + uid, as getaudit_addr and the audit token say); the owner of a user's session is that user (auid = uid, as in the
+ * ssh or login session of a Mac: auid 501 asid 101064), the session of root (daemons) has no owner (AU_DEFAUDITID) */
+#define	DARWIN_ASID_BASE	100000
+#define	DARWIN_AU_DEFAUDITID	0xffffffffu
+static inline uint32_t darwin_auid_of_asid(int32_t asid) { return (asid > DARWIN_ASID_BASE ? (uint32_t)(asid - DARWIN_ASID_BASE) : DARWIN_AU_DEFAUDITID); }
+
 struct darwin_args {
 	register_t a[8];
 };

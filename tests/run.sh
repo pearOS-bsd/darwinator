@@ -47,6 +47,15 @@ if sh tests/build-c.sh $T/spawn "" tests/c/spawn.c; then
 	[ $st -eq 0 ] && echo "ok   spawn (posix_spawn)" || { echo "FAIL spawn: $st failure(s)"; fail=1; }
 else echo "FAIL building spawn"; fail=1; fi
 
+# bootstrap domains: the bootstrap port is inherited by fork, a second launchd serves a private domain, the tasks below it never reach the system's launchd (needs no launchd running)
+if [ "$(sysctl -n kern.darwinator.bootstrap_system_pid 2>/dev/null)" = 0 ]; then
+	if sh tests/build-c.sh $T/bootdomains "" tests/c/bootdomains.c; then
+		out="$($T/bootdomains 2>&1)"; st=$?
+		echo "$out" | sed 's/^/     | /'
+		[ $st -eq 0 ] && echo "ok   bootdomains (a private launchd domain does not disturb the system's)" || { echo "FAIL bootdomains: $st failure(s)"; fail=1; }
+	else echo "FAIL building bootdomains"; fail=1; fi
+else echo "skip bootdomains (a launchd serves the system's bootstrap port)"; fi
+
 # descriptors over a Unix socket (SCM_RIGHTS) with the control message layout of Darwin
 if sh tests/build-c.sh $T/scmrights "" tests/c/scmrights.c; then
 	out="$($T/scmrights 2>&1)"; st=$?
@@ -68,6 +77,16 @@ if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
 	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
 	[ $st -eq 0 ] && echo "ok   wqkill (SIGKILL of a process with parked workqueue threads)" || { echo "FAIL wqkill: $st failure(s)"; fail=1; }
 else echo "FAIL building wqkill"; fail=1; fi
+
+# a thread request of a workloop that libdispatch updates while a thread of the pool judges the old one is not dropped (the first message of an XPC connection was lost; x86-64 only).
+# kern.darwinator.wq_judge_delay_us widens the window of the race to 300 us for this run
+if sh tests/build-c.sh $T/wqreq "" tests/c/wqreq.c; then
+	sysctl kern.darwinator.wq_judge_delay_us=300 >/dev/null
+	out="$($T/wqreq 2>&1)"; st=$?
+	sysctl kern.darwinator.wq_judge_delay_us=0 >/dev/null
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   wqreq (updated thread requests of workloops are served)" || { echo "FAIL wqreq: $st failure(s)"; fail=1; }
+else echo "FAIL building wqreq"; fail=1; fi
 
 # the kqueues of workloops (kevent_id): one process with more than 1024 of them, the same new workloop used by four threads at once, and the events of the 200th workloop reaching a thread of the pool (x86-64 only)
 if sh tests/build-c.sh $T/kqid "" tests/c/kqid.c; then
@@ -115,6 +134,13 @@ if sh tests/build-c.sh $T/csrctl "" tests/c/csrctl.c; then
 	echo "$out" | sed 's/^/     | /'
 	[ $st -eq 0 ] && echo "ok   csrctl" || { echo "FAIL csrctl: $st failure(s)"; fail=1; }
 else echo "FAIL building csrctl"; fail=1; fi
+
+# the audit session: owner of a session (getaudit_addr, getauid, auditon A_GETSINFO_ADDR), what Apple's authd asks
+if sh tests/build-c.sh $T/auditsession "" tests/c/auditsession.c; then
+	out="$($T/auditsession 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   auditsession" || { echo "FAIL auditsession: $st failure(s)"; fail=1; }
+else echo "FAIL building auditsession"; fail=1; fi
 
 # /dev/fsevents: the records of the file calls are what a Mac's xnu sends for the same calls (tests/data/fsevents-mac*.txt were made on macOS 26.7.2 with tests/mac/fsevents-dump.c: the
 # freestanding build of the same source must print the same bytes), then the parts of the interface that a list of calls does not show
