@@ -559,7 +559,7 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 
 		memset(pol, 0, sizeof(pol));
 		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "AMFI") == 0 && copyin((void *)uap->a[2], &a, sizeof(a)) == 0 && a.out != 0) {
-			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : 0x2ff;	/* restricted by System Integrity Protection: @-paths only; 0x200 = AMFI_DYLD_OUTPUT_ALLOW_LIBSYSTEM_OVERRIDE: dyld 1387 refuses a DYLD_LIBRARY_PATH file for libxpc, libdyld... ("cannot override a protected system dylib") without it, as on a Mac with AMFI relaxed gives it */
+			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : 0xff;	/* restricted by System Integrity Protection: @-paths only */
 
 			(void)copyout(&all, (void *)(uintptr_t)a.out, sizeof(all));
 		}
