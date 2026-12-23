@@ -2,7 +2,7 @@
  * The BSD class, the rest that has a meaning on this system: the old 32 bit inode forms (stat, lstat, fstat, getdirentries), the *_extended calls
  * (ACLs are not kept: the extended security argument is dropped), System V IPC and POSIX shared memory, recvmsg/sendmsg, the calls that are the same
  * on FreeBSD (utimes, pathconf, mlockall ...), the guarded descriptors (the guard is ignored), and the answers for what a Mac has and this system
- * has not: ENOTSUP for the file system features of APFS and HFS+ (clonefile, exchangedata, searchfs, setattrlist ...: programs check for it and go
+ * has not: ENOTSUP for the file system features of APFS and HFS+ (clonefile, exchangedata, searchfs ...: programs check for it and go
  * on without), success for the hints that change nothing (kdebug, iopolicy, process_policy), ENOSYS for the rest (audit, MAC, networking
  * extensions, the nexus and channel kernel networking, coalitions ...).  What is NOT here: posix_spawn, the aio_* calls, sem_open and the other named
  * semaphores, proc_info (and posix_spawn: a child that starts in the kernel needs the fork machinery of FreeBSD; machrun gives programs FreeBSD's posix_spawn).
@@ -1012,20 +1012,17 @@ static const struct {
 	E(381, 3, darwin_mac_syscall,	"__mac_syscall"),
 	/* what APFS and HFS+ have and this system has not: ENOTSUP, the answer that programs check for */
 	E(205, 2, darwin_enotsup,	"undelete"),
-	E(221, 5, darwin_enotsup,	"setattrlist"),
 	E(222, 7, darwin_enotsup,	"getdirentriesattr"),
 	E(223, 3, darwin_enotsup,	"exchangedata"),
 	E(225, 6, darwin_enotsup,	"searchfs"),
 	E(226, 1, darwin_enotsup,	"delete"),
 	E(227, 4, darwin_enotsup,	"copyfile"),
-	E(229, 5, darwin_enotsup,	"fsetattrlist"),
 	E(242, 4, darwin_enotsup,	"fsctl"),
 	E(245, 4, darwin_enotsup,	"ffsctl"),
 	E(462, 4, darwin_enotsup,	"clonefileat"),
 	E(479, 4, darwin_enotsup,	"openbyid_np"),
 	E(517, 4, darwin_enotsup,	"fclonefileat"),
 	E(518, 4, darwin_enotsup,	"fs_snapshot"),
-	E(524, 6, darwin_enotsup,	"setattrlistat"),
 	E(549, 4, darwin_enotsup,	"graftdmg"),
 	E(555, 2, darwin_enotsup,	"ungraftdmg"),
 #undef E
