@@ -793,7 +793,7 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 		void *blob;
 		size_t blen;
 
-		if (darwin_entitlements == 0) {		/* kern.darwinator.entitlements: off by default, no program sees an entitlement (libsecinit would send every app-sandbox program to com.apple.secinitd, which pearOS does not serve) */
+		if (darwin_entitlements == 0) {		/* kern.darwinator.entitlements=0: every program is answered as unsigned (a switch for debugging; the default is 1, as XNU) */
 			error = EINVAL;			/* XNU: a process that is not CS_VALID gets EINVAL (measured on the Mac VM for an unsigned program: csops 7 and 16 return -1 / EINVAL, flags 0).  ENOENT made Security's SecTask report an error for the process's entitlements and AppKit refuse +[NSOpenPanel openPanel] ("Unable to obtain entitlements for process") */
 			break;
 		}
@@ -802,14 +802,6 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 			error = EINVAL;
 		if (error != 0)
 			break;
-		/* mode 2 (the default): a program that carries the app-sandbox entitlement is answered as an unsigned one, because libsecinit would send it to com.apple.secinitd, which pearOS
-		 * does not serve yet (QuickLookUIService aborted on ISO 36).  Every other signed program (daemons, tools, the clients of the keychain daemon secd) has its entitlements, as on a
-		 * Mac: secd decides access groups from them.  The key string is plain text in both forms (XML plist and DER). */
-		if (darwin_entitlements == 2 && memmem(blob, blen, "com.apple.security.app-sandbox", 30) != NULL) {
-			free(blob, M_TEMP);
-			error = EINVAL;
-			break;
-		}
 		if (ubuf == NULL || usize < 8)
 			error = ERANGE;
 		else if (usize < blen) {
