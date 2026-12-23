@@ -18,6 +18,7 @@
 #include <sys/errno.h>
 #include <sys/capsicum.h>
 #include <sys/eventhandler.h>
+#include <sys/sysctl.h>
 #include <sys/event.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
@@ -165,6 +166,7 @@ struct kport {
 	uint64_t	deadline;		/* the uptime of the expiry, in nanoseconds */
 	uint64_t	context;		/* mach_port_set_context: comes back in the trailer of every message received from this port (libxpc keeps the context of a call here and reads it from the trailer) */
 	struct knlist	kl;			/* the kqueue events of Darwin's EVFILT_MACHPORT: the notes of the kqueues that watch this port (or port set) */
+	bool		bglobal;		/* this port is (or was) the bootstrap port of the system domain: a task whose slot holds it dead is moved to the live one of the system (a private domain's dead port stays dead, as on XNU) */
 };
 
 struct kcarry { struct kport *port; int disp; uint32_t nameoff; };	/* a right in a message; nameoff: where its name goes in the data */
@@ -305,7 +307,42 @@ kexc_set(struct ktask *t, struct kmsg *m, const uint8_t *d, lwpid_t tid, bool ta
 }
 /* the bootstrap port of the system: the receive right that the task which acts as launchd sets with task_set_special_port(TASK_BOOTSTRAP_PORT); every task without one gets a send right to it (like the inheritance of the bootstrap port in a Mac).  While nobody serves it, the kernel answers as a launchd without services (KP_BOOTSTRAP). */
 static struct kport *boot_global;
-static pid_t launchd_pid;			/* the process of the launchd: its messages say that the sender is the process 1, which libxpc checks ("bootstrap port must lead to PID 1") */
+/* The bootstrap domains.  On a Mac the bootstrap port of a task is inherited from its parent (fork, exec and posix_spawn keep it), launchd gives every domain (system, user/<uid>,
+ * gui/<uid>, pid/<pid>) its own port and a task moves to another domain by task_set_special_port(TASK_BOOTSTRAP_PORT) (launchctl bsexec / asuser, _vprocmgr_move_subset_to_user).
+ * Here the root launchd of the system (the first task of uid 0 that sets a bootstrap port while no live one is the system's) owns boot_global, which a task with no bootstrap port
+ * of its own (it did not come from a launchd) gets.  Any other task that serves its own bootstrap port (it holds the receive right of what it sets: a second launchd, started by
+ * anyone) is the root of a private tree of domains: the tasks that descend from it inherit that port and never see the system's, and its messages say that the sender is the
+ * process 1 (libxpc checks "bootstrap port must lead to PID 1" on every answer, for the launchd of whichever domain the task has).  domroot is the list of those tasks. */
+#define	DOMROOT_N	32
+static pid_t domroot[DOMROOT_N];
+static bool
+is_domroot(pid_t pid)
+{
+	int i;
+
+	for (i = 0; i < DOMROOT_N; i++)
+		if (domroot[i] == pid)
+			return (true);
+	return (false);
+}
+static int ndomroots, system_launchd_pid;	/* sysctl kern.darwinator.bootstrap_domains: the launchds that serve a bootstrap port; bootstrap_system_pid: the one of the system domain (0: none) */
+SYSCTL_DECL(_kern_darwinator);
+SYSCTL_INT(_kern_darwinator, OID_AUTO, bootstrap_domains, CTLFLAG_RD, &ndomroots, 0, "the tasks that serve a bootstrap port (the system's launchd and the launchds of private domains)");
+SYSCTL_INT(_kern_darwinator, OID_AUTO, bootstrap_system_pid, CTLFLAG_RD, &system_launchd_pid, 0, "the pid of the launchd that owns the bootstrap port of the system (0: none)");
+static void
+domroot_set(pid_t pid, bool on)
+{
+	int i, freei = -1;
+
+	for (i = 0; i < DOMROOT_N; i++) {
+		if (domroot[i] == pid) { if (!on) { domroot[i] = 0; ndomroots--; if (system_launchd_pid == pid) system_launchd_pid = 0; } return; }
+		if (domroot[i] == 0 && freei < 0) freei = i;
+	}
+	if (on && freei >= 0) {
+		domroot[freei] = pid;
+		ndomroots++;
+	}
+}
 static struct sx km_sx;
 static LIST_HEAD(, kport) timers = LIST_HEAD_INITIALIZER(timers);
 static struct mtx timers_mtx;
@@ -1694,7 +1731,7 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 	m->maxcarry = KMSG_MAXCARRY;
 	m->data = malloc(size, M_DARWIN_IPC, M_WAITOK);
 	m->size = size;
-	m->spid = td->td_proc->p_pid == launchd_pid ? 1 : td->td_proc->p_pid;
+	m->spid = is_domroot(td->td_proc->p_pid) ? 1 : td->td_proc->p_pid;
 	m->suid = td->td_ucred->cr_uid; m->sgid = td->td_ucred->cr_gid; m->sasid = 100000 + (int32_t)td->td_ucred->cr_ruid;
 	d = m->data;
 	if (copyin((void *)(uintptr_t)uaddr, d, size) != 0) {
@@ -4186,45 +4223,79 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		}
 		break;
 	case 3409:				/* task_get_special_port(task, which): the reply carries a send right */
-		which = m->size >= 36 ? rd32(d, 32) : 99;
-		if (darwin_debug >= 1) printf("darwinator: %s[%d]: task_get_special_port %d (special %p kind %d, boot_global %p)\n", td->td_proc->p_comm, td->td_proc->p_pid, which, which < 8 ? t->special[which] : NULL, which < 8 && t->special[which] ? t->special[which]->kind : -1, boot_global);
-		if (which == 4 && boot_global != NULL && !boot_global->dead && (t->special[4] == NULL || t->special[4]->kind == KP_BOOTSTRAP || t->special[4]->dead)) {
-			if (t->special[4] != NULL) kp_unref(t->special[4]);
-			t->special[4] = boot_global; boot_global->refs++;
-		}
-		if (which == 4 && t->special[4] == NULL)		/* the bootstrap port: nobody serves it, but libxpc needs one to exist (a real launchd is a program of user space) */
-			t->special[4] = kp_new(KP_BOOTSTRAP);
-		if (which >= 1 && which <= 15 && (which > 7 || t->special[which] == NULL)) {	/* a valid special port that is not set: success, with a null port */
-			if (m->reply.port != NULL && !m->reply.port->dead) {
-				struct kmsg *r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
-				uint8_t *rd = r->data = malloc(40, M_DARWIN_IPC, M_WAITOK | M_ZERO);
-
-				r->size = 40;
-				wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
-				wr32(rd, 4, 40); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
-				rd[28 + 10] = MM_MOVE_SEND; rd[28 + 11] = 0;
-				TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
-				m->reply.port->qn++; kq_post(m->reply.port);
-				mq_wake(m->reply.port);
-			}
-			break;
-		}
-		if (which < 1 || which > 7 || t->special[which] == NULL) { mig_reply(t, m, id, which > 7 || which < 1 ? KERN_INVALID_ARGUMENT : KERN_FAILURE, NULL, NULL, 0, NULL, 0); break; }
-		mig_reply(t, m, id, 0, t->special[which], NULL, 0, NULL, 0);
-		break;
 	case 3410:				/* task_set_special_port(task, which, port): the request carries the right */
-		which = m->size >= 52 ? rd32(d, 48) : 99;
-		if (darwin_debug >= 1) printf("darwinator: %s[%d]: task_set_special_port %d kind %d boot_global %p%s\n", td->td_proc->p_comm, td->td_proc->p_pid, which, m->ncarry ? m->carry[0].port->kind : -1, boot_global, boot_global && boot_global->dead ? " (dead)" : "");
-		if (m->ncarry != 1 || which < 1 || which > 7) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
-		if (which == 4 && m->carry[0].port != NULL && m->carry[0].port->kind == KP_PORT && td->td_ucred->cr_uid == 0 && (boot_global == NULL || boot_global->dead)) {
-			if (boot_global != NULL) kp_unref(boot_global);
-			boot_global = m->carry[0].port; boot_global->refs++;
-			launchd_pid = td->td_proc->p_pid;
-			if (darwin_debug >= 1) printf("darwinator: %s[%d] is now the launchd (bootstrap port)\n", td->td_proc->p_comm, td->td_proc->p_pid);
+		{
+			/* The task is the sender's own, or another one by its task port (task_for_pid: launchctl bsexec reads the bootstrap port of a process and sets it on itself); another
+			 * task's ports are for the same user or root, as XNU's task_for_pid is. */
+			struct ktask *tt = t;
+			bool setp = id == 3410;
+			struct kport *sp;
+
+			which = setp ? (m->size >= 52 ? rd32(d, 48) : 99) : (m->size >= 36 ? rd32(d, 32) : 99);
+			if (dest->kind == KP_TASK && dest->kp != NULL && dest->kp != td->td_proc) {
+				struct proc *pp = pfind(dest->kpid);	/* by pid: the process the port names may be gone (its proc structure with it) */
+				bool ok = false;
+
+				if (pp != NULL) {
+					ok = pp == dest->kp && (td->td_ucred->cr_uid == 0 || td->td_ucred->cr_uid == pp->p_ucred->cr_uid);
+					PROC_UNLOCK(pp);
+				}
+				if (!ok || (tt = kt_task(dest->kp)) == NULL) {
+					mig_reply(t, m, id, ok ? KERN_NO_SPACE : KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
+					break;
+				}
+			}
+			if (!setp) {
+				if (darwin_debug >= 1) printf("darwinator: %s[%d]: task_get_special_port %d (special %p kind %d, boot_global %p)\n", td->td_proc->p_comm, td->td_proc->p_pid, which, which < 8 ? tt->special[which] : NULL, which < 8 && tt->special[which] ? tt->special[which]->kind : -1, boot_global);
+				sp = which < 8 ? tt->special[which] : NULL;
+				/* no bootstrap port of its own (not started by a launchd), a placeholder, or the system's port that died with its launchd: the live launchd of the system.  The port
+				 * of a private domain that died stays: the tasks of that tree have no launchd any more, as on XNU. */
+				if (which == 4 && boot_global != NULL && !boot_global->dead && (sp == NULL || sp->kind == KP_BOOTSTRAP || (sp->dead && sp->bglobal))) {
+					if (sp != NULL) kp_unref(sp);
+					tt->special[4] = boot_global; boot_global->refs++;
+				}
+				if (which == 4 && tt->special[4] == NULL)		/* the bootstrap port: nobody serves it, but libxpc needs one to exist (a real launchd is a program of user space) */
+					tt->special[4] = kp_new(KP_BOOTSTRAP);
+				if (which >= 1 && which <= 15 && (which > 7 || tt->special[which] == NULL)) {	/* a valid special port that is not set: success, with a null port */
+					if (m->reply.port != NULL && !m->reply.port->dead) {
+						struct kmsg *r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+						uint8_t *rd = r->data = malloc(40, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+
+						r->size = 40;
+						wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+						wr32(rd, 4, 40); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+						rd[28 + 10] = MM_MOVE_SEND; rd[28 + 11] = 0;
+						TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
+						m->reply.port->qn++; kq_post(m->reply.port);
+						mq_wake(m->reply.port);
+					}
+					break;
+				}
+				if (which < 1 || which > 7 || tt->special[which] == NULL) { mig_reply(t, m, id, which > 7 || which < 1 ? KERN_INVALID_ARGUMENT : KERN_FAILURE, NULL, NULL, 0, NULL, 0); break; }
+				mig_reply(t, m, id, 0, tt->special[which], NULL, 0, NULL, 0);
+				break;
+			}
+			if (darwin_debug >= 1) printf("darwinator: %s[%d]: task_set_special_port %d kind %d boot_global %p%s\n", td->td_proc->p_comm, td->td_proc->p_pid, which, m->ncarry ? m->carry[0].port->kind : -1, boot_global, boot_global && boot_global->dead ? " (dead)" : "");
+			if (m->ncarry != 1 || which < 1 || which > 7) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
+			if (which == 4 && m->carry[0].port != NULL && m->carry[0].port->kind == KP_PORT) {
+				struct kport *np = m->carry[0].port;
+				int inset;
+				bool serves = tt != t ? false : port_receiver_pid(np, &inset) == td->td_proc->p_pid;	/* the task that sets its own bootstrap port holds the receive right of it: it is a launchd */
+
+				if (td->td_ucred->cr_uid == 0 && (boot_global == NULL || boot_global->dead)) {	/* the first root launchd is the system's */
+					if (boot_global != NULL) kp_unref(boot_global);
+					boot_global = np; np->refs++; np->bglobal = true;
+					serves = true; system_launchd_pid = td->td_proc->p_pid;
+					if (darwin_debug >= 1) printf("darwinator: %s[%d] is now the launchd (bootstrap port)\n", td->td_proc->p_comm, td->td_proc->p_pid);
+				} else if (serves && darwin_debug >= 1)
+					printf("darwinator: %s[%d] is the launchd of a private bootstrap domain\n", td->td_proc->p_comm, td->td_proc->p_pid);
+				if (serves)
+					domroot_set(td->td_proc->p_pid, true);
+			}
+			if (tt->special[which] != NULL) kp_unref(tt->special[which]);
+			tt->special[which] = m->carry[0].port; m->carry[0].port = NULL; m->ncarry = 0;	/* the right moves into the slot */
+			mig_reply(t, m, id, 0, NULL, NULL, 0, NULL, 0);
 		}
-		if (t->special[which] != NULL) kp_unref(t->special[which]);
-		t->special[which] = m->carry[0].port; m->carry[0].port = NULL; m->ncarry = 0;	/* the right moves into the slot */
-		mig_reply(t, m, id, 0, NULL, NULL, 0, NULL, 0);
 		break;
 	case 3213:				/* mach_port_request_notification(task, name, variant, sync, notify): only the dead-name variant (72) is acted on; the reply has no previous port */
 		{
@@ -4374,10 +4445,12 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 	struct ktask *t1, *t2;
 	int i;
 
-	if (p1->p_sysent != &darwin_sysvec)
-		return;
 	sx_xlock(&km_sx);
 	t1 = kt_get(p1, false);
+	/* a parent that is not a Mach-O program (sh, chroot, daemon: what a launchd job is started through) keeps its task: the special ports go on to its children as to those of a
+	 * Mach-O parent, so the bootstrap port of a domain reaches the Mach-O programs that such a shell starts */
+	if (t1 != NULL && t1->special[4] == NULL && p1->p_sysent != &darwin_sysvec)
+		t1 = NULL;
 	if (t1 != NULL && (t2 = kt_task(p2)) != NULL) {
 		/* the child has a new name space, but its memory still holds the names of the parent (libxpc's cached pipe, bootstrap_port ...): on a Mac a stale name is invalid in the child
 		 * (the names carry a generation); here the child's first names would be the same numbers as the parent's, so a message to the stale name went to a new port of the
@@ -4459,6 +4532,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 	}
 
 	sx_xlock(&km_sx);
+	domroot_set(p->p_pid, false);
 	if ((t = kt_get(p, false)) != NULL) {
 		for (i = 0; i < KE_CNT(t); i++)
 			if (KENT(t, i)->used) {
