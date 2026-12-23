@@ -732,7 +732,11 @@ darwin_domain(int d)
 static int
 darwin_socket(struct thread *td, struct darwin_args *uap)
 {
-	int error = kern_socket(td, darwin_domain((int)uap->a[0]), (int)uap->a[1], (int)uap->a[2]);
+	int error;
+
+	if ((int)uap->a[0] == NXNU_AF_SYSTEM)			/* kernel event and control sockets of XNU (net_xnu_kev.c) */
+		return (nxnu_socket_system(td, (int)uap->a[1], (int)uap->a[2]));
+	error = kern_socket(td, darwin_domain((int)uap->a[0]), (int)uap->a[1], (int)uap->a[2]);
 
 	if (error == 0 && (int)uap->a[0] == PF_ROUTE)		/* its read and write talk the messages of XNU (net_xnu_rtsock.c) */
 		nxnu_rt_attach(td, td->td_retval[0]);

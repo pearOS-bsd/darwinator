@@ -44,6 +44,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
+#include "net_xnu.h"
 #include "darwin_abi.h"
 
 /* ---- mknod: dev_t of Darwin is major << 24 | minor (24 bits) ---- */
@@ -1274,7 +1275,11 @@ darwin_getpeername(struct thread *td, struct darwin_args *uap)
 static int
 darwin_recvfrom(struct thread *td, struct darwin_args *uap)
 {
-	int error = sys_recvfrom(td, (struct recvfrom_args *)uap);
+	int error;
+
+	if (nxnu_is_kev(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) */
+		return (nxnu_kev_recv(td, (int)uap->a[0], (void *)uap->a[1], (size_t)uap->a[2]));
+	error = sys_recvfrom(td, (struct recvfrom_args *)uap);
 
 	if (error == 0)
 		darwin_fix_family_out((void *)uap->a[4], (void *)uap->a[5]);

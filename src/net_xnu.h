@@ -141,6 +141,15 @@ int	nxnu_conv_iflist(const char *in, size_t inlen, const char *mc, size_t mclen,
 int	nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, int msgtype, struct nxnu_buf *out);
 size_t	nxnu_sa_out_pub(const struct sockaddr *sa, int rtax, int index, char *dst);
 
+/* net_xnu_kev.c */
+int	nxnu_socket_system(struct thread *td, int type, int proto);
+bool	nxnu_is_kev(struct thread *td, int fd);
+void	nxnu_kev_unregister(void);
+int	nxnu_kev_recv(struct thread *td, int fd, void *buf, size_t len);
+int	nxnu_kev_recvmsg(struct thread *td, int fd, void *umsg);
+/* net_xnu_route.c: the module is unloading */
+void	nxnu_net_fini(void);
+
 /* net_xnu_rtsock.c */
 void	nxnu_rt_attach(struct thread *td, int fd);
 

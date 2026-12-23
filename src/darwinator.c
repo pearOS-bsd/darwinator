@@ -18,6 +18,7 @@
 #include <sys/errno.h>
 
 #include "darwinator.h"
+#include "net_xnu.h"
 #include "darwin_fsevents.h"
 
 extern char darwin_sandbox_sentinel[16];	/* syscalls_more.c */
@@ -192,6 +193,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
+			nxnu_net_fini();
 			darwin_cpu_number_fini();
 			iosurface_dev_fini();
 			darwin_mach_fini();

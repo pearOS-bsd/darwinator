@@ -40,6 +40,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
+#include "net_xnu.h"
 #include "darwin_abi.h"
 
 /* ---- stat, lstat, fstat: the 120 byte structure of the 32 bit inodes ---- */
@@ -846,6 +847,9 @@ darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 	struct mbuf *control = NULL, *m;
 	uint8_t out[DARWIN_CMSG_MAX];
 	int error, room, used = 0;
+
+	if (nxnu_is_kev(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) */
+		return (nxnu_kev_recvmsg(td, (int)uap->a[0], (void *)uap->a[1]));
 
 	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
 		return (error);

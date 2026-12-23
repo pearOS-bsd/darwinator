@@ -34,6 +34,7 @@
 #include <netinet/in.h>
 #include <netinet/in_var.h>
 #include <netinet6/in6_var.h>
+#include <net/if_mib.h>
 
 #include "darwinator.h"
 #include "net_xnu.h"
@@ -612,6 +613,26 @@ nxnu_copyout_sysctl(void *old, void *uoldlenp, const char *data, size_t len)
 	}
 }
 
+/* a fixed-size answer: with no buffer the size, else the bytes (ENOMEM when the buffer is smaller) */
+static int
+nxnu_copyout_sysctl_exact(void *old, void *uoldlenp, const char *data, size_t len)
+{
+	size_t have = 0;
+	int error;
+
+	if (uoldlenp != NULL && (error = copyin(uoldlenp, &have, sizeof(have))) != 0)
+		return (error);
+	if (old == NULL)
+		return (uoldlenp == NULL ? 0 : copyout(&len, uoldlenp, sizeof(len)));
+	if (uoldlenp == NULL)
+		return (EFAULT);
+	if ((error = copyout(data, old, MIN(have, len))) != 0)
+		return (error);
+	have = MIN(have, len);
+	(void)copyout(&have, uoldlenp, sizeof(have));
+	return (have < len ? ENOMEM : 0);
+}
+
 /*
  * sysctl(CTL_NET, PF_ROUTE, 0, family, op, arg).  mib has 6 entries.
  */
@@ -729,12 +750,115 @@ out:
 	return (error);
 }
 
+/* ---- net.link.generic (PF_LINK, NETLINK_GENERIC): netstat -i's per-interface counters ---- */
+
+struct nxnu_ifmibdata {			/* 180 */
+	char		ifmd_name[IFNAMSIZ];
+	uint32_t	ifmd_pcount, ifmd_flags, ifmd_snd_len, ifmd_snd_maxlen, ifmd_snd_drops, ifmd_filler[4];
+	struct nxnu_if_data64 ifmd_data;
+};
+
+#define	NXNU_IFMIB_SYSTEM	1
+#define	NXNU_IFMIB_IFDATA	2
+#define	NXNU_IFMIB_IFALLDATA	3
+#define	NXNU_IFDATA_GENERAL	1
+#define	NXNU_IFDATA_SUPPLEMENTAL 5
+#define	NXNU_SUPP_SIZE		2048	/* more than sizeof(struct ifmibdata_supplemental) of XNU; the extended counters are not kept here: zero */
+
+static int
+nxnu_ifmib_one(struct thread *td, int idx, struct nxnu_ifmibdata *d)
+{
+	int mib[6] = { CTL_NET, PF_LINK, 0, IFMIB_IFDATA, idx, IFDATA_GENERAL };
+	struct ifmibdata b;
+	size_t len = sizeof(b), ret = 0;
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(td));
+	error = kernel_sysctl(td, mib, 6, &b, &len, NULL, 0, &ret, 0);
+	CURVNET_RESTORE();
+	if (error != 0)
+		return (error);
+	memset(d, 0, sizeof(*d));
+	memcpy(d->ifmd_name, b.ifmd_name, IFNAMSIZ);
+	d->ifmd_pcount = b.ifmd_pcount;
+	d->ifmd_flags = b.ifmd_flags & 0xffff;
+	d->ifmd_snd_len = b.ifmd_snd_len;
+	d->ifmd_snd_maxlen = b.ifmd_snd_maxlen;
+	d->ifmd_snd_drops = b.ifmd_snd_drops;
+	nxnu_if_data64(&b.ifmd_data, &d->ifmd_data);
+	return (0);
+}
+
+static int
+nxnu_link_sysctl(struct thread *td, int *mib, u_int namelen, void *old, void *uoldlenp)
+{
+	struct nxnu_ifmibdata d;
+	int error;
+
+	if (namelen >= 5 && mib[3] == NXNU_IFMIB_SYSTEM)
+		return (nxnu_bsd_sysctl(td, mib, namelen, NULL, old, uoldlenp, NULL, 0));
+	if (namelen == 6 && mib[3] == NXNU_IFMIB_IFDATA && mib[5] == NXNU_IFDATA_GENERAL) {
+		if ((error = nxnu_ifmib_one(td, mib[4], &d)) != 0)
+			return (error);
+		return (nxnu_copyout_sysctl_exact(old, uoldlenp, (const char *)&d, sizeof(d)));
+	}
+	if (namelen == 6 && mib[3] == NXNU_IFMIB_IFDATA && mib[5] == NXNU_IFDATA_SUPPLEMENTAL) {
+		char *z;
+		size_t have = 0;
+
+		if (uoldlenp != NULL && (error = copyin(uoldlenp, &have, sizeof(have))) != 0)
+			return (error);
+		if (have > NXNU_SUPP_SIZE)
+			have = NXNU_SUPP_SIZE;
+		if ((error = nxnu_ifmib_one(td, mib[4], &d)) != 0)
+			return (error);			/* ENOENT for an interface that is not there */
+		z = malloc(NXNU_SUPP_SIZE, M_NXNU, M_WAITOK | M_ZERO);
+		error = nxnu_copyout_sysctl_exact(old, uoldlenp, z, old == NULL ? NXNU_SUPP_SIZE : have);
+		free(z, M_NXNU);
+		return (error);
+	}
+	if (namelen == 6 && mib[3] == NXNU_IFMIB_IFALLDATA && mib[5] == NXNU_IFDATA_GENERAL) {
+		struct nxnu_ifmibdata *all;
+		int ifcount = 0, i, n = 0;
+		size_t cl = sizeof(ifcount), ret = 0;
+		int cm[5] = { CTL_NET, PF_LINK, 0, IFMIB_SYSTEM, IFMIB_IFCOUNT };
+
+		CURVNET_SET(TD_TO_VNET(td));
+		error = kernel_sysctl(td, cm, 5, &ifcount, &cl, NULL, 0, &ret, 0);
+		CURVNET_RESTORE();
+		if (error != 0)
+			return (error);
+		all = malloc((ifcount + 32) * sizeof(*all), M_NXNU, M_WAITOK | M_ZERO);
+		for (i = 1; i <= ifcount + 31 && n < ifcount; i++)
+			if (nxnu_ifmib_one(td, i, &all[n]) == 0)
+				n++;
+		error = nxnu_copyout_sysctl_exact(old, uoldlenp, (const char *)all, n * sizeof(*all));
+		free(all, M_NXNU);
+		return (error);
+	}
+	return (ENOENT);
+}
+
 /* names that were turned into numbers (sysctlnametomib): a number of ours is { NXNU_CTL_NET_NAMED, place }; the names are FreeBSD's, they never change */
 #define	NXNU_NAMES_MAX	512
 static char *nxnu_names[NXNU_NAMES_MAX];
 static u_int nxnu_nnames;
 static struct mtx nxnu_names_mtx;
 MTX_SYSINIT(nxnu_names, &nxnu_names_mtx, "darwin net names", MTX_DEF);
+
+void
+nxnu_net_fini(void)
+{
+	u_int i;
+
+	nxnu_kev_unregister();
+	mtx_lock(&nxnu_names_mtx);
+	for (i = 0; i < nxnu_nnames; i++)
+		free(nxnu_names[i], M_NXNU);
+	nxnu_nnames = 0;
+	mtx_unlock(&nxnu_names_mtx);
+}
+
 
 static const struct { const char *name; int op; } nxnu_rt_ops[] = {
 	{ "dump", NXNU_NET_RT_DUMP }, { "flags", NXNU_NET_RT_FLAGS }, { "iflist", NXNU_NET_RT_IFLIST }, { "stat", NXNU_NET_RT_STAT }, { "trash", NXNU_NET_RT_TRASH },
@@ -883,6 +1007,8 @@ nxnu_net_sysctl(struct thread *td, int *mib, u_int namelen, void *old, void *uol
 			return (ENOENT);
 		return (nxnu_route_sysctl(td, mib, old, uoldlenp));
 	}
+	if (namelen >= 4 && mib[1] == PF_LINK && mib[2] == 0)
+		return (nxnu_link_sysctl(td, mib, namelen, old, uoldlenp));
 	for (i = 0; i < namelen; i++)
 		bmib[i] = mib[i];
 	if (namelen >= 2 && bmib[1] == NXNU_AF_INET6)		/* PF_INET6 */

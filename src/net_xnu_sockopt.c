@@ -97,6 +97,10 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 {
 	int level = (int)uap->a[1], name = (int)uap->a[2], mapped = name, how = M_MAP;
 
+	if (level == SOL_SOCKET && nxnu_is_kev(td, (int)uap->a[0])) {	/* a kernel event socket: its buffer sizes and the like are accepted, read as 0 */
+		how = M_IGNORE;
+		goto ignore;
+	}
 	switch (level) {
 	case 0:			/* IPPROTO_IP */
 		how = nxnu_ip_name(name, &mapped);
@@ -133,6 +137,7 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 	default:
 		return (-1);
 	}
+ignore:
 	if (how == M_IGNORE) {
 		if (!set) {			/* reads as 0 */
 			int zero = 0;
