@@ -789,6 +789,11 @@ darwin_getsockopt(struct thread *td, struct darwin_args *uap)
 
 enum { K_STR, K_INT, K_U64, K_HOST, K_BOOTTIME, K_CPU };
 
+/* security.mac.sandbox.sentinel: the per-boot name part that libsystem_sandbox's _amkrtemp() puts in temporary file names ("<path>.sb-1892896f-XXXXXX", observed on macOS 26.7.2:
+ * ".sb-" and eight hex digits).  XNU's Sandbox policy makes it at boot; here darwinator makes it when it is loaded.  Without it _amkrtemp() fails with ENOENT and every
+ * atomic file write that uses it fails, e.g. the file keychain code of Security.framework (AtomicTempFile::create). */
+char darwin_sandbox_sentinel[16] = ".sb-00000000";
+
 static const struct darwin_sysctl {
 	const char	*name;
 	int		mib0, mib1;
@@ -802,6 +807,7 @@ static const struct darwin_sysctl {
 	{ "kern.hostname",	1, 10,	K_HOST, NULL, 0 },
 	{ "kern.argmax",	1, 8,	K_INT, NULL, 1 },
 	{ "kern.osversion",	1, 65,	K_STR, "23G0", 0 },
+	{ "security.mac.sandbox.sentinel",	-1, -1,	K_STR, darwin_sandbox_sentinel, 0 },
 	{ "kern.osproductversion",	-1, -1,	K_STR, "26.7.2", 0 },	/* the macOS release whose frameworks the owner's cache disk carries (SystemVersion.plist of iso/build.sh): Launch Services compares an application's minimum version with it */
 	{ "kern.iossupportversion",	-1, -1,	K_STR, "26.7", 0 },
 	{ "hw.machine",		6, 1,	K_STR, DARWIN_MACHINE, 0 },

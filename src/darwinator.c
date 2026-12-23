@@ -18,6 +18,8 @@
 #include <sys/errno.h>
 
 #include "darwinator.h"
+
+extern char darwin_sandbox_sentinel[16];	/* syscalls_more.c */
 #include "iosurface.h"
 
 MALLOC_DEFINE(M_DARWIN, "darwinator", "Mach-O loader and Darwin system call layer");
@@ -172,6 +174,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 
 	switch (type) {
 	case MOD_LOAD:
+		snprintf(darwin_sandbox_sentinel, sizeof(darwin_sandbox_sentinel), ".sb-%08x", arc4random());
 		darwin_sysvec_init();
 		darwin_mach_init();
 		darwin_cpu_number_init();
