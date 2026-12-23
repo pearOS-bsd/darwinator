@@ -58,6 +58,23 @@
 #include "darwinator.h"
 #include "iosurface.h"
 
+/* the first two arguments of a call (amd64 rdi/rsi/rdx; abort_with_reason's reason and message are in rsi and rdx, x1 and x2 on arm64) */
+#if defined(__amd64__)
+#define	PV_A(f)		((f)->tf_rsi)
+#define	PV_B(f)		((f)->tf_rdx)
+#else
+#define	PV_A(f)		((f)->tf_x[1])
+#define	PV_B(f)		((f)->tf_x[2])
+#endif
+/* user stack pointer / frame pointer of a trap frame (amd64 rsp, rbp; arm64 sp, x29) */
+#if defined(__amd64__)
+#define	TF_SP(f)	((f)->tf_rsp)
+#define	TF_FP(f)	((f)->tf_rbp)
+#else
+#define	TF_SP(f)	((f)->tf_sp)
+#define	TF_FP(f)	((f)->tf_x[29])
+#endif
+
 #define	KERN_SUCCESS		0
 #define	KERN_INVALID_ADDRESS	1
 #define	KERN_NO_SPACE		3
@@ -1303,7 +1320,7 @@ dl_dump(struct thread *td)
 {
 	uint64_t stk[512], v, b, e, hdr[2];
 	uint8_t buf[0x140];
-	uint64_t sp = td->td_frame->tf_rsp;
+	uint64_t sp = TF_SP(td->td_frame);
 	int i, n = 0, k;
 
 	if (copyin((void *)sp, stk, sizeof(stk)) != 0)
@@ -2807,7 +2824,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 					static u_long calls;
 
 					if ((++calls % 200000) == 1) {
-						uint64_t fp = td->td_frame->tf_rbp, ret[6];
+						uint64_t fp = TF_FP(td->td_frame), ret[6];
 						int q;
 
 						for (q = 0; q < 6; q++) {
@@ -4341,11 +4358,16 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 		int wi;
 
 		{ extern void darwin_wq_dump_deliveries(void); darwin_wq_dump_deliveries(); }
+#if defined(__amd64__)
 		printf("darwinator: %s[%d] died of signal %d at %#lx (stack %#lx, rax %#lx, fault address %#lx)\n", p->p_comm, p->p_pid, p->p_xsig, (u_long)tdp->td_frame->tf_rip, (u_long)tdp->td_frame->tf_rsp, (u_long)tdp->td_frame->tf_rax, (u_long)tdp->td_frame->tf_addr);
 		printf("darwinator:   regs rdi %#lx rsi %#lx rdx %#lx rcx %#lx rbx %#lx rbp %#lx r12 %#lx r13 %#lx r14 %#lx r15 %#lx\n", (u_long)tdp->td_frame->tf_rdi, (u_long)tdp->td_frame->tf_rsi, (u_long)tdp->td_frame->tf_rdx, (u_long)tdp->td_frame->tf_rcx, (u_long)tdp->td_frame->tf_rbx, (u_long)tdp->td_frame->tf_rbp, (u_long)tdp->td_frame->tf_r12, (u_long)tdp->td_frame->tf_r13, (u_long)tdp->td_frame->tf_r14, (u_long)tdp->td_frame->tf_r15);
+#else
+		printf("darwinator: %s[%d] died of signal %d at %#lx (stack %#lx, x0 %#lx, fault address %#lx)\n", p->p_comm, p->p_pid, p->p_xsig, (u_long)tdp->td_frame->tf_elr, (u_long)tdp->td_frame->tf_sp, (u_long)tdp->td_frame->tf_x[0], (u_long)tdp->td_frame->tf_far);
+		printf("darwinator:   regs x1 %#lx x2 %#lx x3 %#lx x4 %#lx x29 %#lx x30 %#lx\n", (u_long)tdp->td_frame->tf_x[1], (u_long)tdp->td_frame->tf_x[2], (u_long)tdp->td_frame->tf_x[3], (u_long)tdp->td_frame->tf_x[4], (u_long)tdp->td_frame->tf_x[29], (u_long)tdp->td_frame->tf_lr);
+#endif
 		if (tdp == curthread) {			/* the strings that abort_with_reason / os_crash style callers pass in rsi and rdx (reason, message) */
 			char sb[2][96];
-			uint64_t pv[2] = { tdp->td_frame->tf_rsi, tdp->td_frame->tf_rdx };
+			uint64_t pv[2] = { PV_A(tdp->td_frame), PV_B(tdp->td_frame) };
 			int si;
 
 			for (si = 0; si < 2; si++) {
@@ -4358,7 +4380,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 			printf("darwinator:   rsi '%s' rdx '%s'\n", sb[0], sb[1]);
 		}
 		if (tdp == curthread) {			/* the frames (rbp chain): the return addresses of the callers */
-			uint64_t fp = tdp->td_frame->tf_rbp, pair[2];
+			uint64_t fp = TF_FP(tdp->td_frame), pair[2];
 			int fi;
 
 			for (fi = 0; fi < 24 && fp != 0 && copyin((void *)fp, pair, sizeof(pair)) == 0; fi++) {
@@ -4371,11 +4393,11 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 			uint64_t sw[12];
 			int k;
 
-			if (copyin((void *)tdp->td_frame->tf_rsp, sw, sizeof(sw)) == 0)
+			if (copyin((void *)TF_SP(tdp->td_frame), sw, sizeof(sw)) == 0)
 				for (k = 0; k < 12; k++)
 					printf("darwinator:   [rsp+%d] %#lx\n", k * 8, (u_long)sw[k]);
 		}
-		if (copyin((void *)(uintptr_t)tdp->td_frame->tf_rsp, w, sizeof(w)) == 0)
+		if (copyin((void *)(uintptr_t)TF_SP(tdp->td_frame), w, sizeof(w)) == 0)
 			for (wi = 0; wi < 40; wi++)
 				if (w[wi] >= 0x7ff800000000ULL && w[wi] < 0x7fff00000000ULL)
 					printf("darwinator:   stack[%d] = %#lx\n", wi, (u_long)w[wi]);
