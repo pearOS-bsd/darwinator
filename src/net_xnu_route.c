@@ -247,10 +247,6 @@ nxnu_if_data64(const struct if_data *f, struct nxnu_if_data64 *d)
 
 /* ---- the buffer that grows ---- */
 
-struct nxnu_buf {
-	char	*p;
-	size_t	len, cap;
-};
 
 static int
 nxnu_buf_room(struct nxnu_buf *b, size_t more)
@@ -402,7 +398,7 @@ nxnu_conv_maddrs(const char *mc, size_t mclen, int idx, const char *dl, size_t d
 /*
  * NET_RT_IFLIST (and IFLIST2): FreeBSD's RTM_IFINFO and RTM_NEWADDR messages.  mc: FreeBSD's multicast list (IFMALIST), appended per interface when two is set.
  */
-static int
+int
 nxnu_conv_iflist(const char *in, size_t inlen, const char *mc, size_t mclen, bool two, struct nxnu_buf *out)
 {
 	size_t p = 0;
@@ -504,8 +500,8 @@ nxnu_conv_iflist(const char *in, size_t inlen, const char *mc, size_t mclen, boo
 }
 
 /* NET_RT_DUMP / NET_RT_FLAGS / NET_RT_DUMP2: FreeBSD's RTM_GET messages (one per route) */
-static int
-nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, struct nxnu_buf *out)
+int
+nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, int msgtype, struct nxnu_buf *out)
 {
 	size_t p = 0;
 
@@ -520,7 +516,7 @@ nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, struct
 
 		if (mlen == 0 || p + mlen > inlen)
 			break;
-		if (rtm->rtm_version != RTM_VERSION || rtm->rtm_type != RTM_GET) {
+		if (rtm->rtm_version != RTM_VERSION || (msgtype == 0 && rtm->rtm_type != RTM_GET)) {
 			p += mlen;
 			continue;
 		}
@@ -555,7 +551,7 @@ nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, struct
 		memset(&h, 0, sizeof(h));
 		h.rtm_msglen = total;
 		h.rtm_version = RTM_VERSION;
-		h.rtm_type = two ? NXNU_RTM_GET2 : RTM_GET;
+		h.rtm_type = msgtype != 0 ? rtm->rtm_type : two ? NXNU_RTM_GET2 : RTM_GET;
 		h.rtm_index = rtm->rtm_index;
 		h.rtm_flags = nxnu_route_flags(rtm->rtm_flags, is_default);
 		h.rtm_addrs = newaddrs;
@@ -647,7 +643,7 @@ nxnu_route_sysctl(struct thread *td, int *mib, void *old, void *uoldlenp)
 		out.p = malloc(cap, M_NXNU, M_WAITOK);
 		out.len = 0;
 		out.cap = cap;
-		error = nxnu_conv_dump(td, a, alen, op == NXNU_NET_RT_DUMP2, &out);
+		error = nxnu_conv_dump(td, a, alen, op == NXNU_NET_RT_DUMP2, 0, &out);
 		break;
 	case NXNU_NET_RT_IFLIST:
 	case NXNU_NET_RT_IFLIST2:

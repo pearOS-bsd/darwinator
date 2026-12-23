@@ -12,6 +12,7 @@
 
 struct thread;
 struct darwin_args;
+struct sockaddr;
 
 /* EOPNOTSUPP is 102 on Darwin and 45 (the number of ENOTSUP there) on FreeBSD: a program of macOS compares with 102.  DARWIN_ERRNO_RAW (0x1000, darwin_abi.h) hands a Darwin number over as it is */
 #define	NXNU_EOPNOTSUPP		(0x1000 + 102)
@@ -128,6 +129,20 @@ struct nxnu_rt_msghdr2 {		/* 92 */
 #define	NXNU_RTF_WASCLONED	0x20000
 #define	NXNU_RTF_IFSCOPE	0x1000000
 #define	NXNU_RTF_GLOBAL		0x40000000
+
+/* a buffer that a conversion fills (cap is fixed by the caller) */
+struct nxnu_buf {
+	char	*p;
+	size_t	len, cap;
+};
+
+/* net_xnu_route.c: FreeBSD's routing messages as XNU's */
+int	nxnu_conv_iflist(const char *in, size_t inlen, const char *mc, size_t mclen, bool two, struct nxnu_buf *out);
+int	nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, int msgtype, struct nxnu_buf *out);
+size_t	nxnu_sa_out_pub(const struct sockaddr *sa, int rtax, int index, char *dst);
+
+/* net_xnu_rtsock.c */
+void	nxnu_rt_attach(struct thread *td, int fd);
 
 /* net_xnu_sockopt.c */
 int	nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res);
