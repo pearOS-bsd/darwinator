@@ -1739,6 +1739,12 @@ send_msg(struct thread *td, uint64_t uaddr, uint32_t size, uint32_t option, uint
 		return (KERN_INVALID_ADDRESS);
 	}
 	bits = rd32(d, 0); rdisp = bits & 0xff; ldisp = (bits >> 8) & 0xff;
+	/* The answer of a launchd of a private domain that does not run as root.  libxpc takes the answer from a launchd only when the sender is root and the process 1 (a Mac has no other); a
+	 * launchd that an unprivileged user started has the ids of that user, and every check-in in its tree would fail with EINVAL.  Its replies (the send-once right of a request that came to it,
+	 * so it can speak to nobody that did not speak to it first) are therefore sent as root, as the process 1.  Nothing else of such a task is changed: it stays that user for every other message and call. */
+	if (rdisp == MM_MOVE_SEND_ONCE && is_domroot(td->td_proc->p_pid)) {
+		m->suid = 0; m->sgid = 0;
+	}
 	rname = rd32(d, 8); lname = rd32(d, 12);
 	if (rd32(d, 4) > size) { kmsg_free(m); return (MACH_SEND_INVALID_HEADER); }
 	sx_xlock(&km_sx);
