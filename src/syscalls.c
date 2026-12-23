@@ -141,7 +141,7 @@ darwin_stat_out(struct thread *td, const struct stat *sb, void *ubuf)
 	d.st_ino = darwin_file_id(sb);
 	d.st_uid = sb->st_uid;
 	d.st_gid = sb->st_gid;
-	d.st_rdev = darwin_from_dev(sb->st_rdev);
+	d.st_rdev = S_ISCHR(sb->st_mode) || S_ISBLK(sb->st_mode) ? darwin_from_dev(sb->st_rdev) : 0;	/* 0 for what is not a device (FreeBSD: NODEV) */
 	d.st_atimespec.tv_sec = sb->st_atim.tv_sec;	d.st_atimespec.tv_nsec = sb->st_atim.tv_nsec;
 	d.st_mtimespec.tv_sec = sb->st_mtim.tv_sec;	d.st_mtimespec.tv_nsec = sb->st_mtim.tv_nsec;
 	d.st_ctimespec.tv_sec = sb->st_ctim.tv_sec;	d.st_ctimespec.tv_nsec = sb->st_ctim.tv_nsec;

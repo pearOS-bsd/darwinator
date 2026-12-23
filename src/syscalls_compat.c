@@ -76,7 +76,7 @@ stat32_out(const struct stat *sb, void *ubuf)
 	d.st_nlink = sb->st_nlink > 0xffff ? 0xffff : (uint16_t)sb->st_nlink;
 	d.st_uid = sb->st_uid;
 	d.st_gid = sb->st_gid;
-	d.st_rdev = darwin_from_dev(sb->st_rdev);
+	d.st_rdev = S_ISCHR(sb->st_mode) || S_ISBLK(sb->st_mode) ? darwin_from_dev(sb->st_rdev) : 0;	/* 0 for what is not a device (FreeBSD: NODEV) */
 	d.st_atimespec.tv_sec = sb->st_atim.tv_sec; d.st_atimespec.tv_nsec = sb->st_atim.tv_nsec;
 	d.st_mtimespec.tv_sec = sb->st_mtim.tv_sec; d.st_mtimespec.tv_nsec = sb->st_mtim.tv_nsec;
 	d.st_ctimespec.tv_sec = sb->st_ctim.tv_sec; d.st_ctimespec.tv_nsec = sb->st_ctim.tv_nsec;
@@ -696,6 +696,45 @@ darwin_kdebug_trace(struct thread *td, struct darwin_args *uap)
 	return (0);
 }
 
+/*
+ * utimes and futimes: Darwin's struct timeval has a 32 bit tv_usec followed by 4 bytes of padding that hold anything; read as FreeBSD's 64 bit one it was EINVAL
+ * ("touch", "gzip: couldn't futimens").
+ */
+static int
+darwin_timevals(const void *u, struct timeval *tv)
+{
+	struct { int64_t sec; int32_t usec; int32_t pad; } d[2];
+	int error = copyin(u, d, sizeof(d));
+
+	if (error != 0)
+		return (error);
+	tv[0].tv_sec = (time_t)d[0].sec; tv[0].tv_usec = d[0].usec;
+	tv[1].tv_sec = (time_t)d[1].sec; tv[1].tv_usec = d[1].usec;
+	return (0);
+}
+
+static int
+darwin_utimes(struct thread *td, struct darwin_args *uap)		/* (path, times) */
+{
+	struct timeval tv[2];
+	int error;
+
+	if ((const void *)uap->a[1] != NULL && (error = darwin_timevals((const void *)uap->a[1], tv)) != 0)
+		return (error);
+	return (kern_utimesat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, (const void *)uap->a[1] != NULL ? tv : NULL, UIO_SYSSPACE));
+}
+
+static int
+darwin_futimes(struct thread *td, struct darwin_args *uap)		/* (fd, times) */
+{
+	struct timeval tv[2];
+	int error;
+
+	if ((const void *)uap->a[1] != NULL && (error = darwin_timevals((const void *)uap->a[1], tv)) != 0)
+		return (error);
+	return (kern_futimes(td, (int)uap->a[0], (const void *)uap->a[1] != NULL ? tv : NULL, UIO_SYSSPACE));
+}
+
 static int
 darwin_enotsup(struct thread *td __unused, struct darwin_args *uap __unused)
 {
@@ -920,8 +959,8 @@ static const struct {
 	E(78,  3, sys_mincore,		"mincore"),
 	E(80,  2, sys_setgroups,	"setgroups"),
 	E(122, 2, sys_settimeofday,	"settimeofday"),
-	E(138, 2, sys_utimes,		"utimes"),
-	E(139, 2, sys_futimes,		"futimes"),
+	E(138, 2, darwin_utimes,		"utimes"),
+	E(139, 2, darwin_futimes,		"futimes"),
 	E(140, 2, sys_adjtime,		"adjtime"),
 	E(187, 1, sys_fdatasync,	"fdatasync"),
 	E(191, 2, sys_pathconf,		"pathconf"),
