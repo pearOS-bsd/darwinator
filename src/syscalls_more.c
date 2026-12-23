@@ -45,6 +45,7 @@
 
 #include "darwinator.h"
 #include "darwin_abi.h"
+#include "darwin_fsevents.h"
 
 /* ---- fcntl ---- */
 
@@ -218,19 +219,19 @@ darwin_ioctl(struct thread *td, struct darwin_args *uap)
 	if (darwin_debug >= 1 && (com & 0xffff00) == 0x187300)
 		printf("darwinator: %s[%d]: ioctl %#lx on fd %d\n", td->td_proc->p_comm, td->td_proc->p_pid, com, fd);
 	switch (com) {
-	case 0x80187301: {			/* FSEVENTS_CLONE (/dev/fsevents): {event list, number of events, queue depth, int *fd}: a clone to read the events from; here a pipe whose write end stays open: no event ever comes */
-		struct { uint64_t list; int32_t nev, depth; uint64_t fdp; } fa;
-		int fds[2];
+	case DARWIN_FSEVENTS_CLONE: {		/* FSEVENTS_CLONE (/dev/fsevents): {event list, number of events, queue depth, int *fd}: a clone to read the events from (fsevents.c) */
+		struct file *fp;
+		cap_rights_t rights;
+		bool is_fse;
 
-		if ((error = copyin((void *)uap->a[2], &fa, sizeof(fa))) != 0)
-			return (error);
-		if ((error = kern_pipe(td, fds, 0, NULL, NULL)) != 0)
-			return (error);
-		error = copyout(&fds[0], (void *)(uintptr_t)fa.fdp, sizeof(int));
-		if (darwin_debug >= 1)
-			printf("darwinator: %s[%d]: FSEVENTS_CLONE: fd %d (error %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, fds[0], error);
-		td->td_retval[0] = 0;
-		return (error);
+		/* only the descriptor of /dev/fsevents (a /dev/null here: see darwin_open) takes it */
+		if (getvnode(td, fd, cap_rights_init_one(&rights, CAP_IOCTL), &fp) != 0)
+			return (ENOTTY);
+		is_fse = fp->f_vnode->v_type == VCHR && fp->f_vnode->v_rdev != NULL && strcmp(devtoname(fp->f_vnode->v_rdev), "null") == 0;
+		fdrop(fp, td);
+		if (!is_fse)
+			return (ENOTTY);
+		return (darwin_fsevents_clone(td, (void *)uap->a[2]));
 	}
 	case DARWIN_TIOCPTYGRANT:		/* grantpt(3): devfs already gives the slave to the owner of the master */
 	case DARWIN_TIOCPTYUNLK:		/* unlockpt(3): a FreeBSD slave is never locked */
@@ -443,6 +444,11 @@ darwin_statfs_out_vol(const struct statfs *s, void *ubuf, int vol)
 	strlcpy(d->f_fstypename, s->f_fstypename, sizeof(d->f_fstypename));
 	strlcpy(d->f_mntonname, s->f_mntonname, sizeof(d->f_mntonname));
 	strlcpy(d->f_mntfromname, s->f_mntfromname, sizeof(d->f_mntfromname));
+	if (strcmp(s->f_fstypename, "devfs") == 0) {
+		d->f_fsid[1] = 19;	/* a Mac's fsid of devfs is {x, 0x13}: the second word is the file system type */
+		d->f_type = 19;
+		d->f_flags = 0x04101000;	/* a Mac's devfs: "devfs on /dev (devfs, local, nobrowse)", flags 0x4101000 */
+	}
 	darwin_apfsify(d, vol);
 	if (darwin_debug >= 2)
 		printf("darwinator: %s[%d]: statfs out: %s on %s fsid %d,%d type %s\n", curproc->p_comm, curproc->p_pid, d->f_mntfromname, d->f_mntonname, d->f_fsid[0], d->f_fsid[1], d->f_fstypename);
@@ -789,6 +795,11 @@ darwin_getsockopt(struct thread *td, struct darwin_args *uap)
 
 enum { K_STR, K_INT, K_U64, K_HOST, K_BOOTTIME, K_CPU };
 
+/* security.mac.sandbox.sentinel: the per-boot name part that libsystem_sandbox's _amkrtemp() puts in temporary file names ("<path>.sb-1892896f-XXXXXX", observed on macOS 26.7.2:
+ * ".sb-" and eight hex digits).  XNU's Sandbox policy makes it at boot; here darwinator makes it when it is loaded.  Without it _amkrtemp() fails with ENOENT and every
+ * atomic file write that uses it fails, e.g. the file keychain code of Security.framework (AtomicTempFile::create). */
+char darwin_sandbox_sentinel[16] = ".sb-00000000";
+
 static const struct darwin_sysctl {
 	const char	*name;
 	int		mib0, mib1;
@@ -802,6 +813,7 @@ static const struct darwin_sysctl {
 	{ "kern.hostname",	1, 10,	K_HOST, NULL, 0 },
 	{ "kern.argmax",	1, 8,	K_INT, NULL, 1 },
 	{ "kern.osversion",	1, 65,	K_STR, "23G0", 0 },
+	{ "security.mac.sandbox.sentinel",	-1, -1,	K_STR, darwin_sandbox_sentinel, 0 },
 	{ "kern.osproductversion",	-1, -1,	K_STR, "26.7.2", 0 },	/* the macOS release whose frameworks the owner's cache disk carries (SystemVersion.plist of iso/build.sh): Launch Services compares an application's minimum version with it */
 	{ "kern.iossupportversion",	-1, -1,	K_STR, "26.7", 0 },
 	{ "hw.machine",		6, 1,	K_STR, DARWIN_MACHINE, 0 },
@@ -1202,6 +1214,7 @@ darwin_more_syscalls_init(void)
 	darwin_dyld_syscalls_init();		/* syscalls_dyld.c: replaces the shared_region_check_np of syscalls_posix.c */
 	darwin_proc_syscalls_init();		/* syscalls_proc.c */
 	darwin_ipc_syscalls_init();		/* mach_ipc.c */
+	darwin_fsevents_init();			/* fsevents.c: wraps the calls that change files (last: it wraps whatever the tables above installed) */
 }
 
 /* open_nocancel (398) is the open of syscalls.c: filled by darwin_syscalls_init */

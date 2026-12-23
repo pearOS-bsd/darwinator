@@ -70,7 +70,7 @@ stat32_out(const struct stat *sb, void *ubuf)
 
 	memset(&d, 0, sizeof(d));
 	d.st_dev = darwin_from_dev(sb->st_dev);
-	d.st_ino = (uint32_t)sb->st_ino;
+	d.st_ino = (uint32_t)darwin_file_id(sb);	/* the root is 2 as on a Mac, like stat64 and getattrlist */
 	d.st_mode = sb->st_mode;
 	d.st_nlink = sb->st_nlink > 0xffff ? 0xffff : (uint16_t)sb->st_nlink;
 	d.st_uid = sb->st_uid;

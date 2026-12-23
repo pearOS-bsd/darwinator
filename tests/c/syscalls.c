@@ -421,8 +421,16 @@ int cmain(void)
 		  const char *nm = ab + 4 + off; unsigned mode = *(unsigned *)(ab + 12 + 4 + 16); u64 fid = *(u64 *)(ab + 12 + 4 + 16 + 4); u64 dl = *(u64 *)(ab + 12 + 4 + 16 + 4 + 8);
 		  check("getattrlist (name, objtype, modtime, mode, fileid, datalength)", seq(nm, "a") && nl == 2 && type == 1 && (mode & 0777) == 0640 && fid != 0 && dl == 5 && total == 56, (i64)dl); }
 	  else check("getattrlist", 0, r);
-	  al.cmn = 0x00400000u; r = S(SYS_getattrlist, "/tmp/dsc/a", &al, ab, sizeof(ab), 0, 0);
-	  check("  an attribute that is not supported is EINVAL", r == -22, r);
+	  { unsigned c = al.cmn, f = al.file; al.cmn = 1; al.file = 0x40000000u; r = S(SYS_getattrlist, "/tmp/dsc/a", &al, ab, sizeof(ab), 0, 0); al.cmn = c; al.file = f;
+	    check("  an attribute that is not supported is EINVAL", r == -22, r); }
+	  /* the other kind of object (bisect 2026-12-20, 5acba4e: HIToolbox's TISFileInterrogator reads com.apple.IntlDataCache.le only while a file attribute asked of a directory is EINVAL): */
+	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } ok = { 5, 0, 0x8, 0, 0x1, 0, 0 }, fk = { 5, 0, 0x8, 0, 0, 0x1, 0 }, rk = { 5, 0, 0x80000008u, 0, 0, 0x1, 0 }; static char ob[64];
+	    r = S(SYS_getattrlist, "/tmp/dsc/a", &ok, ob, sizeof(ob), 0, 0);
+	    check("  a directory attribute asked of a file is left out (as on the Mac), not EINVAL", r == 0 && *(unsigned *)ob == 8 && *(unsigned *)(ob + 4) == 1, r);
+	    r = S(SYS_getattrlist, "/tmp/dsc", &fk, ob, sizeof(ob), 0, 0);
+	    check("  a file attribute asked of a directory is EINVAL (the Mac leaves it out, but TIS then ignores its cache: 243 input sources instead of 318)", r == -22, r);
+	    r = S(SYS_getattrlist, "/tmp/dsc", &rk, ob, sizeof(ob), 0, 0);
+	    check("  with ATTR_CMN_RETURNED a file attribute asked of a directory is left out", r == 0 && *(unsigned *)(ob + 16) == 0, r); }
 	  al.cmn = 1; r = S(SYS_getattrlist, "/tmp/dsc/none", &al, ab, sizeof(ab), 0, 0); check("  a missing file is ENOENT", r == -2, r);
 	  /* ATTR_CMN_OBJPERMANENTID (0x40) is what a file reference URL (/.file/id=VOLUME.ID) is made of; NSFileWrapper's lazy read needs it; it is the OBJID */
 	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } pal = { 5, 0, 0x20 | 0x40, 0, 0, 0, 0 }; static char pb[64];
@@ -433,6 +441,16 @@ int cmain(void)
 	    r = S(SYS_getattrlist, "/tmp/dsc/a", &pal, pb, sizeof(pb), 0, 0);
 	    i64 pl = r == 0 ? S(427, pp, sizeof(pp), fsid, *(u64 *)(pb + 4), 0, 0) : r;
 	    check("fsgetpath of ATTR_CMN_PARENTID is the directory", pl == 9 && seq(pp, "/tmp/dsc"), pl); } }
+
+	/* the root of the volume is file id 2 for stat, getattrlist (FILEID), fsgetpath and the "." entry of getdirentries64, as on a Mac (the open panel's TNode knows the volume root by it) */
+	{ struct dstat64 st; static char pb[64], pp[256], db[2048]; int fsid[2] = { 16777225, 0 };
+	  struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } ral = { 5, 0, 0x02000000, 0, 0, 0, 0 };
+	  r = S(SYS_stat64, "/", &st, 0, 0, 0, 0); check("stat / has st_ino 2", r == 0 && st.st_ino == 2, st.st_ino);
+	  r = S(SYS_getattrlist, "/", &ral, pb, sizeof(pb), 0, 0); check("getattrlist / FILEID is 2", r == 0 && *(u64 *)(pb + 4) == 2, r == 0 ? (i64)*(u64 *)(pb + 4) : r);
+	  r = S(427, pp, sizeof(pp), fsid, 2, 0, 0); check("fsgetpath(volume, 2) is /", r == 2 && seq(pp, "/"), r);
+	  { i64 d = S(SYS_open, "/", 0, 0, 0, 0, 0); i64 base = 0, n = d >= 0 ? S(SYS_getdirentries64, d, db, sizeof(db), &base, 0, 0) : d; u64 dot = 0; i64 o = 0;
+	    while (n > 0 && o < n) { unsigned short rl = *(unsigned short *)(db + o + 16); if (db[o + 21] == '.' && db[o + 22] == 0) dot = *(u64 *)(db + o); if (rl == 0) break; o += rl; }
+	    check("getdirentries64 of / : . is id 2", n > 0 && dot == 2, (i64)dot); if (d >= 0) S(SYS_close, d, 0, 0, 0, 0, 0); } }
 	  /* id 2 is the root of the volume of the fsid, whatever other volume with a root 2 was looked at last (CFURL recursed without end) */
 	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } fal = { 5, 0, 0x04000004, 0, 0, 0, 0 }; static char fb[64], fp[256]; int fsid[2] = { 0, 0 };	/* ATTR_CMN_FSID | ATTR_CMN_PARENTID */
 	    r = S(SYS_getattrlist, "/", &fal, fb, sizeof(fb), 0, 0);

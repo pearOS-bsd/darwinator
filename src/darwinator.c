@@ -18,6 +18,9 @@
 #include <sys/errno.h>
 
 #include "darwinator.h"
+#include "darwin_fsevents.h"
+
+extern char darwin_sandbox_sentinel[16];	/* syscalls_more.c */
 #include "iosurface.h"
 
 MALLOC_DEFINE(M_DARWIN, "darwinator", "Mach-O loader and Darwin system call layer");
@@ -30,8 +33,8 @@ SYSCTL_INT(_kern_darwinator, OID_AUTO, debug, CTLFLAG_RWTUN, &darwin_debug, 0, "
 int darwin_stop;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, stop, CTLFLAG_RWTUN, &darwin_stop, 0, "debugging: a Mach-O program stops (SIGSTOP) before its first instruction, so that a debugger can attach");
 int darwin_dyld;
-int darwin_entitlements;
-SYSCTL_INT(_kern_darwinator, OID_AUTO, entitlements, CTLFLAG_RWTUN, &darwin_entitlements, 0, "1: csops reports the code signature of the executable as XNU does for an ad-hoc signed program: the entitlements (ops 7 XML, 16 DER; none in the signature: success with nothing copied), status flags (0), the whole signature (10), identity (11), team id (14), validation category (17); 0 (the default): the answers of an unsigned program (EINVAL).  A program that finds com.apple.security.app-sandbox in its entitlements asks com.apple.secinitd for its sandbox and aborts when nobody serves it (QuickLookUIService on ISO 36), so keep 0 until pearOS has a secinitd");
+int darwin_entitlements = 1;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, entitlements, CTLFLAG_RWTUN, &darwin_entitlements, 0, "1 (the default): csops reports the code signature of the executable as XNU does for an ad-hoc signed program: the entitlements (ops 7 XML, 16 DER; none in the signature: success with nothing copied), status flags (0), the whole signature (10), identity (11), team id (14), validation category (17); 0: every program is answered as an unsigned one (EINVAL), for debugging.  A program with com.apple.security.app-sandbox needs com.apple.secinitd (libsecinit)");
 extern int darwin_fast_sleep_ms;
 extern int darwin_realtime;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, realtime, CTLFLAG_RWTUN, &darwin_realtime, 0, "1: a thread that asks for THREAD_TIME_CONSTRAINT_POLICY runs in the real-time class");
@@ -172,6 +175,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 
 	switch (type) {
 	case MOD_LOAD:
+		snprintf(darwin_sandbox_sentinel, sizeof(darwin_sandbox_sentinel), ".sb-%08x", arc4random());
 		darwin_sysvec_init();
 		darwin_mach_init();
 		darwin_cpu_number_init();
@@ -183,6 +187,8 @@ darwinator_modevent(module_t mod, int type, void *data)
 		break;
 	case MOD_UNLOAD:
 		if (darwin_in_use())
+			return (EBUSY);
+		if (darwin_fsevents_fini() != 0)
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {

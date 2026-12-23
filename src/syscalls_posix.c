@@ -671,6 +671,34 @@ out:
 	return (error);
 }
 
+/* Whether the program of the calling process has the entitlement KEY set to true in its code signature (what IOTaskHasEntitlement answers in xnu).  Read from the signature of the
+ * executable whatever kern.darwinator.entitlements says (that switch only governs what csops shows to the process).  /dev/fsevents asks it for the watcher entitlements. */
+int
+darwin_has_entitlement(struct thread *td, const char *key)
+{
+	void *blob;
+	size_t blen, klen = strlen(key);
+	char *needle, *p, *end;
+	int found = 0;
+
+	if (darwin_cs_entitlements(td, 0, 5, &blob, &blen) != 0)
+		return (0);
+	needle = malloc(klen + 16, M_TEMP, M_WAITOK);
+	snprintf(needle, klen + 16, "<key>%s</key>", key);
+	end = (char *)blob + blen;
+	p = (char *)blob + 8;
+	while (p < end && (p = strnstr(p, needle, end - p)) != NULL) {
+		p += strlen(needle);
+		while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+			p++;
+		found = end - p >= 7 && strncmp(p, "<true/>", 7) == 0;
+		break;
+	}
+	free(needle, M_TEMP);
+	free(blob, M_TEMP);
+	return (found);
+}
+
 /* The signing identifier of a program (CS_OPS_IDENTITY): the identifier of the CodeDirectory in the code signature of its executable.  A program of pearOS has no signature (the build
  * does not sign: nothing here checks one), but the programs that ask for it compare it with the bundle identifier: IMKLaunchAgentEndpointRegistry -setIMKXPCEndpoint:forBundleIdentifier:
  * invalidates the connection of an input method whose SecTaskCopySigningIdentifier differs from its bundle identifier (found with dtrace: csops op 11 of the agent for AinuIM, answered
@@ -892,7 +920,7 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 		void *blob;
 		size_t blen;
 
-		if (darwin_entitlements == 0) {		/* kern.darwinator.entitlements: off by default, no program sees an entitlement (libsecinit would send every app-sandbox program to com.apple.secinitd, which pearOS does not serve) */
+		if (darwin_entitlements == 0) {		/* kern.darwinator.entitlements=0: every program is answered as unsigned (a switch for debugging; the default is 1, as XNU) */
 			error = EINVAL;			/* XNU: a process that is not CS_VALID gets EINVAL (measured on the Mac VM for an unsigned program: csops 7 and 16 return -1 / EINVAL, flags 0).  ENOENT made Security's SecTask report an error for the process's entitlements and AppKit refuse +[NSOpenPanel openPanel] ("Unable to obtain entitlements for process") */
 			break;
 		}

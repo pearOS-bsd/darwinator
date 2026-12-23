@@ -1,0 +1,102 @@
+get_current_id: ok
+settle
+read of 100 bytes: -1 errno 22
+open O_CREAT a
+  CREATE_FILE pid=self path[40]=/System/Volumes/Data$D/a dev1(4) ino1(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+write a (before close)
+close a (after write)
+  CONTENT_MODIFIED pid=self path[40]=/System/Volumes/Data$D/a dev1(4) ino1(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+open+close a read only
+chmod a 0600
+  CHOWN pid=self path[40]=/System/Volumes/Data$D/a dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+chmod a 0600 again (coalesced?)
+  CHOWN pid=self path[40]=/System/Volumes/Data$D/a dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+chown a
+  CHOWN pid=self path[40]=/System/Volumes/Data$D/a dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+rename a b (b new)
+  RENAME pid=self path[40]=/System/Volumes/Data$D/a dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) path[40]=/System/Volumes/Data$D/b time>0(8) bytes=154
+create c
+  CREATE_FILE pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino2(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+rename b c (c exists)
+  RENAME pid=self path[40]=/System/Volumes/Data$D/b dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) path[40]=/System/Volumes/Data$D/c dev1(4) ino2(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=198
+mkdir d
+  CREATE_DIR pid=self path[40]=/System/Volumes/Data$D/d dev1(4) ino3(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+symlink d/s
+  CREATE_FILE pid=self path[42]=/System/Volumes/Data$D/d/s dev1(4) ino4(8) mode=0120755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=112
+setxattr c
+  XATTR_MODIFIED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+removexattr c
+  XATTR_REMOVED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+truncate c 0
+  STAT_CHANGED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+utimes c
+  STAT_CHANGED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+open O_TRUNC c + close
+  STAT_CHANGED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+  CONTENT_MODIFIED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+ftruncate c
+  STAT_CHANGED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+fchmod c
+  CHOWN pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100640(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+futimes c
+  STAT_CHANGED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100640(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+pwrite + close c
+  CONTENT_MODIFIED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100640(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+chflags c 0
+  STAT_CHANGED pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100640(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+mkdir e e/f
+  CREATE_DIR pid=self path[40]=/System/Volumes/Data$D/e dev1(4) ino5(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+  CREATE_DIR pid=self path[42]=/System/Volumes/Data$D/e/f dev1(4) ino6(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=112
+rename dir e g
+  RENAME pid=self path[40]=/System/Volumes/Data$D/e dev1(4) ino5(8) mode=040755(4) uid=0(4) gid/docid=0(4) path[40]=/System/Volumes/Data$D/g time>0(8) bytes=154
+unlink d/s (symlink)
+  DELETE pid=self path[42]=/System/Volumes/Data$D/d/s dev1(4) ino4(8) mode=0120755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=112
+unlink c
+  DELETE pid=self path[40]=/System/Volumes/Data$D/c dev1(4) ino1(8) mode=0100640(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+rmdir g/f g
+  DELETE pid=self path[42]=/System/Volumes/Data$D/g/f dev1(4) ino6(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=112
+  DELETE pid=self path[40]=/System/Volumes/Data$D/g dev1(4) ino5(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+rmdir d
+  DELETE pid=self path[40]=/System/Volumes/Data$D/d dev1(4) ino3(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+create x O_EXCL
+  CREATE_FILE pid=self path[40]=/System/Volumes/Data$D/x dev1(4) ino7(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+open O_CREAT x existing
+unlink x
+  DELETE pid=self path[40]=/System/Volumes/Data$D/x dev1(4) ino7(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+create z
+  CREATE_FILE pid=self path[40]=/System/Volumes/Data$D/z dev1(4) ino8(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+utimes z x3 in a row (one event)
+  STAT_CHANGED pid=self path[40]=/System/Volumes/Data$D/z dev1(4) ino8(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+chmod z x2 in a row (two events)
+  CHOWN pid=self path[40]=/System/Volumes/Data$D/z dev1(4) ino8(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+  CHOWN pid=self path[40]=/System/Volumes/Data$D/z dev1(4) ino8(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+mkdir real, symlink lnk
+  CREATE_DIR pid=self path[43]=/System/Volumes/Data$D/real dev1(4) ino9(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=113
+  CREATE_FILE pid=self path[42]=/System/Volumes/Data$D/lnk dev1(4) ino10(8) mode=0120755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=112
+open lnk/f O_CREAT|O_TRUNC (path through a link)
+  CREATE_FILE pid=self path[45]=/System/Volumes/Data$D/real/f dev1(4) ino11(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=115
+chmod lnk (through the link: the directory real)
+  CHOWN pid=self path[43]=/System/Volumes/Data$D/real dev1(4) ino9(8) mode=040700(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=113
+rename lnk/f real/f2
+  RENAME pid=self path[45]=/System/Volumes/Data$D/real/f dev1(4) ino11(8) mode=0100644(4) uid=0(4) gid/docid=0(4) path[46]=/System/Volumes/Data$D/real/f2 time>0(8) bytes=165
+unlink lnk/f2, lnk, rmdir real, unlink z
+  DELETE pid=self path[46]=/System/Volumes/Data$D/real/f2 dev1(4) ino11(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=116
+  DELETE pid=self path[42]=/System/Volumes/Data$D/lnk dev1(4) ino10(8) mode=0120755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=112
+  DELETE pid=self path[43]=/System/Volumes/Data$D/real dev1(4) ino9(8) mode=040700(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=113
+  DELETE pid=self path[40]=/System/Volumes/Data$D/z dev1(4) ino8(8) mode=0100600(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=110
+create h1, mkdir hd
+  CREATE_FILE pid=self path[41]=/System/Volumes/Data$D/h1 dev1(4) ino12(8) mode=0100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=111
+  CREATE_DIR pid=self path[41]=/System/Volumes/Data$D/hd dev1(4) ino13(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=111
+link h1 hd/h2
+  CREATE_FILE pid=self path[44]=/System/Volumes/Data$D/hd/h2 dev1(4) ino14(8) mode=020000100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=114
+  STAT_CHANGED pid=self path[38]=/System/Volumes/Data$D dev1(4) ino15(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=108
+setxattr h1 (has two names)
+  XATTR_MODIFIED pid=self path[41]=/System/Volumes/Data$D/h1 dev1(4) ino14(8) mode=020000100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=111
+  XATTR_MODIFIED pid=self path[41]=/System/Volumes/Data$D/h1 dev1(4) ino14(8) mode=020000100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=111
+  XATTR_MODIFIED pid=self path[44]=/System/Volumes/Data$D/hd/h2 dev1(4) ino14(8) mode=020000100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=114
+unlink hd/h2
+  DELETE pid=self path[44]=/System/Volumes/Data$D/hd/h2 dev1(4) ino14(8) mode=020000100644(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=114
+unlink h1, rmdir hd
+  DELETE pid=self path[41]=/System/Volumes/Data$D/h1 time>0(8) bytes=67
+  DELETE pid=self path[41]=/System/Volumes/Data$D/hd dev1(4) ino13(8) mode=040755(4) uid=0(4) gid/docid=0(4) time>0(8) bytes=111
+done

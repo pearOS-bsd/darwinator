@@ -76,10 +76,31 @@ darwin_dev_is_tmpfs(dev_t d)
 /* The file id a Darwin program sees.  File ids are unique per volume on a Mac; every tmpfs mount shows as the data volume here, and each of them numbers its root 2 (and its
  * files from a small number): the ids of two mounts collided (fsgetpath(2) of the home directory gave "/", the open panel's view service built the paths "/Desktop" and
  * "/Documents" and died).  A tmpfs file's id gets the mount's number in bits 24..31 (bit 31 set), also for stat, getattrlist and the id -> path table. */
+static dev_t darwin_root_dev = NODEV;
+static ino_t darwin_root_raw_ino;
+
+/* the root directory of the root file system as FreeBSD numbers it (on the ISO: the offset of its directory record, 270225408), NODEV before it is known */
+static void
+darwin_root_known(void)
+{
+	struct stat rsb;
+
+	if (darwin_root_dev == NODEV && kern_statat(curthread, 0, AT_FDCWD, "/", UIO_SYSSPACE, &rsb) == 0) {
+		darwin_root_raw_ino = rsb.st_ino;
+		darwin_root_dev = rsb.st_dev;
+	}
+}
+
+/* The file id of the root of a volume is 2 on a Mac (stat("/").st_ino == 2, FSRef object id 2, the URL file:///.file/id=<volume>.2/): CarbonCore, FileIDTree and the TNode code of
+ * DesktopServicesPriv know "id 2 = the volume's root node".  The open panel's view service was handed `.file/id=6571367.270225408/` for "/" (the ISO's root record), made a volume
+ * node without a record and died in TNode::GetPermissions.  The raw number is still answered by fsgetpath (darwin_idpath_lookup) for ids handed out before. */
 uint64_t
 darwin_file_id(const struct stat *sb)
 {
-	if (darwin_dev_is_tmpfs(sb->st_dev))
+	darwin_root_known();
+	if (darwin_root_dev != NODEV && sb->st_dev == darwin_root_dev && sb->st_ino == darwin_root_raw_ino)
+		return (2);
+	if (darwin_dev_is_tmpfs(sb->st_dev) || (sb->st_ino == 2 && darwin_root_dev != NODEV && sb->st_dev != darwin_root_dev))	/* the root of another mount (devfs /dev, procfs ...) numbers itself 2 too: that is the id of the volume's root, the open panel's node for /dev ('.file/id=<volume>.2/dev/') had no volume */
 		return (0x80000000u | (((uint32_t)sb->st_dev & 0x7f) << 24) | ((uint32_t)sb->st_ino & 0xffffff));
 	return (sb->st_ino);
 }
@@ -1375,6 +1396,12 @@ da_is_root(const char *path)		/* "/", "/..", "/./.." ...: the root */
 	return (1);
 }
 
+static bool
+da_is_devpath(const char *path)		/* /dev and below: devfs, a volume of its own on a Mac (type 19, fsid of its own), not part of the data volume */
+{
+	return (strncmp(path, "/dev", 4) == 0 && (path[4] == 0 || path[4] == '/'));
+}
+
 static int
 da_vol_of_path(const char *path)
 {
@@ -1385,6 +1412,17 @@ da_vol_of_path(const char *path)
 	if (strncmp(path, "/System/Volumes/Update", 22) == 0) return (5);
 	if (strncmp(path, "/System/Volumes/Data", 20) == 0) return (2);
 	return (strcmp(path, "/") == 0 || strncmp(path, "/System", 7) == 0 || strncmp(path, "/usr", 4) == 0 || strncmp(path, "/bin", 4) == 0 || strncmp(path, "/sbin", 5) == 0 ? 1 : 2);
+}
+
+/* The path as the volume shows it (xnu reports the "no firmlink" path of an event): a file of the data volume is under /System/Volumes/Data, the
+ * system volume ("/", /System, /usr, /bin, /sbin) and the other volumes of the container are not.  With kern.darwinator.two_volumes=0 the root is one
+ * volume and the path stays as it is.  Returns the length of OUT, 0 when PATH is not changed. */
+size_t
+darwin_volume_path(const char *path, char *out, size_t outlen)
+{
+	if (!darwin_two_volumes || da_vol_of_path(path) != 2 || strncmp(path, "/System/Volumes/Data", 20) == 0)
+		return (0);
+	return (snprintf(out, outlen, "/System/Volumes/Data%s", path));
 }
 
 static bool
@@ -1470,7 +1508,8 @@ darwin_idpath_lookup(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, 
 	int error = ENOENT;
 
 	/* id 2 is the root of a volume; "/" is what a Mac's parent id of the root must give back, whatever its number is here */
-	if (ino == 2 && (fsid == 16777225 || fsid == 16777231) && len >= 2) {
+	darwin_root_known();
+	if ((ino == 2 || (darwin_root_dev != NODEV && ino == darwin_root_raw_ino)) && (fsid == 16777225 || fsid == 16777231) && len >= 2) {	/* the raw number of the root: the id handed out before the root was 2 */
 		strlcpy(buf, "/", len);
 		return (0);
 	}
@@ -1563,8 +1602,12 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		file = S_ISDIR(sb.st_mode) ? 0 : (file & DA_FILE_SUPPORTED);
 		al.forkattr = (uap->a[4] & 0x20) ? (al.forkattr & DA_CMNEXT_SUPPORTED) : 0;		/* FSOPT_ATTR_CMN_EXTENDED */
 	}
-	/* attributes of the other kind of object (file attributes of a directory, directory attributes of a file) are not an error on a Mac: they are left out (CarbonCore's FSGetCatalogInfo asks for both kinds of "/" at once and failed with -1401 here) */
-	if (S_ISDIR(sb.st_mode)) { if (file & DA_FILE_SUPPORTED) file = 0; } else if (!(al.dirattr & ~DA_DIR_SUPPORTED)) al.dirattr = 0;
+	/* directory attributes asked of a FILE are not an error on a Mac: they are left out (measured on macOS 26.7.2, tools: getattrlist("/System/Library/Caches/com.apple.IntlDataCache.le", ATTR_CMN_OBJTYPE, dir LINKCOUNT)
+	 * answers 0 with the object type only; CarbonCore's FSGetCatalogInfo asks for both kinds of "/" at once and failed with -1401 here).  The same for file attributes asked of a DIRECTORY is NOT done:
+	 * the Mac answers 0 there too, but HIToolbox's TISFileInterrogator, with that answer for /System, /Library, "Input Methods" (getattrlist cmn 60600aa dir 5 file 1 NOFOLLOW, extended), takes the
+	 * path that scans the input method folders and ignores com.apple.IntlDataCache.le (243 sources, no palette: Edit > Emoji & Symbols finds no Character Palette); with EINVAL, as before 5acba4e,
+	 * it uses the cache (318 sources, as on the Mac).  What the Mac's TIS compares with the cache there is not known (bisect of 2026-12-20: tests/c/syscalls.c, docs INPUT-METHODS.md). */
+	if (!S_ISDIR(sb.st_mode) && !(al.dirattr & ~DA_DIR_SUPPORTED)) al.dirattr = 0;
 	fndreq = (cmn & DA_CMN_RETURNED) && (cmn & DA_CMN_FNDRINFO);	/* (APFS gives no Finder info here: the Mac leaves it out of the set that comes back, but the 32 bytes are there, zero) */
 	if (fndreq) cmn &= ~DA_CMN_FNDRINFO;
 	if ((cmn & ~DA_CMN_SUPPORTED_EXT) || (al.volattr & ~DA_VOL_SUPPORTED) || ((al.dirattr & ~DA_DIR_SUPPORTED) || (al.dirattr && !S_ISDIR(sb.st_mode) && !(cmn & DA_CMN_RETURNED))) || (al.forkattr & ~((uap->a[4] & 0x20) ? DA_CMNEXT_SUPPORTED : 0u)) || (file & ~DA_FILE_SUPPORTED)) {
@@ -1607,6 +1650,12 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_DEVID)		PUT32(darwin_from_dev(sb.st_dev) == 16777225 && da_vol_of_path(path) >= 3 ? da_fsid[da_vol_of_path(path)] : darwin_from_dev(sb.st_dev));
 		if (cmn & DA_CMN_FSID) {		/* the fsid of the volume as statfs says it (the pair must be the same, CarbonCore keys its volumes by it) */
 			if (darwin_from_dev(sb.st_dev) == 16777225) { PUT32(da_vol_of_path(path) >= 3 ? da_fsid[da_vol_of_path(path)] : 16777225); PUT32(26); }	/* a Mac says the data volume (or Preboot) for the files of the system volume too; only statfs says 16777231 */
+			else if (da_is_devpath(path)) {		/* devfs: the fsid statfs / getfsstat say and its type 19 (a Mac: {a1573aa4, 0x13}) */
+				struct statfs *dsf = malloc(sizeof(*dsf), M_DARWIN, M_WAITOK);
+
+				PUT32(kern_statfs(td, "/dev", UIO_SYSSPACE, dsf) == 0 ? (uint32_t)dsf->f_fsid.val[0] : (uint32_t)darwin_from_dev(sb.st_dev)); PUT32(19);
+				free(dsf, M_DARWIN);
+			}
 			else { PUT32(darwin_from_dev(sb.st_dev)); PUT32(0); }
 		}
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
@@ -1658,7 +1707,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			if (al.volattr & DA_VOL_MAXOBJCOUNT)	PUT32(0xffffffff);
 			if (al.volattr & DA_VOL_MOUNTPOINT)	{ mpref = p; p += 8; }
 			if (al.volattr & DA_VOL_NAME)		{ nmref = p; p += 8; }
-			if (al.volattr & DA_VOL_MOUNTFLAGS)	PUT32(da_vols[vi].flags);
+			if (al.volattr & DA_VOL_MOUNTFLAGS)	PUT32(strncmp(path, "/dev", 4) == 0 && (path[4] == 0 || path[4] == '/') ? 0x04101000 : da_vols[vi].flags);	/* devfs: local, nobrowse as on a Mac */
 			if (al.volattr & DA_VOL_MOUNTEDDEVICE)	{ mdref = p; p += 8; }
 			if (al.volattr & DA_VOL_ENCODINGSUSED)	PUT64(0x1);
 			if (al.volattr & DA_VOL_CAPABILITIES) {		/* vol_capabilities_attr_t of the APFS volumes of a Mac (taken from one): capabilities[4], valid[4] */
@@ -1695,7 +1744,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (file & DA_FILE_DATAALLOCSIZE) PUT64(sb.st_blocks * 512);
 		if (al.forkattr & 0x4)		{ relref = p; p += 8; }			/* RELPATH, NOFIRMLINKPATH: attrrefs (the strings follow the fixed part) */
 		if (al.forkattr & 0x8)		PUT64(sb.st_size);			/* PRIVATESIZE */
-		if (al.forkattr & 0x10)		PUT64(sb.st_ino);			/* LINKID */
+		if (al.forkattr & 0x10)		PUT64(darwin_file_id(&sb));	/* LINKID: CarbonCore's FSGetCatalogInfo takes the node id from it (a hard link's own id is not kept): the root is 2 as in FILEID */
 		if (al.forkattr & 0x20)		{ nfref = p; p += 8; }
 		if (al.forkattr & 0x40)		PUT32(da_fsid[da_vol_of_path(path)]);	/* REALDEVID: the device of the volume that really holds the file (the system volume for /usr, the data volume for /Users) */
 		if (al.forkattr & 0x80)		{ PUT32(da_fsid[da_vol_of_path(path)]); PUT32(26); }	/* REALFSID */
@@ -1736,8 +1785,14 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 				strlcpy(nbuf, path, sizeof(nbuf));
 			} else {
 				strlcpy(rbuf, path, sizeof(rbuf));
-				if (pvi == 2) { strlcpy(nbuf, "/System/Volumes/Data", sizeof(nbuf)); if (strcmp(path, "/") != 0) strlcat(nbuf, path, sizeof(nbuf)); }
+				if (pvi == 2 && !da_is_devpath(path)) { strlcpy(nbuf, "/System/Volumes/Data", sizeof(nbuf)); if (strcmp(path, "/") != 0) strlcat(nbuf, path, sizeof(nbuf)); }
 				else strlcpy(nbuf, path, sizeof(nbuf));
+			}
+			{	/* a path with a trailing slash ("/dev/", as Foundation asks): a Mac answers without it */
+				size_t rl2 = strlen(rbuf), nl2 = strlen(nbuf);
+
+				while (rl2 > 1 && rbuf[rl2 - 1] == '/') rbuf[--rl2] = '\0';
+				while (nl2 > 1 && nbuf[nl2 - 1] == '/') nbuf[--nl2] = '\0';
 			}
 			if (relref != NULL) {
 				int32_t off = (int32_t)(p - relref);
