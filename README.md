@@ -112,6 +112,36 @@ The user-space daemons that run on top of this module (`launchd`, `notifyd`, `ws
 ## Where the rest went
 `dyld` (machrun, the cache and framework tools, notes on the real dyld) · `macdeps` (takes Apple's files from your own Mac; scripts and lists only) · `IOKit` (user-space IOKit: hid-stub) · `tests` (real Mac applications on pearOS) · `d` (the daemons and the stack scripts) · `QuartzCore/tools/ca` (the CA stream tools) · `AppKit/tools` (nib tools).  This repository keeps the kernel module (`src/`; `src/iosurface.c` is the IOSurfaceRoot user client: create, lookup, the memory as POSIX shared memory, the fast traps lock/unlock (with the seed), release, and the use counts 0/1 in a state page shared by every client of a surface), its tests (`tests/c`, `tests/macho-toolchain`, `tests/run.sh`, `tests/mac`: built on a Mac, e.g. `usecount.c`) and `tools/mkmacho.py`, `tools/elf2macho.py`, `tools/vm-test.sh`.
 
+## dyld policy (AMFI) and csops
+
+**dyld's question to AMFI.**  dyld 1387 asks the kernel what a process may do: `__mac_syscall("AMFI", 90, {u64 input, u64 *output})` (`amfi_check_dyld_policy_self`; input bit 1 = dyld thinks the
+process is restricted, bit 2 = FairPlay).  The answer is a bit set (disassembly of dyld 1387.2, `ProcessConfig::Security::getAMFI` and the constructor):
+`0x1` @-paths, `0x2` `DYLD_*_PATH`, `0x4` custom shared cache, `0x8` fallback paths, `0x10` `DYLD_PRINT_*`, `0x20` a failed `DYLD_INSERT_LIBRARIES` library is no error, `0x40` interposing,
+`0x80` `LC_DYLD_ENVIRONMENT`, `0x100` pseudo dylibs (`_dyld_pseudodylib_*`), `0x200` `AMFI_DYLD_OUTPUT_ALLOW_LIBSYSTEM_OVERRIDE`.  `0x200` is read in one place (`Loader::getLoader`): when a file
+that would replace a dylib of the shared cache exists (`DYLD_LIBRARY_PATH` or the install path) and the path is one of the four of `ProcessConfig::DyldCache::isProtectedLibSystemPath`
+(`/usr/lib/libSystem.B.dylib`, `/usr/lib/system/libsystem_secinit.dylib`, `libsystem_sandbox.dylib`, `libxpc.dylib`) dyld refuses it ("cannot override a protected system dylib") unless `0x200` is set.
+Every other dylib of a cache like ours (including libdispatch) can be replaced whatever the answer is.
+
+**What the Mac says** (macOS 26.7.2 VM, SIP off, `amfi_get_out_of_my_way=1`; `tests/mac/amfiprobe.c`): `0x3df` for input 0 and 4 (every bit but `0x20`), `0x340` for input 2 and 6 (restricted:
+only interposing, pseudo dylibs and the libSystem override).  The same for an unsigned program, an ad-hoc signed one, hardened runtime, `get-task-allow` and a `__RESTRICT` segment: with AMFI out
+of the way the program does not matter, the input does.  (SIP on, developer mode off: not measured, the VM has SIP off.)
+
+**What darwinator does.**  `kern.darwinator.amfi_dyld_flags` (default `0x3df`, a loader tunable) is the answer for a process that System Integrity Protection (`rootless/`) does not restrict;
+a restricted one gets `0x1` (@-paths only, as a platform binary with SIP on; not measured).  With `0x200` in the default `DYLD_LIBRARY_PATH` can put another libxpc in place of the cache's, which
+is how the libxpc of `pearOS-bsd/libxpc` runs on pearOS (the programs of `pearOS-bsd/d` take it from the environment of their launchd).  The earlier answer was `0xff`.  An earlier try with `0x200`
+made every program die in `libSystem_initializer` with dyld's bad-root marker `0xbad4007` (dyld writes it into the uses of a symbol that is missing from a root that replaces a cache dylib); it was
+not reproduced on a fresh load of the same module (see the commit message), the marker needs a root that lacks the symbol, and that is independent of `0x200` for libdispatch.
+
+**csops.**  With `kern.darwinator.entitlements=0` (the default) `csops` answers as XNU does for an unsigned program: status 0, `EINVAL` for ops 7 (entitlements XML), 16 (DER), 10 (signature blob),
+14 (team id), 17 (validation category) and 11 (identity: but a program in an `.app` gets its `CFBundleIdentifier`, see `darwin_cs_identity`).  With `=1` the answers come from the code signature
+of the executable (`LC_CODE_SIGNATURE`; the x86_64 slice of a universal file), measured against ad-hoc signed programs on the Mac VM and printed the same by `tests/mac/csops-lab.sh`:
+status `0x26000001` (+`0x4a00` with entitlements, +`4` with `get-task-allow`, +`0x10000` with `-o runtime`), op 7 the XML as the kernel re-serializes it (no newline after the declaration and the
+DOCTYPE, https DTD address, no trailing newline), op 16 the DER blob, a signature without entitlements: success and nothing copied, op 10 the whole SuperBlob, op 11 and 14 an 8 byte header
+(**magic 0**, length big endian) and the string (identifier from the CodeDirectory; team id only when the CodeDirectory has one: `ENOENT` for ad-hoc), op 17 the uint32 1.  A too small buffer gets the
+header and `ERANGE`.  Why `=0` stays the default: a program that finds `com.apple.security.app-sandbox` in its entitlements asks `com.apple.secinitd` for its sandbox and aborts when nobody
+serves it.  What needs `=1`: libxpc's peer requirements (`xpc_peer_requirement_create_entitlement_*`, `xpc_connection_set_peer_*requirement`) read the peer's entitlements with
+`csops(CS_OPS_ENTITLEMENTS_BLOB)` (`xpc_copy_entitlements_data_for_token`); with `=0` every entitlement requirement is unmet.
+
 ## System Integrity Protection
 
 `rootless/` holds `mac_rootless`, a `mac(9)` policy that does what System Integrity Protection does on macOS
