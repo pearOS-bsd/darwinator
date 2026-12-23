@@ -263,9 +263,16 @@ darwin_ioctl(struct thread *td, struct darwin_args *uap)
 		termios_from_darwin(&dt, &t);
 		fcom = com == DARWIN_TIOCSETA ? TIOCSETA : com == DARWIN_TIOCSETAW ? TIOCSETAW : TIOCSETAF;
 		return (kern_ioctl(td, fd, fcom, (caddr_t)&t));
-	default:
-		/* the request numbers are built the same way on both systems (IOC_IN/OUT, size, group, number) */
+	default: {
+		bool handled;
+
+		/* the interface requests ('i') carry the size of XNU's structures: net_xnu_ioctl.c */
+		error = nxnu_ioctl(td, fd, com, (void *)uap->a[2], &handled);
+		if (handled)
+			return (error);
+		/* the other request numbers are built the same way on both systems (IOC_IN/OUT, size, group, number) */
 		return (sys_ioctl(td, (struct ioctl_args *)uap));
+	}
 	}
 }
 

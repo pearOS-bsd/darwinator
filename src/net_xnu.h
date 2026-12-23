@@ -13,6 +13,9 @@
 struct thread;
 struct darwin_args;
 
+/* EOPNOTSUPP is 102 on Darwin and 45 (the number of ENOTSUP there) on FreeBSD: a program of macOS compares with 102.  DARWIN_ERRNO_RAW (0x1000, darwin_abi.h) hands a Darwin number over as it is */
+#define	NXNU_EOPNOTSUPP		(0x1000 + 102)
+
 #define	NXNU_AF_INET6		30
 #define	NXNU_AF_SYSTEM		32
 #define	NXNU_CTL_NET_NAMED	111		/* the first level of the number that nxnu_sysctl_name2oid gives a name of net.* (the table in syscalls_more.c uses 110) */
@@ -125,6 +128,9 @@ struct nxnu_rt_msghdr2 {		/* 92 */
 #define	NXNU_RTF_WASCLONED	0x20000
 #define	NXNU_RTF_IFSCOPE	0x1000000
 #define	NXNU_RTF_GLOBAL		0x40000000
+
+/* net_xnu_ioctl.c */
+int	nxnu_ioctl(struct thread *td, int fd, u_long com, void *uaddr, bool *handled);
 
 /* net_xnu_route.c */
 int	nxnu_net_sysctl(struct thread *td, int *mib, u_int namelen, void *old, void *uoldlenp, void *new, size_t newlen);
