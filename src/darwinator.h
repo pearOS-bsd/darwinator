@@ -30,6 +30,8 @@ struct sysentvec;
 struct sysent;
 
 extern struct sysentvec darwin_sysvec;
+/* darwinator.c: fills darwin_sysvec and the comm page once, at the first exec of a Mach-O file */
+int darwin_runtime_init(void);
 extern struct sysent darwin_sysent[];
 extern const char *darwin_syscallnames[];
 extern const int darwin_nsyscalls;

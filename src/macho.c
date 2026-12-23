@@ -427,6 +427,9 @@ macho_imgact(struct image_params *imgp)
 	magic = *(const uint32_t *)imgp->image_header;
 	if (magic != MH_MAGIC_64 && be32toh(magic) != FAT_MAGIC)
 		return (-1);			/* not ours */
+	error = darwin_runtime_init();
+	if (error != 0)
+		return (error);
 
 	mi = macho_alloc(imgp, sizeof(*mi));
 	buf = NULL;

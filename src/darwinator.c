@@ -124,15 +124,22 @@ static const struct execsw macho_execsw = {
 /*
  * The system call vector of a Darwin process is the one of a native process (the same registers, the same
  * stack, the same signal trampoline page) with the table, the argument fetching and the names replaced.
- * It is copied from init at load time because the native vector is not exported on every architecture.
+ * It is copied from init because the native vector is not exported on every architecture.
+ *
+ * NOT at load time: when the boot loader preloads the module (darwinator_load="YES"), its load event runs in
+ * the middle of the boot.  init has not run /sbin/init yet (its p_sysent is null_sysvec, whose function
+ * pointers are NULL: the first exec of a Mach-O file jumped to address 0), the other CPUs are not started
+ * and the clock is not the final one.  So everything that needs a running system is done once, before the
+ * first Mach-O file is executed: by then init has certainly run, whoever execs descends from it.
  */
-static void
-darwin_sysvec_init(void)
-{
-	struct sysentvec *native = initproc->p_sysent;
+static struct sx darwin_runtime_sx;
+SX_SYSINIT(darwin_runtime, &darwin_runtime_sx, "darwin runtime init");
+static u_int darwin_runtime_ready;
 
+static void
+darwin_sysvec_init(struct sysentvec *native)
+{
 	darwin_sysvec = *native;
-	darwin_syscalls_init();
 	darwin_sysvec.sv_name = "Darwin Mach-O";
 	darwin_sysvec.sv_size = darwin_nsyscalls;
 	darwin_sysvec.sv_table = darwin_sysent;
@@ -148,8 +155,33 @@ darwin_sysvec_init(void)
 	darwin_sysvec.sv_setregs = darwin_setregs;
 	darwin_sigframe_init(&darwin_sysvec);
 	darwin_stack_init(&darwin_sysvec);
-	darwin_commpage_init();
 	darwin_sysvec.sv_coredump = NULL;	/* a core file written with the ELF layout would be wrong */
+}
+
+/* called by the image activator for every Mach-O file, before it uses darwin_sysvec */
+int
+darwin_runtime_init(void)
+{
+	struct sysentvec *native;
+	int error = 0;
+
+	if (atomic_load_acq_int(&darwin_runtime_ready) != 0)
+		return (0);
+	sx_xlock(&darwin_runtime_sx);
+	if (darwin_runtime_ready == 0) {
+		native = initproc->p_sysent;
+		if (native->sv_table == NULL) {	/* a Mach-O file as the very first program: there is no native vector yet */
+			printf("darwinator: init has no system call vector yet, Mach-O files cannot run\n");
+			error = ENOEXEC;
+		} else {
+			darwin_sysvec_init(native);
+			darwin_commpage_init();		/* the clock and the number of CPUs */
+			darwin_cpu_number_init();	/* every CPU, also those started after a preload */
+			atomic_store_rel_int(&darwin_runtime_ready, 1);
+		}
+	}
+	sx_xunlock(&darwin_runtime_sx);
+	return (error);
 }
 
 static bool
@@ -177,15 +209,14 @@ darwinator_modevent(module_t mod, int type, void *data)
 	switch (type) {
 	case MOD_LOAD:
 		snprintf(darwin_sandbox_sentinel, sizeof(darwin_sandbox_sentinel), ".sb-%08x", arc4random());
-		darwin_sysvec_init();
+		darwin_syscalls_init();		/* the table; the vector is made at the first exec (darwin_runtime_init) */
 		darwin_mach_init();
-		darwin_cpu_number_init();
 		iosurface_dev_init();
 		error = exec_register(&macho_execsw);
 		if (error == 0) {
 			nxnu_names_init();		/* en0, en1 ... (net_xnu_names.c) */
 			printf("darwinator: Mach-O executables enabled (%s)\n",
-			    darwin_sysvec.sv_name);
+			    "Darwin Mach-O");
 		}
 		break;
 	case MOD_UNLOAD:
