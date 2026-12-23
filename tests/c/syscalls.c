@@ -476,6 +476,11 @@ int cmain(void)
 	  check("unlinkat of the files", S(SYS_unlinkat, dirfd, "atr", 0, 0, 0, 0) == 0 && S(SYS_unlinkat, dirfd, "atl", 0, 0, 0, 0) == 0 && S(SYS_unlinkat, dirfd, "at1", 0, 0, 0, 0) == 0 && S(SYS_unlinkat, -2, "/tmp/dsc/at2", 0, 0, 0, 0) == 0, 0);
 	  S(SYS_close, dirfd, 0, 0, 0, 0, 0); }
 
+	/* fsgetpath of numbers that are no file of the volume (a free inode, an id of another volume) answers at once: on a UFS root this once spun in the kernel */
+	{ int other[2] = { 0x0100007f, 0 }, root[2] = { 16777225, 0 }; char fp[64];
+	  r = S(427, fp, sizeof(fp), other, 123456, 0, 0); check("fsgetpath of another volume's id fails", r < 0, r);
+	  r = S(427, fp, sizeof(fp), root, 0x7ffff00, 0, 0); check("fsgetpath of a free number fails", r < 0, r); }
+
 	/* extended attributes (not on every file system: tmpfs has none) */
 	{ i64 sr = S(SYS_setxattr, "/tmp/dsc/a", "com.test.x", "value", 5, 0, 0);
 	  if (sr == -45 || sr == -102) out("skip extended attributes (not supported here)\n");
