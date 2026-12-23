@@ -802,6 +802,14 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 			error = EINVAL;
 		if (error != 0)
 			break;
+		/* mode 2 (the default): a program that carries the app-sandbox entitlement is answered as an unsigned one, because libsecinit would send it to com.apple.secinitd, which pearOS
+		 * does not serve yet (QuickLookUIService aborted on ISO 36).  Every other signed program (daemons, tools, the clients of the keychain daemon secd) has its entitlements, as on a
+		 * Mac: secd decides access groups from them.  The key string is plain text in both forms (XML plist and DER). */
+		if (darwin_entitlements == 2 && memmem(blob, blen, "com.apple.security.app-sandbox", 30) != NULL) {
+			free(blob, M_TEMP);
+			error = EINVAL;
+			break;
+		}
 		if (ubuf == NULL || usize < 8)
 			error = ERANGE;
 		else if (usize < blen) {
