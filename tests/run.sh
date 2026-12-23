@@ -71,6 +71,15 @@ if sh tests/build-c.sh $T/netxnu "" tests/c/netxnu.c; then
 	[ $st -eq 0 ] && echo "ok   netxnu (XNU's network interface)" || { echo "FAIL netxnu: $st failure(s)"; fail=1; }
 else echo "FAIL building netxnu"; fail=1; fi
 
+# the mounts a Darwin program sees: a user's tmpfs is a volume, the live image's overlays are not (tests/c/mounts.c)
+if sh tests/build-c.sh $T/mounts "" tests/c/mounts.c; then
+	mkdir -p /mnt/dwm/vis /mnt/dwm/hid /mnt/dwm/src && mount -t tmpfs tmpfs /mnt/dwm/vis && mount -t nullfs /mnt/dwm/src /mnt/dwm/hid
+	out="$($T/mounts 2>&1)"; st=$?
+	umount /mnt/dwm/hid /mnt/dwm/vis; rmdir /mnt/dwm/vis /mnt/dwm/hid /mnt/dwm/src /mnt/dwm
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   mounts (volumes and overlays)" || { echo "FAIL mounts: $st failure(s)"; fail=1; }
+else echo "FAIL building mounts"; fail=1; fi
+
 # a process with parked threads of the workqueue pool is ended by SIGKILL (a parked thread that took the signal spun in the kernel for ever; x86-64 only)
 if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
 	out="$($T/wqkill 2>&1)"; st=$?

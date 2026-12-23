@@ -55,6 +55,58 @@ darwin_to_dev(int32_t d)
 	return (makedev((d >> 24) & 0xff, d & 0xffffff));
 }
 
+/* Mounts that are this system's own construction and do not exist on a Mac, where those directories are plain directories of the system or data volume: the nullfs
+ * overlays of the live image (a Mac has no nullfs mounts of its users), its tmpfs overlays at the places of the system (/tmp, /var, the home directories ...), FreeBSD's
+ * Linux compatibility mounts and the boot partitions.  Every other mount is a volume of its own, as on a Mac (a tmpfs, a disk, a FAT stick ... show in getfsstat,
+ * with their own fsid and device; measured on macOS 26.7.2). */
+bool
+darwin_mount_overlay(const struct statfs *f)
+{
+	static const char *const places[] = { "/tmp", "/tmp/big", "/var", "/root", "/Volumes", "/Library/Caches", "/Users/Shared", "/Users/root" };
+	const char *on = f->f_mntonname;
+	size_t i;
+
+	if (strcmp(f->f_fstypename, "nullfs") == 0 || strncmp(on, "/compat/", 8) == 0)
+		return (true);
+	if (strcmp(f->f_fstypename, "msdosfs") == 0)		/* the EFI partition and the disk with the Mac's files */
+		return (strncmp(on, "/boot", 5) == 0 || strncmp(on, "/System/Volumes", 15) == 0);
+	if (strcmp(f->f_fstypename, "tmpfs") != 0)
+		return (false);
+	for (i = 0; i < nitems(places); i++)
+		if (strcmp(on, places[i]) == 0)
+			return (true);
+	if (strncmp(on, "/System/", 8) == 0 || strncmp(on, "/usr/", 5) == 0)
+		return (true);
+	return ((strncmp(on, "/Users/", 7) == 0 && strchr(on + 7, '/') == NULL) || (strncmp(on, "/home/", 6) == 0 && strchr(on + 6, '/') == NULL));
+}
+
+/* a volume of its own for a Darwin program: not the root, not devfs, not an overlay */
+bool
+darwin_mount_foreign(const struct statfs *f)
+{
+	return (strcmp(f->f_mntonname, "/") != 0 && strcmp(f->f_fstypename, "devfs") != 0 && !darwin_mount_overlay(f));
+}
+
+/* the root directory of a pseudo file system (devfs, procfs ...) numbers itself 2 like a volume root, but no volume record exists for it */
+static bool
+darwin_dev_is_pseudo(dev_t d)
+{
+	struct mount *mp;
+	bool r = false;
+
+	mtx_lock(&mountlist_mtx);
+	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
+		const char *t = mp->mnt_stat.f_fstypename;
+
+		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == (uint32_t)d && (strstr(t, "procfs") != NULL || strcmp(t, "devfs") == 0 || strcmp(t, "fdescfs") == 0 || strcmp(t, "linsysfs") == 0)) {
+			r = true;
+			break;
+		}
+	}
+	mtx_unlock(&mountlist_mtx);
+	return (r);
+}
+
 /* a tmpfs mount (home, /tmp, /var ... on the ISO) is part of the data volume for a Darwin program, as the statfs of its paths says (darwin_vol_of_path: the data volume):
  * st_dev of its files must be the data volume's number too, else the volume of a path is unknown (FileIDTreeGetVRefNumForDevice answered -35 and the open panel's view service died in TNode::GetPath) */
 static bool
@@ -65,7 +117,7 @@ darwin_dev_is_tmpfs(dev_t d)
 
 	mtx_lock(&mountlist_mtx);
 	TAILQ_FOREACH(mp, &mountlist, mnt_list) {
-		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == (uint32_t)d && (strcmp(mp->mnt_stat.f_fstypename, "tmpfs") == 0 || strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0)) {	/* nullfs: /System/Library, /usr/lib ... are nullfs mounts here and a nullfs vnode's st_dev is the mount's own (the open panel's service looped on /System/Library: no volume for the device) */
+		if ((uint32_t)mp->mnt_stat.f_fsid.val[0] == (uint32_t)d && (strcmp(mp->mnt_stat.f_fstypename, "tmpfs") == 0 || strcmp(mp->mnt_stat.f_fstypename, "nullfs") == 0) && darwin_mount_overlay(&mp->mnt_stat)) {	/* nullfs: /System/Library, /usr/lib ... are nullfs mounts here and a nullfs vnode's st_dev is the mount's own (the open panel's service looped on /System/Library: no volume for the device) */
 			r = true;
 			break;
 		}
@@ -101,7 +153,7 @@ darwin_file_id(const struct stat *sb)
 	darwin_root_known();
 	if (darwin_root_dev != NODEV && sb->st_dev == darwin_root_dev && sb->st_ino == darwin_root_raw_ino)
 		return (2);
-	if (darwin_dev_is_tmpfs(sb->st_dev) || (sb->st_ino == 2 && darwin_root_dev != NODEV && sb->st_dev != darwin_root_dev))	/* the root of another mount (devfs /dev, procfs ...) numbers itself 2 too: that is the id of the volume's root, the open panel's node for /dev ('.file/id=<volume>.2/dev/') had no volume */
+	if (darwin_dev_is_tmpfs(sb->st_dev) || (sb->st_ino == 2 && darwin_root_dev != NODEV && sb->st_dev != darwin_root_dev && darwin_dev_is_pseudo(sb->st_dev)))	/* the root of another mount (devfs /dev, procfs ...) numbers itself 2 too: that is the id of the volume's root, the open panel's node for /dev ('.file/id=<volume>.2/dev/') had no volume */
 		return (0x80000000u | (((uint32_t)sb->st_dev & 0x7f) << 24) | ((uint32_t)sb->st_ino & 0xffffff));
 	return (sb->st_ino);
 }
@@ -169,14 +221,12 @@ void darwin_trlog(struct thread *td, char op, int64_t id, uint64_t qs, uint64_t 
 int darwin_two_volumes = 1;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, two_volumes, CTLFLAG_RW, &darwin_two_volumes, 0, "getfsstat shows the root as a system and a data volume");
 
-/* mounts a Mac program must not see: the msdosfs ones (the EFI partition), the root mounted again at /System/Volumes/Data (the data volume is listed from
- * the root instead), and FreeBSD's Linux compatibility mounts under /compat (a Mac has none; coreservicesd took each for a volume with the root's UUID, and
- * the last one replaced the data volume in its FileIDTree) */
+/* mounts a Mac program must not see (darwin_mount_overlay): the root mounted again at /System/Volumes/Data is one of them (the data volume is listed from the root instead;
+ * coreservicesd took each /compat mount for a volume with the root's UUID, and the last one replaced the data volume in its FileIDTree) */
 static bool
 darwin_mount_hidden(const struct statfs *f)
 {
-	return (strcmp(f->f_fstypename, "msdosfs") == 0 || strcmp(f->f_fstypename, "tmpfs") == 0 || strcmp(f->f_fstypename, "nullfs") == 0 ||
-	    strncmp(f->f_mntonname, "/compat/", 8) == 0);
+	return (darwin_mount_overlay(f));
 }
 
 static int
@@ -1590,12 +1640,11 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 	size_t bufsize = (size_t)uap->a[3], len, namelen, copy;
 	uint32_t cmn, file, objtype;
 	int error, fndreq;
+	struct statfs *fs = NULL;		/* the file system of a path on a volume of its own, else NULL */
 
 	error = copyin((void *)uap->a[1], &al, sizeof(al));
 	if (error != 0)
 		return (error);
-	if (al.bitmapcount != 5)
-		return (EINVAL);
 	cmn = al.commonattr;
 	file = al.fileattr;
 	if (darwin_debug >= 1 && (uap->a[4] & 0x20))
@@ -1624,6 +1673,17 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		return (EINVAL);
 	if (S_ISDIR(sb.st_mode) && file != 0 && !(cmn & DA_CMN_RETURNED))
 		return (EINVAL);			/* file attributes of a directory */
+	/* a path on a volume of its own: its file system, asked only when the device is not the root's or an overlay's */
+	darwin_root_known();
+	if (sb.st_dev != darwin_root_dev && !darwin_dev_is_tmpfs(sb.st_dev) && !da_is_devpath(path)) {
+		fs = malloc(sizeof(*fs), M_DARWIN, M_WAITOK);
+		if (kern_statfs(td, path, UIO_SYSSPACE, fs) != 0 || !darwin_mount_foreign(fs)) {
+			free(fs, M_DARWIN);
+			fs = NULL;
+		}
+	}
+	if (al.bitmapcount != 5)
+		return (EINVAL);
 	name = strrchr(path, '/');
 	name = (name != NULL && name[1] != '\0') ? name + 1 : path;
 	if (da_is_root(path)) name = "Untitled";	/* the root (also "/.."): the name of the volume, as on a Mac */
@@ -1661,7 +1721,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 				PUT32(kern_statfs(td, "/dev", UIO_SYSSPACE, dsf) == 0 ? (uint32_t)dsf->f_fsid.val[0] : (uint32_t)darwin_from_dev(sb.st_dev)); PUT32(19);
 				free(dsf, M_DARWIN);
 			}
-			else { PUT32(darwin_from_dev(sb.st_dev)); PUT32(0); }
+			else { PUT32(darwin_from_dev(sb.st_dev)); PUT32(fs != NULL ? fs->f_fsid.val[1] : 0); }
 		}
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
 		if (cmn & DA_CMN_OBJTAG)	PUT32(0);
@@ -1698,7 +1758,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			int vi = da_vol_of_path(path);
 			bool sysv = vi == 1;
 
-			if (al.volattr & DA_VOL_FSTYPE)		PUT32(0x1a);			/* APFS */
+			if (al.volattr & DA_VOL_FSTYPE)		PUT32(fs != NULL ? fs->f_type : 0x1a);			/* APFS */
 			if (al.volattr & DA_VOL_SIGNATURE)	PUT32(0x4244);
 			if (al.volattr & DA_VOL_SIZE)		PUT64((uint64_t)500 << 30);
 			if (al.volattr & DA_VOL_SPACEFREE)	PUT64((uint64_t)100 << 30);
@@ -1712,7 +1772,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			if (al.volattr & DA_VOL_MAXOBJCOUNT)	PUT32(0xffffffff);
 			if (al.volattr & DA_VOL_MOUNTPOINT)	{ mpref = p; p += 8; }
 			if (al.volattr & DA_VOL_NAME)		{ nmref = p; p += 8; }
-			if (al.volattr & DA_VOL_MOUNTFLAGS)	PUT32(strncmp(path, "/dev", 4) == 0 && (path[4] == 0 || path[4] == '/') ? 0x04101000 : da_vols[vi].flags);	/* devfs: local, nobrowse as on a Mac */
+			if (al.volattr & DA_VOL_MOUNTFLAGS)	PUT32(strncmp(path, "/dev", 4) == 0 && (path[4] == 0 || path[4] == '/') ? 0x04101000 : fs != NULL ? (uint32_t)fs->f_flags : da_vols[vi].flags);	/* devfs: local, nobrowse as on a Mac */
 			if (al.volattr & DA_VOL_MOUNTEDDEVICE)	{ mdref = p; p += 8; }
 			if (al.volattr & DA_VOL_ENCODINGSUSED)	PUT64(0x1);
 			if (al.volattr & DA_VOL_CAPABILITIES) {		/* vol_capabilities_attr_t of the APFS volumes of a Mac (taken from one): capabilities[4], valid[4] */
@@ -1720,7 +1780,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 
 				memcpy(p, sysv ? cs : cd, 32); p += 32;
 			}
-			if (al.volattr & DA_VOL_UUID)		{ memcpy(p, da_vols[vi].uuid, 16); p += 16; }
+			if (al.volattr & DA_VOL_UUID)		{ if (fs != NULL) memset(p, 0, 16); else memcpy(p, da_vols[vi].uuid, 16); p += 16; }
 			if (al.volattr & DA_VOL_80000)		PUT32(vi == 2 ? 1 : 0);
 			if (al.volattr & DA_VOL_FSTYPENAME)	{ fnref = p; p += 8; }
 			if (al.volattr & DA_VOL_FSSUBTYPE)	PUT32(1);
@@ -1735,9 +1795,11 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			}
 			vmpref = mpref; vnmref = nmref; vmdref = mdref; vfnref = fnref; vidx = vi;
 		}
-		if (al.dirattr & 1)		PUT32(da_mntpoint(path) ? 1 : sb.st_nlink);
+		bool mntroot = da_mntpoint(path) || (fs != NULL && strcmp(path, fs->f_mntonname) == 0);
+
+		if (al.dirattr & 1)		PUT32(mntroot ? 1 : sb.st_nlink);
 		if (al.dirattr & 2)		PUT32(sb.st_nlink > 2 ? sb.st_nlink - 2 : 0);
-		if (al.dirattr & 4)		PUT32(da_mntpoint(path) ? 1 : 0);		/* DIR_MNTSTATUS_MNTPOINT: the root of a volume (the Finder stops climbing there) */
+		if (al.dirattr & 4)		PUT32(mntroot ? 1 : 0);		/* DIR_MNTSTATUS_MNTPOINT: the root of a volume (the Finder stops climbing there) */
 		if (al.dirattr & 8)		PUT64(0);				/* DIR_ALLOCSIZE */
 		if (al.dirattr & 0x10)		PUT32(4096);				/* DIR_IOBLOCKSIZE */
 		if (al.dirattr & 0x20)		PUT64(sb.st_size);			/* DIR_DATALENGTH */
@@ -1767,13 +1829,13 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			p += roundup2(namelen, 4);
 		}
 		if (vmpref != NULL) {
-			const char *mp = da_vols[vidx].on;
+			const char *mp = fs != NULL ? fs->f_mntonname : da_vols[vidx].on;
 			int32_t off = (int32_t)(p - vmpref); uint32_t l = (uint32_t)strlen(mp) + 1;
 
 			memcpy(vmpref, &off, 4); memcpy(vmpref + 4, &l, 4); memcpy(p, mp, l); p += roundup2(l, 4);
 		}
 		if (vnmref != NULL) {
-			const char *vn = da_vols[vidx].name;
+			const char *vn = fs != NULL ? strrchr(fs->f_mntonname, '/') + 1 : da_vols[vidx].name;
 			int32_t off = (int32_t)(p - vnmref); uint32_t l = (uint32_t)strlen(vn) + 1;
 
 			memcpy(vnmref, &off, 4); memcpy(vnmref + 4, &l, 4); memcpy(p, vn, l); p += roundup2(l, 4);
@@ -1782,10 +1844,10 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			/* RELPATH: the path in its volume, with the slash ("/" for the root of the volume); NOFIRMLINKPATH: where it really is (the data volume mounts under /System/Volumes/Data, a firmlink makes /Users show on "/") */
 			char rbuf[MAXPATHLEN], nbuf[MAXPATHLEN + 32];
 			int pvi = da_vol_of_path(path);
-			const char *pre = pvi > 1 ? da_vols[pvi].on : "";
+			const char *pre = fs != NULL ? fs->f_mntonname : pvi > 1 ? da_vols[pvi].on : "";
 			size_t pl = strlen(pre);
 
-			if (pvi > 1 && strncmp(path, pre, pl) == 0 && (path[pl] == '/' || path[pl] == 0)) {
+			if ((fs != NULL || pvi > 1) && strncmp(path, pre, pl) == 0 && (path[pl] == '/' || path[pl] == 0)) {
 				strlcpy(rbuf, path[pl] ? path + pl : "/", sizeof(rbuf));
 				strlcpy(nbuf, path, sizeof(nbuf));
 			} else {
@@ -1818,12 +1880,13 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			memcpy(esref, &off, 4); memcpy(esref + 4, &l, 4);
 		}
 		if (vfnref != NULL) {		/* ATTR_VOL_FSTYPENAME: "apfs" (what statfs says) */
-			int32_t off = (int32_t)(p - vfnref); uint32_t l = 5;
+			const char *tn = fs != NULL ? fs->f_fstypename : "apfs";
+			int32_t off = (int32_t)(p - vfnref); uint32_t l = (uint32_t)strlen(tn) + 1;
 
-			memcpy(vfnref, &off, 4); memcpy(vfnref + 4, &l, 4); memcpy(p, "apfs", 5); p += roundup2(l, 4);
+			memcpy(vfnref, &off, 4); memcpy(vfnref + 4, &l, 4); memcpy(p, tn, l); p += roundup2(l, 4);
 		}
 		if (vmdref != NULL) {
-			const char *dv = da_vols[vidx].dev;
+			const char *dv = fs != NULL ? fs->f_mntfromname : da_vols[vidx].dev;
 			int32_t off = (int32_t)(p - vmdref); uint32_t l = (uint32_t)strlen(dv) + 1;
 
 			memcpy(vmdref, &off, 4); memcpy(vmdref + 4, &l, 4); memcpy(p, dv, l); p += roundup2(l, 4);
@@ -1849,6 +1912,8 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 	copy = len < bufsize ? len : bufsize;
 	error = copyout(out, (void *)uap->a[2], copy);
 	free(out, M_DARWIN);
+	if (fs != NULL)
+		free(fs, M_DARWIN);
 	return (error);
 }
 

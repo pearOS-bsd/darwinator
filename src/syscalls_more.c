@@ -457,6 +457,12 @@ darwin_statfs_out_vol(const struct statfs *s, void *ubuf, int vol)
 		d->f_type = 19;
 		d->f_flags = 0x04101000;	/* a Mac's devfs: "devfs on /dev (devfs, local, nobrowse)", flags 0x4101000 */
 	}
+	if (vol == 0 && darwin_mount_foreign(s)) {	/* a volume of its own: fsid[0] is the device that stat and getattrlist give for its files, as on a Mac */
+		struct stat rsb;
+
+		if (kern_statat(curthread, 0, AT_FDCWD, s->f_mntonname, UIO_SYSSPACE, &rsb) == 0)
+			d->f_fsid[0] = darwin_from_dev(rsb.st_dev);
+	}
 	darwin_apfsify(d, vol);
 	if (darwin_debug >= 2)
 		printf("darwinator: %s[%d]: statfs out: %s on %s fsid %d,%d type %s\n", curproc->p_comm, curproc->p_pid, d->f_mntfromname, d->f_mntonname, d->f_fsid[0], d->f_fsid[1], d->f_fstypename);
@@ -531,7 +537,7 @@ darwin_statfs64(struct thread *td, struct darwin_args *uap)
 	if (error == 0 && copyinstr((const char *)uap->a[0], path, sizeof(path), NULL) != 0)
 		strlcpy(path, "/", sizeof(path));
 	if (error == 0)
-		error = darwin_statfs_out_vol(s, (void *)uap->a[1], darwin_vol_of_path(path));
+		error = darwin_statfs_out_vol(s, (void *)uap->a[1], darwin_mount_foreign(s) ? 0 : darwin_vol_of_path(path));
 	free(s, M_DARWIN);
 	return (error);
 }
@@ -559,7 +565,7 @@ darwin_fstatfs64(struct thread *td, struct darwin_args *uap)
 				free(freepath, M_TEMP);
 			fdrop(fp, td);
 		}
-		error = darwin_statfs_out_vol(s, (void *)uap->a[1], vol);
+		error = darwin_statfs_out_vol(s, (void *)uap->a[1], darwin_mount_foreign(s) ? 0 : vol);
 	}
 	free(s, M_DARWIN);
 	return (error);

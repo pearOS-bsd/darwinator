@@ -106,6 +106,8 @@ uint64_t	darwin_file_id(const struct stat *);	/* syscalls_event.c: st_ino, made 
 int	darwin_idpath_lookup(struct thread *, uint32_t, uint64_t, char *, size_t);	/* syscalls_event.c: the path of a file id getattrlist handed out (fsgetpath) */
 struct statfs;
 struct stat;
+bool	darwin_mount_overlay(const struct statfs *);	/* syscalls_event.c: a mount of this system's own construction, not a volume of a Mac */
+bool	darwin_mount_foreign(const struct statfs *);	/* a volume of its own: not the root, devfs or an overlay */
 int	darwin_statfs_out(const struct statfs *, void *);
 int	darwin_statfs_out_vol(const struct statfs *, void *, int);
 int	darwin_sigprocmask(struct thread *, struct darwin_args *);
