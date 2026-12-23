@@ -837,6 +837,8 @@ int cmain(void)
 	{ i64 dfd = S(SYS_open, "/tmp/dsc", O_RDONLY, 0, 0, 0, 0); unsigned int al[5] = { 0x00000005, 0x80000001, 0, 0, 0 }; char bb[4096]; i64 nb;
 	  nb = dfd >= 0 ? S(SYS_getattrlistbulk, dfd, al, bb, sizeof(bb), 0, 0) : -1; check("getattrlistbulk gives the entries of a directory", nb >= 2, nb);
 	  if (dfd >= 0) { nb = S(SYS_getattrlistbulk, dfd, al, bb, sizeof(bb), 0, 0); check("getattrlistbulk gives 0 at the end", nb == 0, nb); S(SYS_close, dfd, 0, 0, 0, 0, 0); } }
+	{ unsigned int al[6] = { 0x00000005, 0x80000000, 0, 0, 0x220, 0 }; unsigned int ab[16] = { 0 };	/* fts(3) reads a fixed record: ATTR_FILE_DEVTYPE is returned for a regular file too */
+	  r = S(220 /* getattrlist */, "/tmp/dsc/a", al, ab, sizeof(ab), 0, 0); check("getattrlist: DEVTYPE and DATALENGTH of a regular file", r == 0 && ab[0] == 36 && ab[4] == 0x220 && ab[6] == 0, ab[0]); }
 	check("ptrace PT_DENY_ATTACH is accepted", S(SYS_ptrace, 31, 0, 0, 0, 0, 0) == 0, 0);
 	check("kdebug_trace is accepted", S(SYS_kdebug_trace, 0, 0, 0, 0, 0, 0) == 0, 0);
 	{ i64 shm = S(SYS_shm_open, "/dsc_shm", 2 | O_CREAT, 0600, 0, 0, 0); check("shm_open", shm >= 0, shm); if (shm >= 0) S(SYS_close, shm, 0, 0, 0, 0, 0); check("shm_unlink", S(SYS_shm_unlink, "/dsc_shm", 0, 0, 0, 0, 0) == 0, 0); }

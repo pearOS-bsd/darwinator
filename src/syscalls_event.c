@@ -1335,9 +1335,10 @@ struct darwin_attrlist {
 #define	DA_FILE_TOTALSIZE	0x00000002
 #define	DA_FILE_ALLOCSIZE	0x00000004
 #define	DA_FILE_IOBLOCKSIZE	0x00000008
+#define	DA_FILE_DEVTYPE		0x00000020
 #define	DA_FILE_DATALENGTH	0x00000200
 #define	DA_FILE_DATAALLOCSIZE	0x00000400
-#define	DA_FILE_SUPPORTED	(DA_FILE_LINKCOUNT | DA_FILE_TOTALSIZE | DA_FILE_ALLOCSIZE | DA_FILE_IOBLOCKSIZE | \
+#define	DA_FILE_SUPPORTED	(DA_FILE_DEVTYPE | DA_FILE_LINKCOUNT | DA_FILE_TOTALSIZE | DA_FILE_ALLOCSIZE | DA_FILE_IOBLOCKSIZE | \
 	DA_FILE_DATALENGTH | DA_FILE_DATAALLOCSIZE)
 
 /* the attributes of a volume (ATTR_VOL_*): LaunchServices tells the volume of a file by its UUID, and drops what it cannot place.  The UUIDs are those of a Mac's
@@ -1745,6 +1746,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (file & DA_FILE_TOTALSIZE)	PUT64(sb.st_size);
 		if (file & DA_FILE_ALLOCSIZE)	PUT64(sb.st_blocks * 512);
 		if (file & DA_FILE_IOBLOCKSIZE)	PUT32(sb.st_blksize);
+		if (file & DA_FILE_DEVTYPE)	PUT32((S_ISCHR(sb.st_mode) || S_ISBLK(sb.st_mode)) ? darwin_from_dev(sb.st_rdev) : 0);	/* returned for every file (macOS 26.7.2); fts(3) reads a fixed record, without it ls -l prints garbage sizes */
 		if (file & DA_FILE_DATALENGTH)	PUT64(sb.st_size);
 		if (file & DA_FILE_DATAALLOCSIZE) PUT64(sb.st_blocks * 512);
 		if (al.forkattr & 0x4)		{ relref = p; p += 8; }			/* RELPATH, NOFIRMLINKPATH: attrrefs (the strings follow the fixed part) */
