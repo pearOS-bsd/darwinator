@@ -1,0 +1,136 @@
+/*
+ * net_xnu.h: the network interface of XNU as a program of macOS sees it (structures, numbers), and the entry points of the translation to FreeBSD's network stack.
+ *
+ * The layouts and numbers are those of Apple's public headers (xnu bsd/net/if.h, route.h, if_var.h, sys/sockio.h, netinet6/in6_var.h ...: APSL 2.0, read for the numbers only, no code
+ * is copied) and were checked by compiling the same structures on macOS 26.7.2 (tests/net/layout.mac.txt).  See docs development/NET-XNU.md.
+ * BSD-2-Clause, pearOS.
+ */
+#ifndef _NET_XNU_H_
+#define _NET_XNU_H_
+
+#include <sys/types.h>
+
+struct thread;
+struct darwin_args;
+
+#define	NXNU_AF_INET6		30
+#define	NXNU_AF_SYSTEM		32
+#define	NXNU_CTL_NET_NAMED	111		/* the first level of the number that nxnu_sysctl_name2oid gives a name of net.* (the table in syscalls_more.c uses 110) */
+
+/* sysctl CTL_NET, PF_ROUTE: NET_RT_* of XNU */
+#define	NXNU_NET_RT_DUMP	1
+#define	NXNU_NET_RT_FLAGS	2
+#define	NXNU_NET_RT_IFLIST	3
+#define	NXNU_NET_RT_STAT	4
+#define	NXNU_NET_RT_TRASH	5
+#define	NXNU_NET_RT_IFLIST2	6
+#define	NXNU_NET_RT_DUMP2	7
+#define	NXNU_NET_RT_FLAGS_PRIV	10
+
+/* routing message types of XNU that FreeBSD has under another number or does not have */
+#define	NXNU_RTM_IFINFO2	0x12
+#define	NXNU_RTM_NEWMADDR2	0x13
+#define	NXNU_RTM_GET2		0x14
+
+#define	NXNU_RTAX_DST		0
+#define	NXNU_RTAX_GATEWAY	1
+#define	NXNU_RTAX_NETMASK	2
+#define	NXNU_RTAX_GENMASK	3
+#define	NXNU_RTAX_IFP		4
+#define	NXNU_RTAX_IFA		5
+#define	NXNU_RTAX_AUTHOR	6
+#define	NXNU_RTAX_BRD		7
+#define	NXNU_RTAX_MAX		8
+
+/* struct if_data of XNU (96 bytes, all counters 32 bits) */
+struct nxnu_if_data {
+	uint8_t		ifi_type, ifi_typelen, ifi_physical, ifi_addrlen, ifi_hdrlen, ifi_recvquota, ifi_xmitquota, ifi_unused1;
+	uint32_t	ifi_mtu, ifi_metric, ifi_baudrate;
+	uint32_t	ifi_ipackets, ifi_ierrors, ifi_opackets, ifi_oerrors, ifi_collisions, ifi_ibytes, ifi_obytes, ifi_imcasts, ifi_omcasts, ifi_iqdrops, ifi_noproto;
+	uint32_t	ifi_recvtiming, ifi_xmittiming;
+	int32_t		ifi_lastchange_sec, ifi_lastchange_usec;
+	uint32_t	ifi_unused2, ifi_hwassist, ifi_reserved1, ifi_reserved2;
+};
+
+/* struct if_data64 of XNU (128 bytes, 64 bit counters, packed to 4) */
+struct nxnu_if_data64 {
+	uint8_t		ifi_type, ifi_typelen, ifi_physical, ifi_addrlen, ifi_hdrlen, ifi_recvquota, ifi_xmitquota, ifi_unused1;
+	uint32_t	ifi_mtu, ifi_metric;
+	uint64_t	ifi_baudrate, ifi_ipackets, ifi_ierrors, ifi_opackets, ifi_oerrors, ifi_collisions, ifi_ibytes, ifi_obytes, ifi_imcasts, ifi_omcasts, ifi_iqdrops, ifi_noproto;
+	uint32_t	ifi_recvtiming, ifi_xmittiming;
+	int32_t		ifi_lastchange_sec, ifi_lastchange_usec;
+} __attribute__((packed, aligned(4)));
+
+struct nxnu_if_msghdr {			/* 112 */
+	uint16_t	ifm_msglen;
+	uint8_t		ifm_version, ifm_type;
+	int32_t		ifm_addrs, ifm_flags;
+	uint16_t	ifm_index;
+	struct nxnu_if_data ifm_data;
+};
+
+struct nxnu_if_msghdr2 {		/* 160 */
+	uint16_t	ifm_msglen;
+	uint8_t		ifm_version, ifm_type;
+	int32_t		ifm_addrs, ifm_flags;
+	uint16_t	ifm_index;
+	int32_t		ifm_snd_len, ifm_snd_maxlen, ifm_snd_drops, ifm_timer;
+	struct nxnu_if_data64 ifm_data;
+};
+
+struct nxnu_ifa_msghdr {		/* 20 */
+	uint16_t	ifam_msglen;
+	uint8_t		ifam_version, ifam_type;
+	int32_t		ifam_addrs, ifam_flags;
+	uint16_t	ifam_index;
+	int32_t		ifam_metric;
+};
+
+struct nxnu_ifma_msghdr2 {		/* 20 */
+	uint16_t	ifmam_msglen;
+	uint8_t		ifmam_version, ifmam_type;
+	int32_t		ifmam_addrs, ifmam_flags;
+	uint16_t	ifmam_index;
+	int32_t		ifmam_refcount;
+};
+
+struct nxnu_rt_metrics {		/* 56 */
+	uint32_t	rmx_locks, rmx_mtu, rmx_hopcount;
+	int32_t		rmx_expire;
+	uint32_t	rmx_recvpipe, rmx_sendpipe, rmx_ssthresh, rmx_rtt, rmx_rttvar, rmx_pksent, rmx_state, rmx_filler[3];
+};
+
+struct nxnu_rt_msghdr {			/* 92 */
+	uint16_t	rtm_msglen;
+	uint8_t		rtm_version, rtm_type;
+	uint16_t	rtm_index;
+	int32_t		rtm_flags, rtm_addrs, rtm_pid, rtm_seq, rtm_errno, rtm_use;
+	uint32_t	rtm_inits;
+	struct nxnu_rt_metrics rtm_rmx;
+};
+
+struct nxnu_rt_msghdr2 {		/* 92 */
+	uint16_t	rtm_msglen;
+	uint8_t		rtm_version, rtm_type;
+	uint16_t	rtm_index;
+	int32_t		rtm_flags, rtm_addrs, rtm_refcnt, rtm_parentflags, rtm_reserved;
+	int32_t		rtm_use;
+	uint32_t	rtm_inits;
+	struct nxnu_rt_metrics rtm_rmx;
+};
+
+/* route flags of XNU that FreeBSD does not have or numbers differently */
+#define	NXNU_RTF_CLONING	0x100
+#define	NXNU_RTF_PRCLONING	0x10000
+#define	NXNU_RTF_WASCLONED	0x20000
+#define	NXNU_RTF_IFSCOPE	0x1000000
+#define	NXNU_RTF_GLOBAL		0x40000000
+
+/* net_xnu_route.c */
+int	nxnu_net_sysctl(struct thread *td, int *mib, u_int namelen, void *old, void *uoldlenp, void *new, size_t newlen);
+int	nxnu_sysctl_name2oid(struct thread *td, const char *name, int *oid, u_int *oidlen);
+int	nxnu_sysctlbyname(struct thread *td, const char *name, void *old, void *uoldlenp, void *new, size_t newlen, bool *handled);
+size_t	nxnu_pack_sockaddrs(const char *src, size_t srclen, int addrs, int index, char *dst, size_t dstmax, int *newaddrs);
+uint32_t nxnu_flags_from_bsd(int bsd);
+
+#endif

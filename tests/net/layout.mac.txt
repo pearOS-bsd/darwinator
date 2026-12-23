@@ -1,0 +1,56 @@
+sizeof(struct if_data)=96
+sizeof(struct if_data64)=128
+sizeof(struct if_msghdr)=112
+sizeof(struct if_msghdr2)=160
+sizeof(struct ifa_msghdr)=20
+sizeof(struct ifma_msghdr)=16
+sizeof(struct ifma_msghdr2)=20
+sizeof(struct rt_msghdr)=92
+sizeof(struct rt_msghdr2)=92
+sizeof(struct rt_metrics)=56
+sizeof(struct ifreq)=32
+sizeof(struct ifaliasreq)=64
+sizeof(struct in6_aliasreq)=128
+sizeof(struct in6_ifreq)=288
+sizeof(struct ifconf)=12
+sizeof(struct ifmediareq)=44
+sizeof(struct ifdevmtu)=12
+sizeof(struct sockaddr_dl)=20
+sizeof(struct sockaddr_in6)=28
+sizeof(struct sockaddr_in)=16
+sizeof(struct kev_request)=12
+sizeof(struct kern_event_msg)=28
+sizeof(struct sockaddr_sys)=32
+sizeof(struct sockaddr_ctl)=32
+sizeof(struct ctl_info)=100
+sizeof(struct in6_addrlifetime)=24
+sizeof(struct in6_ndireq)=72
+sizeof(struct in_aliasreq)=64
+sizeof(struct ifkpi)=16
+sizeof(struct net_event_data)=24
+sizeof(struct kev_in_data)=52
+sizeof(struct kev_in6_data)=168
+  struct if_data.ifi_mtu=8
+  struct if_data.ifi_ipackets=20
+  struct if_data.ifi_lastchange=72
+  struct if_data.ifi_recvtiming=64
+  struct if_data.ifi_hwassist=84
+  struct if_data.ifi_reserved1=88
+  struct if_msghdr.ifm_data=16
+  struct if_msghdr2.ifm_data=32
+  struct rt_msghdr.rtm_flags=8
+  struct rt_msghdr.rtm_rmx=36
+  struct rt_msghdr2.rtm_rmx=36
+  struct rt_msghdr2.rtm_parentflags=20
+  struct rt_msghdr2.rtm_refcnt=16
+  struct if_data64.ifi_ipackets=24
+  struct if_data64.ifi_lastchange=120
+  struct ifreq.ifr_ifru=16
+  struct in6_ifreq.ifr_ifru=16
+  struct ifmediareq.ifm_ulist=36
+  struct ifmediareq.ifm_count=32
+RTM_VERSION=5 RTM_IFINFO=14 NEWADDR=12 IFINFO2=18 NEWMADDR2=19 GET2=20 RTM_GET=4 RTM_ADD=1 RTM_CHANGE=3 RTM_DELETE=2 RTM_LOSING=5 RTM_NEWADDR=12 RTM_DELADDR=13
+NET_RT: DUMP=1 FLAGS=2 IFLIST=3 STAT=4 TRASH=5 IFLIST2=6 DUMP2=7 
+RTAX_MAX=8 RTF_UP=1 GATEWAY=2 HOST=4 DYNAMIC=10 STATIC=800 CLONING=100 XRESOLVE=200 LLINFO=400 REJECT=8 BLACKHOLE=1000 PROTO1=8000 PRCLONING=10000 WASCLONED=20000 GLOBAL=40000000 IFSCOPE=1000000 PROXY=8000000 ROUTER=10000000
+IFF: UP=1 BC=2 LOOP=8 P2P=10 RUN=40 NOARP=80 PROMISC=100 ALLMULTI=200 OACTIVE=400 SIMPLEX=800 LINK0=1000 LINK1=2000 LINK2=4000 MCAST=8000 ALTPHYS=4000
+AF_INET6=30 AF_SYSTEM=32 AF_LINK=18 AF_ROUTE=17 PF_SYSTEM=32 SYSPROTO_EVENT=1 SYSPROTO_CONTROL=2 AF_SYS_CONTROL=2 IFT_ETHER=6 IFT_LOOP=24 IFT_GIF=55 IFT_STF=57 IFT_OTHER=1

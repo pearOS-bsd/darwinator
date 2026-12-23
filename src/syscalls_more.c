@@ -46,6 +46,7 @@
 #include "darwinator.h"
 #include "darwin_abi.h"
 #include "darwin_fsevents.h"
+#include "net_xnu.h"
 
 /* ---- fcntl ---- */
 
@@ -956,9 +957,9 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 #define	DARWIN_CTL_NAMED	110	/* a first level that neither system uses: the entries of the table that have no number of their own */
 
 static int
-darwin_sysctl_name2oid(struct darwin_args *uap)
+darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
 {
-	char name[64];
+	char name[128];
 	size_t len = (size_t)uap->a[5], room;
 	int oid[2], error;
 	u_int i;
@@ -971,8 +972,19 @@ darwin_sysctl_name2oid(struct darwin_args *uap)
 	for (i = 0; i < nitems(darwin_sysctls); i++)
 		if (strcmp(darwin_sysctls[i].name, name) == 0)
 			break;
-	if (i == nitems(darwin_sysctls))
-		return (ENOENT);
+	if (i == nitems(darwin_sysctls)) {	/* net.*: the routing sysctls have numbers of XNU, the rest of the tree is FreeBSD's (net_xnu_route.c) */
+		int noid[CTL_MAXNAME];
+		u_int noidlen = 0;
+
+		if (strncmp(name, "net.", 4) != 0 || (error = nxnu_sysctl_name2oid(td, name, noid, &noidlen)) != 0)
+			return (strncmp(name, "net.", 4) != 0 ? ENOENT : error);
+		if (room < noidlen * sizeof(int))
+			return (ENOMEM);
+		room = noidlen * sizeof(int);
+		if ((error = copyout(noid, (void *)uap->a[2], room)) != 0)
+			return (error);
+		return (copyout(&room, (void *)uap->a[3], sizeof(room)));
+	}
 	oid[0] = darwin_sysctls[i].mib0 >= 0 ? darwin_sysctls[i].mib0 : DARWIN_CTL_NAMED;
 	oid[1] = darwin_sysctls[i].mib0 >= 0 ? darwin_sysctls[i].mib1 : (int)i;
 	if (room < sizeof(oid))
@@ -986,11 +998,13 @@ darwin_sysctl_name2oid(struct darwin_args *uap)
 static int
 darwin_sysctl(struct thread *td, struct darwin_args *uap)
 {
-	int mib[4] = { -1, -1, -1, -1 }, error;
+	int mib[CTL_MAXNAME], error;
 	u_int namelen = (u_int)uap->a[1], i;
 
-	if (namelen < 2 || namelen > 4)
+	if (namelen < 2 || namelen > CTL_MAXNAME)
 		return (ENOENT);
+	for (i = 0; i < nitems(mib); i++)
+		mib[i] = -1;
 	error = copyin((void *)uap->a[0], mib, namelen * sizeof(int));
 	if (error != 0)
 		return (error);
@@ -1001,7 +1015,9 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 	/* name to number (sysctlnametomib: what the sysctlbyname of libc does first).  The name arrives as the "new" value, so this comes before the check for writes: with the order the other way
 	 * round every sysctlbyname of a Mac program failed with EPERM (tests/c/sysctlname.c).  A name without a number of its own gets { DARWIN_CTL_NAMED, its place in the table }. */
 	if (mib[0] == 0 && mib[1] == 3 && namelen == 2)
-		return (darwin_sysctl_name2oid(uap));
+		return (darwin_sysctl_name2oid(td, uap));
+	if (mib[0] == CTL_NET || mib[0] == NXNU_CTL_NET_NAMED)	/* net.*: net_xnu_route.c */
+		return (nxnu_net_sysctl(td, mib, namelen, (void *)uap->a[2], (void *)uap->a[3], (void *)uap->a[4], (size_t)uap->a[5]));
 	if (uap->a[4] != 0 && uap->a[5] != 0)
 		return (EPERM);			/* read-only */
 	if (mib[0] == DARWIN_CTL_NAMED && namelen == 2 && mib[1] >= 0 && (u_int)mib[1] < nitems(darwin_sysctls))
@@ -1016,7 +1032,7 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 static int
 darwin_sysctlbyname(struct thread *td, struct darwin_args *uap)
 {
-	char name[64];
+	char name[128];
 	size_t len = (size_t)uap->a[1];
 	u_int i;
 	int error;
@@ -1027,6 +1043,13 @@ darwin_sysctlbyname(struct thread *td, struct darwin_args *uap)
 	if (error != 0)
 		return (error);
 	name[len] = '\0';
+	if (strncmp(name, "net.", 4) == 0) {	/* the routing sysctls and the tree of FreeBSD (net_xnu_route.c) */
+		bool handled;
+
+		error = nxnu_sysctlbyname(td, name, (void *)uap->a[2], (void *)uap->a[3], (void *)uap->a[4], (size_t)uap->a[5], &handled);
+		if (handled)
+			return (error);
+	}
 	if (uap->a[4] != 0 && uap->a[5] != 0) {
 		if (strncmp(name, "kern.wq_", 8) == 0)	/* the limits of the workqueue (libdispatch sets kern.wq_limit_cooperative_threads at its start): accepted, there is no workqueue to limit */
 			return (0);
