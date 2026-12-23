@@ -629,7 +629,10 @@ darwin_aks_call(struct thread *td, uint32_t sel, const uint64_t *sc, uint32_t ns
 		nb = malloc(sizeof(*nb), M_AKS, M_WAITOK | M_ZERO);
 		if (bag_parse(in, inlen, nb) != 0) { free(nb, M_AKS); r = KIO_DECODE; break; }
 		nb->owner = aks_session;
+		{ int i2; for (i2 = 2; i2 < MAXBAGS; i2++)		/* the same bag loaded again (securityd's other process, a second load): the handle of the one in the kernel, with its lock state */
+			if (bags[i2] != NULL && memcmp(bags[i2]->uuid, nb->uuid, 16) == 0) { bag_free(nb); free(nb, M_AKS); osc[0] = (uint64_t)i2; *nosc = 1; r = KIO_OK; goto loaded; } }
 		if ((r = bag_add(nb, &h)) == 0) { osc[0] = (uint64_t)h; *nosc = 1; }
+loaded:
 		break;
 	}
 	case 4:						/* aks_unload_bag(handle) */

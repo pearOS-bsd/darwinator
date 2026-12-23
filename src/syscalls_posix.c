@@ -680,6 +680,20 @@ darwin_has_entitlement(struct thread *td, const char *key)
 	return (found);
 }
 
+/* the kernel has no memmem */
+static const char *
+darwin_memmem(const char *h, size_t hl, const char *n, size_t nl)
+{
+	size_t i;
+
+	if (nl == 0 || hl < nl)
+		return (NULL);
+	for (i = 0; i + nl <= hl; i++)
+		if (h[i] == n[0] && memcmp(h + i, n, nl) == 0)
+			return (h + i);
+	return (NULL);
+}
+
 /* Has the calling program a code signature at all (the CodeDirectory slot)? */
 bool
 darwin_has_signature(struct thread *td)
@@ -707,7 +721,7 @@ darwin_entitled(struct thread *td, const char *key)
 	if (darwin_entitlements == 0 || darwin_cs_entitlements(td, 0, 5, &blob, &blen) != 0)
 		return (false);
 	snprintf(pat, sizeof(pat), "<key>%s</key>", key);
-	if ((p = (const char *)memmem((const char *)blob + 8, blen - 8, pat, strlen(pat))) != NULL) {
+	if ((p = darwin_memmem((const char *)blob + 8, blen - 8, pat, strlen(pat))) != NULL) {
 		p += strlen(pat);
 		e = (const char *)blob + blen;
 		while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
