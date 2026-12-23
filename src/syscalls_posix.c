@@ -516,9 +516,10 @@ darwin_pthread_kill(struct thread *td, struct darwin_args *uap)	/* the "thread p
 }
 
 /* The entitlements of a program, read as XNU does: from the code signature (LC_CODE_SIGNATURE) of the executable file that the process runs: the SuperBlob's slot 5 (the XML plist,
- * magic 0xfade7171) or slot 7 (the DER form, magic 0xfade7172).  The blob comes back with its header (magic, length: both big endian).  ENOENT: no signature or no such slot. */
+ * magic 0xfade7171) or slot 7 (the DER form, magic 0xfade7172).  The blob comes back with its header (magic, length: both big endian).  ENOENT: no (valid) signature, ENOATTR: a signature without that slot. */
 extern int darwin_entitlements;		/* kern.darwinator.entitlements (darwinator.c) */
 #define	CS_ENT_MAXBLOB		(1024 * 1024)
+#define	CS_SLOT_ALL		0xffffffffu	/* darwin_cs_entitlements: the whole SuperBlob */
 #define	CS_BE32(p)		be32toh(*(const uint32_t *)(const void *)(p))
 
 static int
@@ -617,6 +618,20 @@ darwin_cs_entitlements(struct thread *td, int pid, uint32_t slot, void **blobp, 
 		goto out;
 	if (darwin_cs_rd(vp, sh, sizeof(sh), base + sig_off, td) != 0 || CS_BE32(sh) != 0xfade0cc0)	/* CSMAGIC_EMBEDDED_SIGNATURE */
 		goto out;
+	if (slot == CS_SLOT_ALL) {		/* CS_OPS_BLOB: the whole SuperBlob, as it stands in the file */
+		blen = CS_BE32(sh + 4);
+		if (blen < 12 || blen > sig_size || blen > CS_ENT_MAXBLOB)
+			goto out;
+		blob = malloc(blen, M_TEMP, M_WAITOK);
+		if (darwin_cs_rd(vp, blob, blen, base + sig_off, td) != 0) {
+			free(blob, M_TEMP);
+			goto out;
+		}
+		*blobp = blob;
+		*lenp = blen;
+		error = 0;
+		goto out;
+	}
 	count = CS_BE32(sh + 8);
 	if (count == 0 || count > 64)
 		goto out;
@@ -628,7 +643,11 @@ darwin_cs_entitlements(struct thread *td, int pid, uint32_t slot, void **blobp, 
 			boff = CS_BE32(&idx[i * 2 + 1]);
 			break;
 		}
-	if (i == count || boff == 0 || (uint64_t)boff + 8 > sig_size)
+	if (i == count || boff == 0) {		/* a valid signature without that slot (no entitlements, no team): not the answer for an unsigned program */
+		error = ENOATTR;
+		goto out;
+	}
+	if ((uint64_t)boff + 8 > sig_size)
 		goto out;
 	if (darwin_cs_rd(vp, hdr, 8, base + sig_off + boff, td) != 0)
 		goto out;
@@ -798,6 +817,113 @@ darwin_cs_identity(struct thread *td, int pid, char *id, size_t idsz)
 	return (error);
 }
 
+/* The XML entitlements as the kernel of the Mac hands them out: AMFI serializes the dictionary again, so the blob is not the file's (measured on the Mac VM, x86_64 program signed by codesign): no newline after
+ * the XML declaration and the DOCTYPE, the DTD address with https, no newline at the end, one NUL byte after the text (counted in the length).  The dictionary is left as it is (a compact plist stays compact; the order of the keys and white space inside a
+ * pretty printed one are not normalized: the readers parse it).  blob = 8 byte header (magic, length) + text; the result has the new length in its header.  Free with M_TEMP. */
+static void *
+darwin_cs_xml_normalize(const uint8_t *blob, size_t n, size_t *outlen)
+{
+	uint8_t *out = malloc(n + 10, M_TEMP, M_WAITOK);
+	size_t i = 8, o = 8;
+
+	memcpy(out, blob, 8);
+	while (i < n) {
+		if (blob[i] == '\n' && i > 8 && blob[i - 1] == '>' && ((i + 10 <= n && memcmp(blob + i + 1, "<!DOCTYPE", 9) == 0) || (i + 7 <= n && memcmp(blob + i + 1, "<plist", 6) == 0))) {
+			i++;
+			continue;
+		}
+		if (i + 26 <= n && memcmp(blob + i, "\"http://www.apple.com/DTDs", 26) == 0) {
+			memcpy(out + o, "\"https://www.apple.com/DTDs", 27);
+			o += 27; i += 26;
+			continue;
+		}
+		out[o++] = blob[i++];
+	}
+	while (o > 8 && (out[o - 1] == '\n' || out[o - 1] == '\r' || out[o - 1] == ' ' || out[o - 1] == '\t'))
+		o--;
+	out[o++] = 0;				/* the kernel's text ends in a NUL that its length counts (301 bytes where the text is 300) */
+	out[4] = (uint8_t)(o >> 24); out[5] = (uint8_t)(o >> 16); out[6] = (uint8_t)(o >> 8); out[7] = (uint8_t)o;
+	*outlen = o;
+	return (out);
+}
+
+/* CS_OPS_STATUS of a program with a code signature, as the kernel of the Mac VM answers it (macOS 26.7.2, amfi_get_out_of_my_way=1, measured with csopsprobe on x86_64 programs signed with
+ * codesign -s -): ad-hoc signature without entitlements 0x26000001 (CS_VALID | CS_DYLD_PLATFORM | CS_PLATFORM_BINARY | CS_SIGNED), with entitlements 0x26004a01 (adds CS_ENTITLEMENTS_VALIDATED
+ * and the two bits 0x800 and 0x200), the get-task-allow entitlement adds CS_GET_TASK_ALLOW (4), -o runtime adds CS_RUNTIME (0x10000, a flag of the CodeDirectory).  An unsigned program has 0. */
+static uint32_t
+darwin_cs_status(struct thread *td, int pid)
+{
+	void *cd, *ent;
+	size_t cdl, entl;
+	uint32_t flags = 0, cdflags;
+
+	if (darwin_cs_entitlements(td, pid, 0, &cd, &cdl) != 0)
+		return (0);
+	flags = 0x26000001;
+	cdflags = cdl >= 16 ? CS_BE32((const uint8_t *)cd + 12) : 0;
+	if ((cdflags & 0x10000) != 0)			/* CS_RUNTIME */
+		flags |= 0x10000;
+	if ((cdflags & 0x20000) != 0)			/* linker signed */
+		flags |= 0x20000;
+	free(cd, M_TEMP);
+	if (darwin_cs_entitlements(td, pid, 5, &ent, &entl) == 0) {
+		const char *k = "<key>com.apple.security.get-task-allow</key>";
+		char *txt = malloc(entl + 1, M_TEMP, M_WAITOK), *q;
+
+		flags |= 0x4a00;
+		memcpy(txt, ent, entl);
+		txt[entl] = 0;				/* the plist is XML text: a NUL inside it would only cut the search short */
+		if ((q = strstr(txt + 8, k)) != NULL) {
+			q += strlen(k);
+			while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')
+				q++;
+			if (strncmp(q, "<true", 5) == 0)
+				flags |= 0x4;
+		}
+		free(txt, M_TEMP);
+		free(ent, M_TEMP);
+	}
+	return (flags);
+}
+
+/* The team identifier of the signature: the string at teamOffset of the CodeDirectory (version 0x20200 or later: field at +48).  ENOENT when there is none (an ad-hoc signature has no team). */
+static int
+darwin_cs_teamid(struct thread *td, int pid, char *id, size_t idsz)
+{
+	void *cd;
+	size_t cdl;
+	uint32_t to;
+
+	if (darwin_cs_entitlements(td, pid, 0, &cd, &cdl) != 0)
+		return (ESRCH);
+	to = cdl >= 52 && CS_BE32((const uint8_t *)cd + 8) >= 0x20200 ? CS_BE32((const uint8_t *)cd + 48) : 0;
+	if (to == 0 || to >= cdl || memchr((const uint8_t *)cd + to, 0, cdl - to) == NULL) {
+		free(cd, M_TEMP);
+		return (ENOENT);
+	}
+	strlcpy(id, (const char *)cd + to, idsz);
+	free(cd, M_TEMP);
+	return (0);
+}
+
+/* The answer of csops that has the 8 byte header (magic 0, length incl. the header, big endian: XNU's "fakeheader", magic 0 as measured on the Mac) and a string or a blob after it: too small a buffer gets
+ * the header (the length that is needed) and ERANGE. */
+static int
+darwin_cs_fakeheader_out(const void *data, size_t n, void *ubuf, size_t usize)
+{
+	uint32_t hdr[2];
+	int error;
+
+	hdr[0] = 0;
+	hdr[1] = htobe32((uint32_t)(8 + n));
+	if (ubuf == NULL || usize < 8)
+		return (ERANGE);
+	error = copyout(hdr, ubuf, 8);
+	if (error == 0 && usize < 8 + n)
+		return (ERANGE);
+	return (error == 0 ? copyout(data, (char *)ubuf + 8, n) : error);
+}
+
 /* csops(pid, ops, useraddr, usersize) and csops_audittoken(pid, ops, useraddr, usersize, audittoken): what the kernel of the Mac knows of a process's code signature.  Nothing here is signed (the
  * programs of a pearOS image carry no code signature in the kernel's sense), as an unsigned x86_64 program on a Mac with AMFI off: CS_OPS_STATUS 0, CS_OPS_PIDPATH the path of the executable,
  * CS_OPS_PIDOFFSET 0, and entitlements (ops 7 and 16) from the executable's LC_CODE_SIGNATURE, and ENOENT for everything else that needs a signature blob (BLOB, IDENTITY, TEAMID).  Security's SecCodeCopyGuestWithAttributes / SecCodeCopyPath
@@ -813,7 +939,9 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 	int error = 0;
 
 	switch (ops) {
-	case 0:						/* CS_OPS_STATUS: the flags (uint32_t) */
+	case 0:						/* CS_OPS_STATUS: the flags (uint32_t); with kern.darwinator.entitlements the ones of the signature of the executable, else 0 (unsigned) */
+		if (darwin_entitlements != 0)
+			zero = darwin_cs_status(td, pid);
 		if (ubuf != NULL && usize >= sizeof(zero))
 			error = copyout(&zero, ubuf, sizeof(zero));
 		break;
@@ -850,10 +978,20 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 			break;
 		}
 		error = darwin_cs_entitlements(td, pid, ops == 7 ? 5 : 7, &blob, &blen);
-		if (error == ENOENT)			/* no code signature, or none with entitlements: the same answer as an unsigned process */
+		if (error == ENOENT)			/* no code signature: the answer for an unsigned process */
 			error = EINVAL;
+		if (error == ENOATTR) {			/* a signature without entitlements: success, nothing is copied (measured on the Mac VM: rc 0, the buffer untouched) */
+			error = 0;
+			break;
+		}
 		if (error != 0)
 			break;
+		if (ops == 7) {
+			void *nb = darwin_cs_xml_normalize(blob, blen, &blen);
+
+			free(blob, M_TEMP);
+			blob = nb;
+		}
 		if (ubuf == NULL || usize < 8)
 			error = ERANGE;
 		else if (usize < blen) {
@@ -865,31 +1003,62 @@ darwin_csops(struct thread *td, struct darwin_args *uap)
 		free(blob, M_TEMP);
 		break;
 	}
-	case 11: {					/* CS_OPS_IDENTITY: an 8 byte blob header (magic 0xfade0cc0, length incl. the header, big endian: XNU's "fakeheader") and the identifier */
+	case 11: {					/* CS_OPS_IDENTITY: the fakeheader (magic 0, length incl. the header, big endian: measured on the Mac VM) and the identifier */
 		char id[256];
-		uint32_t hdr2[2];
-		size_t n;
 
 		error = darwin_cs_identity(td, pid, id, sizeof(id));
+		if (error == ENOENT)		/* neither a signature nor a bundle: an unsigned program, EINVAL as on the Mac */
+			error = EINVAL;
 		if (error != 0)
 			break;
-		n = strlen(id) + 1;
-		hdr2[0] = htobe32(0xfade0cc0);
-		hdr2[1] = htobe32((uint32_t)(8 + n));
+		error = darwin_cs_fakeheader_out(id, strlen(id) + 1, ubuf, usize);
+		break;
+	}
+	case 10: {					/* CS_OPS_BLOB: the whole embedded signature (SuperBlob, magic 0xfade0cc0); too small: the fakeheader and ERANGE.  Unsigned: EINVAL */
+		void *blob;
+		size_t blen;
+
+		if (darwin_entitlements == 0 || darwin_cs_entitlements(td, pid, CS_SLOT_ALL, &blob, &blen) != 0) {
+			error = EINVAL;
+			break;
+		}
 		if (ubuf == NULL || usize < 8)
 			error = ERANGE;
-		else {
-			error = copyout(hdr2, ubuf, 8);
-			if (error == 0 && usize < 8 + n)
+		else if (usize < blen) {
+			uint32_t hdr[2] = { 0, htobe32((uint32_t)blen) };
+
+			error = copyout(hdr, ubuf, 8);
+			if (error == 0)
 				error = ERANGE;
-			else if (error == 0)
-				error = copyout(id, (char *)ubuf + 8, n);
+		} else
+			error = copyout(blob, ubuf, blen);
+		free(blob, M_TEMP);
+		break;
+	}
+	case 14: {					/* CS_OPS_TEAMID: fakeheader and team identifier; ENOENT for a signature without a team (ad-hoc), EINVAL for an unsigned program */
+		char team[32];
+
+		if (darwin_entitlements == 0 || darwin_cs_teamid(td, pid, team, sizeof(team)) == ESRCH) {
+			error = EINVAL;
+			break;
 		}
+		error = darwin_cs_teamid(td, pid, team, sizeof(team));
+		if (error == 0)
+			error = darwin_cs_fakeheader_out(team, strlen(team) + 1, ubuf, usize);
+		break;
+	}
+	case 17: {					/* CS_OPS_VALIDATION_CATEGORY: 1 (uint32_t; measured: ad-hoc signed programs, written whatever the size); EINVAL when unsigned */
+		uint32_t cat = 1;
+
+		if (darwin_entitlements == 0 || darwin_cs_status(td, pid) == 0)
+			error = EINVAL;
+		else if (ubuf != NULL)
+			error = copyout(&cat, ubuf, sizeof(cat));
 		break;
 	}
 	case 1: case 2: case 3: case 8: case 9: case 12: case 13: case 15:	/* MARKINVALID, MARKHARD, MARKKILL, MARKRESTRICT, SET_STATUS, CLEARINSTALLER, CLEARPLATFORM, CLEAR_LV */
 		break;
-	default:					/* CDHASH, ENTITLEMENTS_BLOB, BLOB, IDENTITY, TEAMID, DER_ENTITLEMENTS_BLOB, VALIDATION_CATEGORY: no signature */
+	default:					/* the rest needs a signature of the kernel's kind: CPUTYPE and the others */
 		error = ENOENT;
 		break;
 	}
