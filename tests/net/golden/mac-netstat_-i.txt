@@ -1,0 +1,19 @@
+Name       Mtu   Network       Address            Ipkts Ierrs    Opkts Oerrs  Coll
+lo0        16384 <Link#1>                           405     0      405     0     0
+lo0        16384 127           localhost            405     -      405     -     -
+lo0        16384 localhost   ::1                    405     -      405     -     -
+lo0        16384 mac.local   fe80:1::1              405     -      405     -     -
+gif0*      1280  <Link#2>                             0     0        0     0     0
+stf0*      1280  <Link#3>                             0     0        0     0     0
+XHC5*      0     <Link#4>                             0     0        0     0     0
+en0        1500  <Link#5>    52:54:00:6d:a3:77   294858     0   258621     0     0
+en0        1500  mac.local   fe80:5::fc:785:d9   294858     -   258621     -     -
+en0        1500  10.0.2/24     10.0.2.15         294858     -   258621     -     -
+utun0      1500  <Link#6>                             0     0        1     0     0
+utun0      1500  mac.local   fe80:6::8f30:8139        0     -        1     -     -
+utun1      1380  <Link#7>                             0     0        3     0     0
+utun1      1380  mac.local   fe80:7::fc73:3102        0     -        3     -     -
+utun2      2000  <Link#8>                             0     0        4     0     0
+utun2      2000  mac.local   fe80:8::e4ce:3abb        0     -        4     -     -
+utun3      1000  <Link#9>                             0     0        3     0     0
+utun3      1000  mac.local   fe80:9::ce81:b1c:        0     -        3     -     -

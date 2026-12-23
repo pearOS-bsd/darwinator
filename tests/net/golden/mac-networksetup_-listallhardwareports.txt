@@ -1,0 +1,7 @@
+
+Hardware Port: Ethernet
+Device: en0
+Ethernet Address: 52:54:00:6d:a3:77
+
+VLAN Configurations
+===================

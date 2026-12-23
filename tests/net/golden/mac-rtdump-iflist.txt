@@ -1,0 +1,229 @@
+=== op 3
+estimate>=len: yes
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x8049 index=1 mtu=16384 type=24 hdrlen=4 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+msg len=60 version=5 type=12 NEWADDR addrs=0xa4 flags=0x1 index=1 metric=0
+    rtax[2] len=5 fam=2 in 255.0.0.0
+    rtax[5] len=16 fam=2 in 127.0.0.1
+    rtax[7] len=16 fam=2 in 127.0.0.1
+msg len=104 version=5 type=12 NEWADDR addrs=0xa4 flags=0x1 index=1 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:ffff scope=0
+    rtax[5] len=28 fam=30 in6 0000:0000:..:0001 scope=0
+    rtax[7] len=28 fam=30 in6 0000:0000:..:0001 scope=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=1 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0001:..:0001 scope=0
+    rtax[7] len=0 fam=0
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x8010 index=2 mtu=1280 type=55 hdrlen=0 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=2 type=55 nlen=4 alen=0 slen=0
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x0 index=3 mtu=1280 type=57 hdrlen=0 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=3 type=57 nlen=4 alen=0 slen=0
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x0 index=4 mtu=0 type=1 hdrlen=0 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=4 type=1 nlen=4 alen=0 slen=0
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x8863 index=5 mtu=1500 type=6 hdrlen=14 addrlen=6 baud=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+msg len=76 version=5 type=12 NEWADDR addrs=0x24 flags=0x100 index=5 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0005:..:0500 scope=0
+msg len=60 version=5 type=12 NEWADDR addrs=0xa4 flags=0x101 index=5 metric=0
+    rtax[2] len=7 fam=2 in 255.255.255.0
+    rtax[5] len=16 fam=2 in 10.0.2.15
+    rtax[7] len=16 fam=2 in 10.0.2.255
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x8051 index=6 mtu=1500 type=1 hdrlen=0 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=6 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=6 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0006:..:d00b scope=0
+    rtax[7] len=0 fam=0
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x8051 index=7 mtu=1380 type=1 hdrlen=0 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=7 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=7 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0007:..:e587 scope=0
+    rtax[7] len=0 fam=0
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x8051 index=8 mtu=2000 type=1 hdrlen=0 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=8 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=8 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0008:..:b2e4 scope=0
+    rtax[7] len=0 fam=0
+msg len=132 version=5 type=14 IFINFO addrs=0x10 flags=0x8051 index=9 mtu=1000 type=1 hdrlen=0 addrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=9 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=9 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0009:..:069e scope=0
+    rtax[7] len=0 fam=0
+=== op 6
+estimate>=len: yes
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x8049 index=1 sndlen=0 maxlen=256 mtu=16384 type=24 hdrlen=4 baud=0
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+msg len=60 version=5 type=12 NEWADDR addrs=0xa4 flags=0x1 index=1 metric=0
+    rtax[2] len=5 fam=2 in 255.0.0.0
+    rtax[5] len=16 fam=2 in 127.0.0.1
+    rtax[7] len=16 fam=2 in 127.0.0.1
+msg len=104 version=5 type=12 NEWADDR addrs=0xa4 flags=0x1 index=1 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:ffff scope=0
+    rtax[5] len=28 fam=30 in6 0000:0000:..:0001 scope=0
+    rtax[7] len=28 fam=30 in6 0000:0000:..:0001 scope=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=1 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0001:..:0001 scope=0
+    rtax[7] len=0 fam=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=1 refcount=1
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0001:..:00fb scope=0
+msg len=56 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=1 refcount=1
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+    rtax[5] len=16 fam=2 in 224.0.0.251
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=1 refcount=1
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0001:..:4ca8 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=1 refcount=1
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff01:0001:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=1 refcount=1
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0001:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=1 refcount=1
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0001:..:0001 scope=0
+msg len=56 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=1 refcount=1
+    rtax[4] len=20 fam=18 dl idx=1 type=24 nlen=3 alen=0 slen=0
+    rtax[5] len=16 fam=2 in 224.0.0.1
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x8010 index=2 sndlen=0 maxlen=0 mtu=1280 type=55 hdrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=2 type=55 nlen=4 alen=0 slen=0
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x0 index=3 sndlen=0 maxlen=0 mtu=1280 type=57 hdrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=3 type=57 nlen=4 alen=0 slen=0
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x0 index=4 sndlen=0 maxlen=0 mtu=0 type=1 hdrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=4 type=1 nlen=4 alen=0 slen=0
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x8863 index=5 sndlen=0 maxlen=128 mtu=1500 type=6 hdrlen=14 baud=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+msg len=76 version=5 type=12 NEWADDR addrs=0x24 flags=0x100 index=5 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0005:..:0500 scope=0
+msg len=60 version=5 type=12 NEWADDR addrs=0xa4 flags=0x101 index=5 metric=0
+    rtax[2] len=7 fam=2 in 255.255.255.0
+    rtax[5] len=16 fam=2 in 10.0.2.15
+    rtax[7] len=16 fam=2 in 10.0.2.255
+msg len=76 version=5 type=19 NEWMADDR2 addrs=0x32 flags=0x0 index=5 refcount=1
+    rtax[1] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=16 fam=2 in 224.0.0.251
+msg len=60 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=5 refcount=1
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+msg len=88 version=5 type=19 NEWMADDR2 addrs=0x32 flags=0x0 index=5 refcount=1
+    rtax[1] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0005:..:00fb scope=0
+msg len=60 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=5 refcount=1
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+msg len=76 version=5 type=19 NEWMADDR2 addrs=0x32 flags=0x0 index=5 refcount=1
+    rtax[1] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=16 fam=2 in 224.0.0.1
+msg len=60 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=5 refcount=1
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+msg len=60 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=5 refcount=1
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+msg len=88 version=5 type=19 NEWMADDR2 addrs=0x32 flags=0x0 index=5 refcount=1
+    rtax[1] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=28 fam=30 in6 ff01:0005:..:0001 scope=0
+msg len=88 version=5 type=19 NEWMADDR2 addrs=0x32 flags=0x0 index=5 refcount=1
+    rtax[1] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0005:..:36c6 scope=0
+msg len=60 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=5 refcount=1
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+msg len=88 version=5 type=19 NEWMADDR2 addrs=0x32 flags=0x0 index=5 refcount=1
+    rtax[1] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0005:..:0001 scope=0
+msg len=60 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=5 refcount=2
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+msg len=88 version=5 type=19 NEWMADDR2 addrs=0x32 flags=0x0 index=5 refcount=1
+    rtax[1] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0005:..:0500 scope=0
+msg len=60 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=5 refcount=1
+    rtax[4] len=20 fam=18 dl idx=5 type=6 nlen=3 alen=6 slen=0
+    rtax[5] len=20 fam=18 dl idx=0 type=0 nlen=0 alen=6 slen=0
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x8051 index=6 sndlen=3 maxlen=128 mtu=1500 type=1 hdrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=6 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=6 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0006:..:d00b scope=0
+    rtax[7] len=0 fam=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=6 refcount=1
+    rtax[4] len=20 fam=18 dl idx=6 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff01:0006:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=6 refcount=1
+    rtax[4] len=20 fam=18 dl idx=6 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0006:..:36c6 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=6 refcount=1
+    rtax[4] len=20 fam=18 dl idx=6 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0006:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=6 refcount=1
+    rtax[4] len=20 fam=18 dl idx=6 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0006:..:d00b scope=0
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x8051 index=7 sndlen=0 maxlen=128 mtu=1380 type=1 hdrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=7 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=7 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0007:..:e587 scope=0
+    rtax[7] len=0 fam=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=7 refcount=1
+    rtax[4] len=20 fam=18 dl idx=7 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff01:0007:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=7 refcount=1
+    rtax[4] len=20 fam=18 dl idx=7 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0007:..:36c6 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=7 refcount=1
+    rtax[4] len=20 fam=18 dl idx=7 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0007:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=7 refcount=1
+    rtax[4] len=20 fam=18 dl idx=7 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0007:..:e587 scope=0
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x8051 index=8 sndlen=0 maxlen=128 mtu=2000 type=1 hdrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=8 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=8 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0008:..:b2e4 scope=0
+    rtax[7] len=0 fam=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=8 refcount=1
+    rtax[4] len=20 fam=18 dl idx=8 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff01:0008:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=8 refcount=1
+    rtax[4] len=20 fam=18 dl idx=8 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0008:..:36c6 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=8 refcount=1
+    rtax[4] len=20 fam=18 dl idx=8 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0008:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=8 refcount=1
+    rtax[4] len=20 fam=18 dl idx=8 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0008:..:b2e4 scope=0
+msg len=180 version=5 type=18 IFINFO2 addrs=0x10 flags=0x8051 index=9 sndlen=0 maxlen=128 mtu=1000 type=1 hdrlen=0 baud=0
+    rtax[4] len=20 fam=18 dl idx=9 type=1 nlen=5 alen=0 slen=0
+msg len=80 version=5 type=12 NEWADDR addrs=0xa4 flags=0x100 index=9 metric=0
+    rtax[2] len=28 fam=30 in6 ffff:ffff:..:0000 scope=0
+    rtax[5] len=28 fam=30 in6 fe80:0009:..:069e scope=0
+    rtax[7] len=0 fam=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=9 refcount=1
+    rtax[4] len=20 fam=18 dl idx=9 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff01:0009:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=9 refcount=1
+    rtax[4] len=20 fam=18 dl idx=9 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0009:..:36c6 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=9 refcount=1
+    rtax[4] len=20 fam=18 dl idx=9 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0009:..:0001 scope=0
+msg len=68 version=5 type=19 NEWMADDR2 addrs=0x30 flags=0x0 index=9 refcount=1
+    rtax[4] len=20 fam=18 dl idx=9 type=1 nlen=5 alen=0 slen=0
+    rtax[5] len=28 fam=30 in6 ff02:0009:..:069e scope=0
+=== op 1 2

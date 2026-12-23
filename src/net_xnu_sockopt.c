@@ -77,8 +77,13 @@ nxnu_ip_name(int name, int *out)
 static int
 nxnu_sol_name(int name, int *out)
 {
-	if (name <= 0x1008 || name == 0x1015 || name == 0x1016) {	/* DEBUG .. TYPE: the same */
-		*out = name;
+	switch (name) {
+	case 0x1: case 0x2: case 0x4: case 0x8: case 0x10: case 0x20: case 0x40: case 0x80: case 0x100: case 0x200: case 0x400: case 0x1000:
+	case 0x1001: case 0x1002: case 0x1003: case 0x1004: case 0x1005: case 0x1006: case 0x1007: case 0x1008:
+		*out = name;			/* DEBUG .. TYPE: the same on both (not 0x800, which is SO_TIMESTAMP_MONOTONIC here and SO_NOSIGPIPE there) */
+		return (M_MAP);
+	case 0x1022:
+		*out = SO_NOSIGPIPE;
 		return (M_MAP);
 	}
 	if (name == X_SO_LINGER_SEC) {
