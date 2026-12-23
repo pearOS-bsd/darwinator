@@ -1385,9 +1385,10 @@ struct darwin_attrlist {
 #define	DA_FILE_TOTALSIZE	0x00000002
 #define	DA_FILE_ALLOCSIZE	0x00000004
 #define	DA_FILE_IOBLOCKSIZE	0x00000008
+#define	DA_FILE_DEVTYPE		0x00000020
 #define	DA_FILE_DATALENGTH	0x00000200
 #define	DA_FILE_DATAALLOCSIZE	0x00000400
-#define	DA_FILE_SUPPORTED	(DA_FILE_LINKCOUNT | DA_FILE_TOTALSIZE | DA_FILE_ALLOCSIZE | DA_FILE_IOBLOCKSIZE | \
+#define	DA_FILE_SUPPORTED	(DA_FILE_DEVTYPE | DA_FILE_LINKCOUNT | DA_FILE_TOTALSIZE | DA_FILE_ALLOCSIZE | DA_FILE_IOBLOCKSIZE | \
 	DA_FILE_DATALENGTH | DA_FILE_DATAALLOCSIZE)
 
 /* the attributes of a volume (ATTR_VOL_*): LaunchServices tells the volume of a file by its UUID, and drops what it cannot place.  The UUIDs are those of a Mac's
@@ -1807,6 +1808,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (file & DA_FILE_TOTALSIZE)	PUT64(sb.st_size);
 		if (file & DA_FILE_ALLOCSIZE)	PUT64(sb.st_blocks * 512);
 		if (file & DA_FILE_IOBLOCKSIZE)	PUT32(sb.st_blksize);
+		if (file & DA_FILE_DEVTYPE)	PUT32((S_ISCHR(sb.st_mode) || S_ISBLK(sb.st_mode)) ? darwin_from_dev(sb.st_rdev) : 0);	/* returned for every file (macOS 26.7.2); fts(3) reads a fixed record, without it ls -l prints garbage sizes */
 		if (file & DA_FILE_DATALENGTH)	PUT64(sb.st_size);
 		if (file & DA_FILE_DATAALLOCSIZE) PUT64(sb.st_blocks * 512);
 		if (al.forkattr & 0x4)		{ relref = p; p += 8; }			/* RELPATH, NOFIRMLINKPATH: attrrefs (the strings follow the fixed part) */
@@ -1917,6 +1919,136 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 	return (error);
 }
 
+
+/*
+ * setattrlist(2), fsetattrlist, setattrlistat: the attributes XNU lets a program write with them.  utimensat(), lchflags(), touch, cp -p, mv and rm -f go through
+ * these in Apple's libc.  The buffer holds the attributes in the order of their bits, without a length.  CRTIME and CHGTIME are taken and not stored (the file
+ * system keeps its own); any other attribute is ENOTSUP, as on a file system that has not got it.
+ */
+#define	DA_CMN_SETTABLE	(DA_CMN_CRTIME | DA_CMN_MODTIME | DA_CMN_CHGTIME | DA_CMN_ACCTIME | DA_CMN_OWNERID | DA_CMN_GRPID | DA_CMN_ACCESSMASK | DA_CMN_FLAGS)
+#define	DA_FSOPT_NOFOLLOW	0x00000001
+
+static int
+attr_set_flags(struct thread *td, int fd, const char *upath, int atflag, uint32_t flags)
+{
+	if (upath == NULL) {
+		struct fchflags_args fa;
+
+		bzero(&fa, sizeof(fa));
+		fa.fd = fd; fa.flags = flags;
+		return (sys_fchflags(td, &fa));
+	} else {
+		struct chflagsat_args ca;
+
+		bzero(&ca, sizeof(ca));
+		ca.fd = fd; ca.path = upath; ca.flags = flags; ca.atflag = atflag;
+		return (sys_chflagsat(td, &ca));
+	}
+}
+
+static int
+attr_set(struct thread *td, int fd, const char *upath, const void *ualist, const void *ubuf, size_t size, int options)
+{
+	struct darwin_attrlist al;
+	struct timespec ts[2];
+	char kbuf[96], *p = kbuf;
+	uint32_t cmn, uid = (uint32_t)-1, gid = (uint32_t)-1, mode = 0, flags = 0;
+	int atflag = (options & DA_FSOPT_NOFOLLOW) ? AT_SYMLINK_NOFOLLOW : 0, error;
+	size_t need = 0;
+
+	error = copyin(ualist, &al, sizeof(al));
+	if (error != 0)
+		return (error);
+	if (al.bitmapcount != 5)
+		return (EINVAL);
+	cmn = al.commonattr;
+	if ((cmn & ~DA_CMN_SETTABLE) != 0 || al.volattr != 0 || al.dirattr != 0 || al.fileattr != 0 || al.forkattr != 0)
+		return (ENOTSUP);
+	need += (cmn & DA_CMN_CRTIME) ? 16 : 0;
+	need += (cmn & DA_CMN_MODTIME) ? 16 : 0;
+	need += (cmn & DA_CMN_CHGTIME) ? 16 : 0;
+	need += (cmn & DA_CMN_ACCTIME) ? 16 : 0;
+	need += (cmn & DA_CMN_OWNERID) ? 4 : 0;
+	need += (cmn & DA_CMN_GRPID) ? 4 : 0;
+	need += (cmn & DA_CMN_ACCESSMASK) ? 4 : 0;
+	need += (cmn & DA_CMN_FLAGS) ? 4 : 0;
+	if (size < need)
+		return (EINVAL);
+	error = copyin(ubuf, kbuf, need);
+	if (error != 0)
+		return (error);
+	ts[0].tv_sec = ts[1].tv_sec = 0;
+	ts[0].tv_nsec = ts[1].tv_nsec = UTIME_OMIT;	/* [0] access, [1] modification */
+#define	GETTS(t)	do { uint64_t v_[2]; memcpy(v_, p, 16); p += 16; (t).tv_sec = (time_t)v_[0]; (t).tv_nsec = (long)v_[1]; } while (0)
+#define	GET32(v)	do { memcpy(&(v), p, 4); p += 4; } while (0)
+	if (cmn & DA_CMN_CRTIME)	p += 16;
+	if (cmn & DA_CMN_MODTIME)	GETTS(ts[1]);
+	if (cmn & DA_CMN_CHGTIME)	p += 16;
+	if (cmn & DA_CMN_ACCTIME)	GETTS(ts[0]);
+	if (cmn & DA_CMN_OWNERID)	GET32(uid);
+	if (cmn & DA_CMN_GRPID)		GET32(gid);
+	if (cmn & DA_CMN_ACCESSMASK)	GET32(mode);
+	if (cmn & DA_CMN_FLAGS)		GET32(flags);
+#undef GETTS
+#undef GET32
+	/* flags that take the immutable and append-only bits away go first, flags that set them go last */
+	if ((cmn & DA_CMN_FLAGS) && !(flags & (UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND))) {
+		error = attr_set_flags(td, fd, upath, atflag, flags);
+		if (error != 0)
+			return (error);
+		cmn &= ~DA_CMN_FLAGS;
+	}
+	if (cmn & (DA_CMN_MODTIME | DA_CMN_ACCTIME)) {
+		error = upath != NULL ? kern_utimensat(td, fd, upath, UIO_USERSPACE, ts, UIO_SYSSPACE, atflag) : kern_futimens(td, fd, ts, UIO_SYSSPACE);
+		if (error != 0)
+			return (error);
+	}
+	if (cmn & (DA_CMN_OWNERID | DA_CMN_GRPID)) {
+		if (upath != NULL)
+			error = kern_fchownat(td, fd, upath, UIO_USERSPACE, (int)uid, (int)gid, atflag);
+		else {
+			struct fchown_args oa;
+
+			bzero(&oa, sizeof(oa));
+			oa.fd = fd; oa.uid = (int)uid; oa.gid = (int)gid;
+			error = sys_fchown(td, &oa);
+		}
+		if (error != 0)
+			return (error);
+	}
+	if (cmn & DA_CMN_ACCESSMASK) {
+		if (upath != NULL)
+			error = kern_fchmodat(td, fd, upath, UIO_USERSPACE, mode & ALLPERMS, atflag);
+		else {
+			struct fchmod_args ma;
+
+			bzero(&ma, sizeof(ma));
+			ma.fd = fd; ma.mode = mode & ALLPERMS;
+			error = sys_fchmod(td, &ma);
+		}
+		if (error != 0)
+			return (error);
+	}
+	return ((cmn & DA_CMN_FLAGS) ? attr_set_flags(td, fd, upath, atflag, flags) : 0);
+}
+
+static int
+darwin_setattrlist(struct thread *td, struct darwin_args *uap)		/* (path, alist, buffer, size, options) */
+{
+	return (attr_set(td, AT_FDCWD, (const char *)uap->a[0], (const void *)uap->a[1], (const void *)uap->a[2], (size_t)uap->a[3], (int)uap->a[4]));
+}
+
+static int
+darwin_fsetattrlist(struct thread *td, struct darwin_args *uap)		/* (fd, alist, buffer, size, options) */
+{
+	return (attr_set(td, (int)uap->a[0], NULL, (const void *)uap->a[1], (const void *)uap->a[2], (size_t)uap->a[3], (int)uap->a[4]));
+}
+
+static int
+darwin_setattrlistat(struct thread *td, struct darwin_args *uap)	/* (dirfd, path, alist, buffer, size, options) */
+{
+	return (attr_set(td, (int)uap->a[0] == -2 ? AT_FDCWD : (int)uap->a[0], (const char *)uap->a[1], (const void *)uap->a[2], (const void *)uap->a[3], (size_t)uap->a[4], (int)uap->a[5]));
+}
 
 /* getattrlistbulk(fd, alist, buffer, size, options): the entries of a directory, each with the attributes (the form of getattrlist, with ATTR_CMN_RETURNED_ATTRS); the count comes back, 0 at the end */
 static int
@@ -2084,6 +2216,9 @@ static const struct {
 } darwin_event[] = {
 #define	E(num, nargs, fn, ev, name)	{ (num), (nargs), (sy_call_t *)(fn), (ev), (name) }
 	E(220, 5, darwin_getattrlist,	AUE_GETATTRLIST,	"getattrlist"),
+	E(221, 5, darwin_setattrlist,	AUE_SETATTRLIST,	"setattrlist"),
+	E(229, 5, darwin_fsetattrlist,	AUE_SETATTRLIST,	"fsetattrlist"),
+	E(524, 6, darwin_setattrlistat,	AUE_SETATTRLIST,	"setattrlistat"),
 	E(228, 5, darwin_fgetattrlist,	AUE_GETATTRLIST,	"fgetattrlist"),
 	E(476, 6, darwin_getattrlistat,	AUE_GETATTRLIST,	"getattrlistat"),
 	E(410, 1, darwin_sigsuspend,	AUE_SIGSUSPEND,		"sigsuspend_nocancel"),

@@ -1489,7 +1489,7 @@ fse_wrap(struct thread *td, struct darwin_args *uap)
 			}
 		} else if (watch && (kp1 != NULL || kind == K_FCHMOD || kind == K_FCHOWN || kind == K_FCHFLAGS || kind == K_FUTIMES ||
 		    kind == K_FTRUNCATE || kind == K_FSETXATTR || kind == K_FREMOVEXATTR)) {
-			if (kind == K_UNLINKAT && (uap->a[2] & DARWIN_AT_REMOVEDIR) == 0 && pre.have && S_ISDIR(pre.fi.mode))
+			if (kind == K_UNLINKAT && (uap->a[2] & (DARWIN_AT_REMOVEDIR | 0x0100 /* REMOVEDIR_DATALESS */)) == 0 && pre.have && S_ISDIR(pre.fi.mode))
 				pre.have = false;
 			fse_after(td, kind, uap, &pre, kp1, kp2);
 		}

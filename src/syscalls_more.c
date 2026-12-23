@@ -42,6 +42,12 @@
 #include <vm/vm.h>
 #include <vm/vm_param.h>
 #include <bsm/audit_kevents.h>
+#include <ufs/ufs/quota.h>
+#include <ufs/ufs/inode.h>
+#include <ufs/ufs/extattr.h>
+#include <ufs/ufs/ufsmount.h>
+#include <ufs/ffs/fs.h>
+#include <ufs/ffs/ffs_extern.h>
 
 #include "darwinator.h"
 #include "darwin_abi.h"
@@ -583,10 +589,10 @@ darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
 
 	if (bufsize == 0)
 		return (EINVAL);
+	uint32_t fsid[2] = { 0, 0 };
+
 	{
 		char *kp = malloc(MAXPATHLEN, M_DARWIN, M_WAITOK);
-
-		uint32_t fsid[2] = { 0, 0 };
 
 		if (uap->a[2] == 0 || copyin((void *)uap->a[2], fsid, sizeof(fsid)) != 0)
 			fsid[0] = 0;
@@ -603,10 +609,28 @@ darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
 	}
 	if (strcmp(mp->mnt_vfc->vfc_name, "cd9660") == 0)		/* the root of the ISO: its VGET takes the number as a block offset and hands back garbage vnodes whose path walk never ends (vn_fullpath spun in the kernel, the process could not be killed) */
 		return (ENOENT);
+	/* only the root volume is looked up by number: an id of another volume (the msdos cache disk, say) is not an inode here, and ffs_vget of a number that is not in use
+	 * hands back a vnode whose path walk never ends (dyldcheck on a UFS root hung the boot, unkillable) */
+	if (fsid[0] != 0 && fsid[0] != 16777225 && fsid[0] != 16777231)
+		return (ENOENT);
+	/* UFS hands a vnode out for any number: one past the file system reads wild and one that is free leaves a vnode of no type in the cache (a later allocation of the
+	 * number finds it).  Ask the cylinder group map first. */
+	if (strcmp(mp->mnt_vfc->vfc_name, "ufs") == 0) {
+		struct ufsmount *ump = VFSTOUFS(mp);
+
+		if ((uint64_t)uap->a[3] < UFS_ROOTINO || ffs_checkfreefile(ump->um_fs, ump->um_devvp, (ino_t)uap->a[3]) != 0)
+			return (ENOENT);
+	}
 	if ((error = VFS_VGET(mp, (ino_t)uap->a[3], LK_SHARED, &vp)) != 0)
 		return (error == EOPNOTSUPP ? ENOTSUP : (error == ENOENT || error == ESTALE ? ENOENT : error));
+	if (vp->v_type == VNON || vp->v_type == VBAD) {	/* not a file: the number was free */
+		vgone(vp);
+		vput(vp);
+		return (ENOENT);
+	}
+	VOP_UNLOCK(vp);		/* vn_fullpath takes vnode locks itself: it must not be called with one held */
 	error = vn_fullpath(vp, &fullpath, &freepath);
-	vput(vp);
+	vrele(vp);
 	if (error == 0) {
 		l = strlen(fullpath) + 1;
 		if (l > bufsize)
