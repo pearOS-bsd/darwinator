@@ -541,6 +541,13 @@ darwin_csrctl(struct thread *td, struct darwin_args *uap)
 	return ((config & mask) == mask ? 0 : EPERM);
 }
 
+/* Bits that amfi_check_dyld_policy_self adds to what it allows (0: none): a test switch, kern.darwinator.amfi_dyld_extra=0x200 is AMFI_DYLD_OUTPUT_ALLOW_LIBSYSTEM_OVERRIDE,
+ * which dyld 1387 wants before DYLD_LIBRARY_PATH may replace libxpc ("cannot override a protected system dylib").  Set at 0x200 every program of the VM died in
+ * libSystem_initializer (libdispatch_init patched to dyld's bad-root marker 0xbad4007), so it stays 0 until the cause is found. */
+SYSCTL_DECL(_kern_darwinator);
+static int darwin_amfi_dyld_extra;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, amfi_dyld_extra, CTLFLAG_RW, &darwin_amfi_dyld_extra, 0, "extra bits of the dyld policy answered to amfi_check_dyld_policy_self");
+
 /* __mac_syscall(policy, call, arg) (381): the calls to a policy of the MAC framework; "Sandbox" is asked by libsandbox (sandbox_init and the checks), no policy is loaded here, so all of them succeed.  Logged at kern.darwinator.debug >= 1. */
 static int
 darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
@@ -559,7 +566,7 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 
 		memset(pol, 0, sizeof(pol));
 		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "AMFI") == 0 && copyin((void *)uap->a[2], &a, sizeof(a)) == 0 && a.out != 0) {
-			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : 0xff;	/* restricted by System Integrity Protection: @-paths only */
+			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : (0xff | (uint64_t)darwin_amfi_dyld_extra);	/* restricted by System Integrity Protection: @-paths only */
 
 			(void)copyout(&all, (void *)(uintptr_t)a.out, sizeof(all));
 		}
