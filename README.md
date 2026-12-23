@@ -150,7 +150,7 @@ serves it.  What needs `=1`: libxpc's peer requirements (`xpc_peer_requirement_c
 
 **Lab stack with libxpc of `pearOS-bsd/libxpc`** (`tests/lab/`, own launchd tree, `DYLD_LIBRARY_PATH` of our libxpc for launchd and its jobs; Apple's libxpc as the control, same scripts):
 daemons of d (notifyd, wsbridge, cfprefsd daemon and agent, opendirectoryd, coreservicesd, launchservicesd, usernoted, distnoted, tccd, ...), SystemUIServer, ControlCenter, Dock and Finder ran 90 s
-on both with the same set of processes at the end; **no stub of our libxpc was called** (`PEAR_XPC_STUBLOG` stayed empty); the screenshot of the headless WindowServer is identical, pixel for pixel
+on both (22 processes with Apple's libxpc, 14 with ours: the difference is the on-demand jobs named below); **no stub of our libxpc was called** (`PEAR_XPC_STUBLOG` stayed empty); the screenshot of the headless WindowServer is identical, pixel for pixel
 (an empty desktop with the menu bar: nothing is drawn by this WindowServer).  Difference: with Apple's libxpc the Dock goes on to check in its services (`com.apple.dock.*`) and asks for
 `iconservices`, `analyticsd`, `dmd.policy`, `uninstall.service` and the user `cfprefsd.agent`, which starts the on-demand jobs behind them; with ours the Dock stays in a `mach_msg` wait after its
 first lookups and does not (open: why, the first thing to look at).  Not in the lab: QuickLook and ViewBridge (their programs are not installed on the VM).
