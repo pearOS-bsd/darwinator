@@ -851,6 +851,9 @@ int cmain(void)
 	  al[1] = 0x00040000; sa.mt[0] = 0; r = S(221, "/tmp/dsc/a", al, &sa.flags, 4, 0, 0); check("setattrlist: flags (lchflags)", r == 0, r);
 	  S(SYS_mkdir_extended, "/tmp/dsc/dl", -1, -1, 0755, 0, 0);
 	  check("unlinkat with AT_REMOVEDIR_DATALESS removes a directory (rm -r)", S(472 /* unlinkat */, -2, "/tmp/dsc/dl", 0x100, 0, 0, 0) == 0, 0); }
+	{ struct { u64 sec; unsigned int usec, pad; } tv3[2] = { { 1000000, 0, 0xdeadbeef }, { 2000000, 0, 0xdeadbeef } }; struct dstat64 sst;	/* the padding of Darwin's timeval holds anything */
+	  r = S(SYS_utimes, "/tmp/dsc/a", tv3, 0, 0, 0, 0); S(SYS_stat64, "/tmp/dsc/a", &sst, 0, 0, 0, 0);
+	  check("utimes with garbage in the padding of tv_usec", r == 0 && sst.mt[0] == 2000000, r); }
 	check("ptrace PT_DENY_ATTACH is accepted", S(SYS_ptrace, 31, 0, 0, 0, 0, 0) == 0, 0);
 	check("kdebug_trace is accepted", S(SYS_kdebug_trace, 0, 0, 0, 0, 0, 0) == 0, 0);
 	{ i64 shm = S(SYS_shm_open, "/dsc_shm", 2 | O_CREAT, 0600, 0, 0, 0); check("shm_open", shm >= 0, shm); if (shm >= 0) S(SYS_close, shm, 0, 0, 0, 0, 0); check("shm_unlink", S(SYS_shm_unlink, "/dsc_shm", 0, 0, 0, 0, 0) == 0, 0); }
