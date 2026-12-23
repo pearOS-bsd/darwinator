@@ -644,7 +644,7 @@ loaded:
 		if (nsc < 2 || maxosc < 1 || inlen < 16 || inlen % 8 || (b = bag_get((int32_t)sc[0])) == NULL) { r = KIO_BADARG; break; }
 		c = (int)(sc[1] & 0x1f);
 		if (c >= NCLASS || !b->cl[c].have || b->cl[c].ktyp != 0) { r = KIO_NOTFOUND; break; }
-		if (b->locked && c != 8 && c != 11) { r = KIO_NOTREADY; break; }
+		if (b->locked && c != 8 && c != 11) { r = KIO_NOPERM; break; }		/* secd: kAKSReturnNoPermission is "Keychain is locked": errSecInteractionNotAllowed */
 		if (maxout < inlen + 8 || kw_wrap(b->ck[c], 32, in, inlen, out)) { r = KIO_BADARG; break; }
 		*outlen = inlen + 8; osc[0] = (uint64_t)c; *nosc = 1; r = KIO_OK; break;
 	}
@@ -654,7 +654,7 @@ loaded:
 		if (nsc < 2 || inlen < 24 || inlen % 8 || (b = bag_get((int32_t)sc[0])) == NULL) { r = KIO_BADARG; break; }
 		c = (int)(sc[1] & 0x1f);
 		if (c >= NCLASS || !b->cl[c].have || b->cl[c].ktyp != 0) { r = KIO_NOTFOUND; break; }
-		if (b->locked && c != 8 && c != 11) { r = KIO_NOTREADY; break; }
+		if (b->locked && c != 8 && c != 11) { r = KIO_NOPERM; break; }		/* secd: kAKSReturnNoPermission is "Keychain is locked": errSecInteractionNotAllowed */
 		if (maxout < inlen - 8) { r = KIO_BADARG; break; }
 		if (kw_unwrap(b->ck[c], 32, in, inlen, out)) { r = KIO_DECODE; break; }
 		*outlen = inlen - 8; r = KIO_OK; break;
