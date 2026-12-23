@@ -39,6 +39,7 @@
 #define	DARWIN_AT_SYMLINK_NOFOLLOW	0x0020
 #define	DARWIN_AT_SYMLINK_FOLLOW	0x0040
 #define	DARWIN_AT_REMOVEDIR		0x0080
+#define	DARWIN_AT_REMOVEDIR_DATALESS	0x0100
 
 static int
 dfd(int64_t fd)
@@ -55,6 +56,7 @@ dat(int64_t d)
 	if (d & DARWIN_AT_SYMLINK_NOFOLLOW)	f |= AT_SYMLINK_NOFOLLOW;
 	if (d & DARWIN_AT_SYMLINK_FOLLOW)	f |= AT_SYMLINK_FOLLOW;
 	if (d & DARWIN_AT_REMOVEDIR)		f |= AT_REMOVEDIR;
+	if (d & DARWIN_AT_REMOVEDIR_DATALESS)	f |= AT_REMOVEDIR;	/* removefile(3), so rm -r: no file is dataless here, so it is a directory removal (as unlink it failed with EPERM) */
 	return (f);
 }
 
