@@ -238,7 +238,7 @@ aks_file_io(const char *path, void *buf, size_t len, int write)
 	if (vp->v_type != VREG)
 		error = EINVAL;
 	else
-		error = vn_rdwr(write ? UIO_WRITE : UIO_READ, vp, buf, len, 0, UIO_SYSSPACE, IO_NODELOCKED | (write ? IO_SYNC : 0), td->td_ucred, NOCRED, &resid, td);
+		error = vn_rdwr(write ? UIO_WRITE : UIO_READ, vp, buf, len, 0, UIO_SYSSPACE, (write ? IO_SYNC : 0), td->td_ucred, NOCRED, &resid, td);
 	if (error == 0 && resid != 0)
 		error = EIO;
 	vn_close(vp, flags, td->td_ucred, td);
@@ -559,6 +559,7 @@ darwin_aks_call(struct thread *td, uint32_t sel, const uint64_t *sc, uint32_t ns
 		return (KIO_NOTPRIV);
 	}
 	sx_xlock(&aks_mtx);
+	aks_uid_init();					/* the device key before any bag is made or opened */
 	aks_session = td->td_ucred->cr_uid != 0 ? (int64_t)td->td_ucred->cr_uid : 0;	/* root has no session bag of its own: handle 0 is the device bag for it */
 	switch (sel) {
 	case 0:						/* open the user client */
