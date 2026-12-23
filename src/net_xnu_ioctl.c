@@ -673,6 +673,23 @@ nxnu_ioctl(struct thread *td, int fd, u_long com, void *uaddr, bool *handled)
 	case NI_SIOCGIFSTAT_ICMP6:
 		error = nxnu_in6_ifreq(td, fd, com, uaddr);
 		break;
+	case NI_SIOCIFCREATE:
+	case NI_SIOCIFCREATE2:
+	case NI_SIOCIFDESTROY: {
+		struct ifreq b;
+
+		if (IOCPARM_LEN(com) != sizeof(r) || (error = copyin(uaddr, &r, sizeof(r))) != 0)
+			break;
+		memset(&b, 0, sizeof(b));
+		memcpy(b.ifr_name, r.ifr_name, NXNU_IFNAMSIZ);
+		/* XNU's numbers 120 (create), 122 (create with data) and 121 (destroy) are FreeBSD's 122, 124 and 121 */
+		error = kern_ioctl(td, fd, op == NI_SIOCIFCREATE ? SIOCIFCREATE : op == NI_SIOCIFCREATE2 ? SIOCIFCREATE2 : SIOCIFDESTROY, (caddr_t)&b);
+		if (error == 0 && op != NI_SIOCIFDESTROY) {		/* the name that was made ("lo" became lo1) */
+			memcpy(r.ifr_name, b.ifr_name, NXNU_IFNAMSIZ);
+			error = copyout(&r, uaddr, sizeof(r));
+		}
+		break;
+	}
 	case NI_SIOCAIFADDR:
 		if (IOCPARM_LEN(com) == sizeof(struct nxnu_ifaliasreq))
 			error = nxnu_aifaddr(td, fd, uaddr);

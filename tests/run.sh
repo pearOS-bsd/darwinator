@@ -54,6 +54,14 @@ if sh tests/build-c.sh $T/scmrights "" tests/c/scmrights.c; then
 	[ $st -eq 0 ] && echo "ok   scmrights (sendmsg/recvmsg control data)" || { echo "FAIL scmrights: status $st"; fail=1; }
 else echo "FAIL building scmrights"; fail=1; fi
 
+# the network interface of XNU (sysctl PF_ROUTE, interface ioctls, routing socket, kernel events, socket options): src/net_xnu_*.c
+if sh tests/build-c.sh $T/netxnu "" tests/c/netxnu.c; then
+	out="$($T/netxnu 2>&1)"; st=$?
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+	[ $st -eq 0 ] && echo "ok   netxnu (XNU's network interface)" || { echo "FAIL netxnu: $st failure(s)"; fail=1; }
+else echo "FAIL building netxnu"; fail=1; fi
+
 # a process with parked threads of the workqueue pool is ended by SIGKILL (a parked thread that took the signal spun in the kernel for ever; x86-64 only)
 if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
 	out="$($T/wqkill 2>&1)"; st=$?
