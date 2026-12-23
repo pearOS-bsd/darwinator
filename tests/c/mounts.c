@@ -7,10 +7,8 @@
 
 #define	SYS_statfs64	345
 #define	SYS_getfsstat64	347
-#define	SYS_stat64	338
 
 struct dstatfs { unsigned bsize; int iosize; u64 blocks, bfree, bavail, files, ffree; int fsid[2]; unsigned owner, type, flags, sub; char fstype[16], on[1024], from[1024]; unsigned res[8]; };
-struct dstat64 { int dev; unsigned short mode, nlink; u64 ino; unsigned char rest[128]; };
 
 static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void out(const char *s) { dsys(SYS_write, 1, (i64)s, (i64)slen(s), 0, 0, 0); }
@@ -40,7 +38,7 @@ void cmain(void)
 	check("getfsstat lists the tmpfs", seen >= 0 && same(fs[seen].fstype, "tmpfs"));
 	check("getfsstat does not list the nullfs", !hidden);
 	check("statfs of the tmpfs names it", dsys(SYS_statfs64, (i64)vis, (i64)&one, 0, 0, 0, 0) == 0 && same(one.fstype, "tmpfs") && ends(one.on, vis));
-	check("stat: the root of the tmpfs is file id 2 on the device of its fsid", dsys(SYS_stat64, (i64)vis, (i64)&st, 0, 0, 0, 0) == 0 && st.ino == 2 && seen >= 0 && st.dev == fs[seen].fsid[0] && st.dev == one.fsid[0]);
+	check("stat: the root of the tmpfs is file id 2 on the device of its fsid", dsys(SYS_stat64, (i64)vis, (i64)&st, 0, 0, 0, 0) == 0 && st.st_ino == 2 && seen >= 0 && st.st_dev == fs[seen].fsid[0] && st.st_dev == one.fsid[0]);
 	check("statfs of the nullfs answers a volume of the container", dsys(SYS_statfs64, (i64)hid, (i64)&one, 0, 0, 0, 0) == 0 && same(one.fstype, "apfs"));
 	dsys(SYS_exit, bad, 0, 0, 0, 0, 0);
 }
