@@ -1661,7 +1661,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_OBJTYPE)	PUT32(objtype);
 		if (cmn & DA_CMN_OBJTAG)	PUT32(0);
 		if (cmn & DA_CMN_OBJID)		{ PUT32(darwin_file_id(&sb)); PUT32(sb.st_gen); }
-		if (cmn & DA_CMN_OBJPERMID)	{ PUT32(darwin_file_id(&sb)); PUT32(0); }		/* the Mac's value for a file without a permanent id of its own: the object id, generation 0 */
+		if (cmn & DA_CMN_OBJPERMID)	{ PUT32(darwin_file_id(&sb)); PUT32(sb.st_gen); }	/* the Mac's value is the OBJID, both words (measured on macOS 26.7.2: /usr/bin/true has OBJID and OBJPERMANENTID 693299/268435455, /etc/hosts 2236180/0) */
 		if (cmn & (DA_CMN_OBJID | DA_CMN_FILEID))	da_idpath_add(darwin_file_id(&sb), path);	/* for fsgetpath */
 		if (cmn & (DA_CMN_PAROBJID | DA_CMN_PARENTID))	da_idpath_parent(td, path);
 		if (cmn & DA_CMN_PAROBJID)	{ PUT32((uint32_t)da_parent_ino(td, path)); PUT32(0); }		/* the parent: as PARENTID, not looked up */
