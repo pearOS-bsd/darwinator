@@ -660,7 +660,7 @@ darwin_aks_call(struct thread *td, uint32_t sel, const uint64_t *sc, uint32_t ns
 		if (nsc < 7 || (b = bag_get((int32_t)sc[0])) == NULL) { r = KIO_BADARG; break; }
 		if ((r = user_pw(sc[3], sc[4], &pw, &pwl)) != 0) break;
 		if ((r = user_pw(sc[5], sc[6], &pw2, &pwl2)) != 0) break;
-		if ((r = try_unlock(b, pw, pwl)) != 0) break;
+		if (!(pwl == 0 && !b->locked) && (r = try_unlock(b, pw, pwl)) != 0) break;		/* an unlocked bag may be reset without the old passcode (securityd: kb_reset) */
 		b->has_pass = pwl2 > 0; read_random(b->salt, 20); seal_all(b, pw2, pwl2); b->gen++;
 		if (b == bags[0]) bag_persist_device();
 		r = KIO_OK; break;
