@@ -79,6 +79,10 @@ sh tools/vm-test.sh                                  # the same, in the local KV
 kldunload darwinator                                 # EBUSY while a Darwin process lives
 ```
 
+The module also works preloaded by the boot loader (`darwinator_load="YES"` in `/boot/loader.conf`).  Its load event then runs in the middle of the boot, so nothing there may depend on a
+running system: the Darwin system call vector (a copy of init's), the comm page and the per-CPU IDT limit are set up at the first exec of a Mach-O file (`darwin_runtime_init`).  Test, on a
+Linux host with QEMU and a stock FreeBSD image (CI does this): `python3 tests/preload.py FreeBSD-14.5-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2 darwinator.ko`.
+
 `tools/mkmacho.py` writes a tiny Mach-O file by hand (no toolchain, no Mac needed). A file built on a Mac works the same if it has no dynamic libraries:
 
 ```
