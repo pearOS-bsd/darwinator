@@ -45,6 +45,7 @@
 
 #include "darwinator.h"
 #include "darwin_abi.h"
+#include "darwin_fsevents.h"
 
 /* ---- fcntl ---- */
 
@@ -218,19 +219,19 @@ darwin_ioctl(struct thread *td, struct darwin_args *uap)
 	if (darwin_debug >= 1 && (com & 0xffff00) == 0x187300)
 		printf("darwinator: %s[%d]: ioctl %#lx on fd %d\n", td->td_proc->p_comm, td->td_proc->p_pid, com, fd);
 	switch (com) {
-	case 0x80187301: {			/* FSEVENTS_CLONE (/dev/fsevents): {event list, number of events, queue depth, int *fd}: a clone to read the events from; here a pipe whose write end stays open: no event ever comes */
-		struct { uint64_t list; int32_t nev, depth; uint64_t fdp; } fa;
-		int fds[2];
+	case DARWIN_FSEVENTS_CLONE: {		/* FSEVENTS_CLONE (/dev/fsevents): {event list, number of events, queue depth, int *fd}: a clone to read the events from (fsevents.c) */
+		struct file *fp;
+		cap_rights_t rights;
+		bool is_fse;
 
-		if ((error = copyin((void *)uap->a[2], &fa, sizeof(fa))) != 0)
-			return (error);
-		if ((error = kern_pipe(td, fds, 0, NULL, NULL)) != 0)
-			return (error);
-		error = copyout(&fds[0], (void *)(uintptr_t)fa.fdp, sizeof(int));
-		if (darwin_debug >= 1)
-			printf("darwinator: %s[%d]: FSEVENTS_CLONE: fd %d (error %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, fds[0], error);
-		td->td_retval[0] = 0;
-		return (error);
+		/* only the descriptor of /dev/fsevents (a /dev/null here: see darwin_open) takes it */
+		if (getvnode(td, fd, cap_rights_init_one(&rights, CAP_IOCTL), &fp) != 0)
+			return (ENOTTY);
+		is_fse = fp->f_vnode->v_type == VCHR && fp->f_vnode->v_rdev != NULL && strcmp(devtoname(fp->f_vnode->v_rdev), "null") == 0;
+		fdrop(fp, td);
+		if (!is_fse)
+			return (ENOTTY);
+		return (darwin_fsevents_clone(td, (void *)uap->a[2]));
 	}
 	case DARWIN_TIOCPTYGRANT:		/* grantpt(3): devfs already gives the slave to the owner of the master */
 	case DARWIN_TIOCPTYUNLK:		/* unlockpt(3): a FreeBSD slave is never locked */
@@ -1208,6 +1209,7 @@ darwin_more_syscalls_init(void)
 	darwin_dyld_syscalls_init();		/* syscalls_dyld.c: replaces the shared_region_check_np of syscalls_posix.c */
 	darwin_proc_syscalls_init();		/* syscalls_proc.c */
 	darwin_ipc_syscalls_init();		/* mach_ipc.c */
+	darwin_fsevents_init();			/* fsevents.c: wraps the calls that change files (last: it wraps whatever the tables above installed) */
 }
 
 /* open_nocancel (398) is the open of syscalls.c: filled by darwin_syscalls_init */

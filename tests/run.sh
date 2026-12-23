@@ -108,6 +108,27 @@ if sh tests/build-c.sh $T/csrctl "" tests/c/csrctl.c; then
 	[ $st -eq 0 ] && echo "ok   csrctl" || { echo "FAIL csrctl: $st failure(s)"; fail=1; }
 else echo "FAIL building csrctl"; fail=1; fi
 
+# /dev/fsevents: the records of the file calls are what a Mac's xnu sends for the same calls (tests/data/fsevents-mac*.txt were made on macOS 26.7.2 with tests/mac/fsevents-dump.c: the
+# freestanding build of the same source must print the same bytes), then the parts of the interface that a list of calls does not show
+mkdir -p /private/tmp
+for v in "" -x -c; do
+	name="fsevents$v"; src=tests/c/fsevents$v.c; golden=tests/data/fsevents-mac$v.txt
+	[ -z "$v" ] && golden=tests/data/fsevents-mac.txt
+	if sh tests/build-c.sh $T/fsevents$v "" $src; then
+		rm -rf /private/tmp/fskd
+		$T/fsevents$v > $T/fsevents.out 2>&1
+		if diff $T/fsevents.out $golden > $T/fsevents.diff; then echo "ok   $name (records equal to the Mac's)"
+		else echo "FAIL $name: records differ from the Mac's"; head -20 $T/fsevents.diff | sed 's/^/     | /'; fail=1; fi
+	else echo "FAIL building $name"; fail=1; fi
+done
+rm -rf /private/tmp/fskd
+if sh tests/build-c.sh $T/fsevents-api "" tests/c/fsevents-api.c; then
+	out="$($T/fsevents-api 2>&1)"; st=$?
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+	[ $st -eq 0 ] && echo "ok   fsevents-api (event list, device filter, watchers, poll, drops)" || { echo "FAIL fsevents-api: $st failure(s)"; fail=1; }
+else echo "FAIL building fsevents-api"; fail=1; fi
+
 kldunload darwinator && echo "ok   kldunload" || { echo "FAIL kldunload"; fail=1; }
 rm -rf "$T"
 exit $fail
