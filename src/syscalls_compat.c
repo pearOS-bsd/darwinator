@@ -541,12 +541,16 @@ darwin_csrctl(struct thread *td, struct darwin_args *uap)
 	return ((config & mask) == mask ? 0 : EPERM);
 }
 
-/* Bits that amfi_check_dyld_policy_self adds to what it allows (0: none): a test switch, kern.darwinator.amfi_dyld_extra=0x200 is AMFI_DYLD_OUTPUT_ALLOW_LIBSYSTEM_OVERRIDE,
- * which dyld 1387 wants before DYLD_LIBRARY_PATH may replace libxpc ("cannot override a protected system dylib").  Set at 0x200 every program of the VM died in
- * libSystem_initializer (libdispatch_init patched to dyld's bad-root marker 0xbad4007), so it stays 0 until the cause is found. */
+/* What AMFI answers to dyld's question (amfi_check_dyld_policy_self, __mac_syscall("AMFI", 90, {u64 input, u64 *output})) for a process that is not restricted: the bits of dyld 1387's
+ * ProcessConfig::Security (disassembly of dyld 1387.2, Security::Security / getAMFI): 0x1 @-paths, 0x2 DYLD_*_PATH variables, 0x4 custom shared cache, 0x8 fallback paths, 0x10 DYLD_PRINT_*,
+ * 0x20 a failed DYLD_INSERT_LIBRARIES library is no error, 0x40 interposing, 0x80 variables of LC_DYLD_ENVIRONMENT, 0x100 pseudo dylibs (_dyld_pseudodylib_*),
+ * 0x200 AMFI_DYLD_OUTPUT_ALLOW_LIBSYSTEM_OVERRIDE (a file may replace a "protected" cache dylib: libSystem.B, libsystem_secinit, libsystem_sandbox, libxpc; ProcessConfig::DyldCache::isProtectedLibSystemPath).
+ * The kernel of the Mac VM (macOS 26.7.2, SIP off, amfi_get_out_of_my_way=1) answers 0x3df for input 0 (every bit but 0x20) and 0x340 for input 2 (dyld says: restricted), for any program (unsigned,
+ * ad-hoc, hardened runtime, get-task-allow, __RESTRICT segment: measured with amfiprobe).  kern.darwinator.amfi_dyld_flags is the answer for a process that System Integrity Protection does not restrict. */
+#define	DARWIN_AMFI_DYLD_FLAGS	0x3df
 SYSCTL_DECL(_kern_darwinator);
-static int darwin_amfi_dyld_extra;
-SYSCTL_INT(_kern_darwinator, OID_AUTO, amfi_dyld_extra, CTLFLAG_RW, &darwin_amfi_dyld_extra, 0, "extra bits of the dyld policy answered to amfi_check_dyld_policy_self");
+static int darwin_amfi_dyld_flags = DARWIN_AMFI_DYLD_FLAGS;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, amfi_dyld_flags, CTLFLAG_RWTUN, &darwin_amfi_dyld_flags, 0, "bits answered to amfi_check_dyld_policy_self for a process that is not restricted (default 0x3df: what AMFI answers on the Mac, 0x200 lets DYLD_LIBRARY_PATH replace libxpc)");
 
 /* __mac_syscall(policy, call, arg) (381): the calls to a policy of the MAC framework; "Sandbox" is asked by libsandbox (sandbox_init and the checks), no policy is loaded here, so all of them succeed.  Logged at kern.darwinator.debug >= 1. */
 static int
@@ -566,7 +570,7 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 
 		memset(pol, 0, sizeof(pol));
 		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "AMFI") == 0 && copyin((void *)uap->a[2], &a, sizeof(a)) == 0 && a.out != 0) {
-			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : (0xff | (uint64_t)darwin_amfi_dyld_extra);	/* restricted by System Integrity Protection: @-paths only */
+			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : (uint64_t)(uint32_t)darwin_amfi_dyld_flags;	/* restricted by System Integrity Protection: @-paths only */
 
 			(void)copyout(&all, (void *)(uintptr_t)a.out, sizeof(all));
 		}
