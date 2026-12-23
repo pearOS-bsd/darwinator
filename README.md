@@ -128,9 +128,12 @@ of the way the program does not matter, the input does.  (SIP on, developer mode
 
 **What darwinator does.**  `kern.darwinator.amfi_dyld_flags` (default `0x3df`, a loader tunable) is the answer for a process that System Integrity Protection (`rootless/`) does not restrict;
 a restricted one gets `0x1` (@-paths only, as a platform binary with SIP on; not measured).  With `0x200` in the default `DYLD_LIBRARY_PATH` can put another libxpc in place of the cache's, which
-is how the libxpc of `pearOS-bsd/libxpc` runs on pearOS (the programs of `pearOS-bsd/d` take it from the environment of their launchd).  The earlier answer was `0xff`.  An earlier try with `0x200`
-made every program die in `libSystem_initializer` with dyld's bad-root marker `0xbad4007` (dyld writes it into the uses of a symbol that is missing from a root that replaces a cache dylib); it was
-not reproduced on a fresh load of the same module (see the commit message), the marker needs a root that lacks the symbol, and that is independent of `0x200` for libdispatch.
+is how the libxpc of `pearOS-bsd/libxpc` runs on pearOS (the programs of `pearOS-bsd/d` take it from the environment of their launchd).  The earlier answer was `0xff`.  An earlier try with `0x200` made every program die in `libSystem_initializer` with dyld's bad-root marker `0xbad4007` (dyld writes it into the uses of a symbol that is missing from a root that replaces a
+cache dylib: `applyCachePatchesToOverride`).  **Not reproduced**: the module of that try (default `0x2ff`, built 10:56) loaded again, a clean build with the bit as the default (loader tunable) and the
+sysctl set later all ran plain programs, `lookuptest`, `xpc_test`, `names_test`, `foundation_test` and the launchd chains with and without `DYLD_LIBRARY_PATH`; the shared cache is copy on write per process (`procstat -v`:
+`C` flags), so a patch of one process cannot reach the next.  The marker needs a root that replaces libdispatch (allowed whatever AMFI says: `isOverridablePath`) or one of the four protected dylibs
+(allowed with `0x200`) and lacks `libdispatch_init`: a `DYLD_LIBRARY_PATH` (or a file at an install path) of an agent's own libdispatch/libSystem build that was in the environment of that run is the only
+way found.  So `0x200` is not what kills programs; it only lets such a root take effect.
 
 **csops.**  With `kern.darwinator.entitlements=0` (a debugging switch; the default is 1 on main since d2e278c) `csops` answers as XNU does for an unsigned program: status 0, `EINVAL` for ops 7 (entitlements XML), 16 (DER), 10 (signature blob),
 14 (team id), 17 (validation category) and 11 (identity: but a program in an `.app` gets its `CFBundleIdentifier`, see `darwin_cs_identity`).  With `=1` the answers come from the code signature
@@ -144,6 +147,13 @@ serves it.  What needs `=1`: libxpc's peer requirements (`xpc_peer_requirement_c
 
 ## /dev/fsevents
 `src/fsevents.c`: the file system change feed.  `open("/dev/fsevents")` + `FSEVENTS_CLONE` gives a watcher descriptor (read, poll, kqueue, the ioctls of xnu: device filter, compact and extended records, current id); the module posts the events that xnu posts for the Darwin calls that change files (create, delete, rename, chmod/chown, stat changes, xattrs, content modified at the last close of a written file), in xnu's record format, with its queues, coalescing and drops.  The records are byte for byte what a Mac sends for the same calls (`tests/data/fsevents-mac*.txt`, made with `tests/mac/fsevents-dump.c` on macOS 26.7.2; `tests/run.sh` diffs).  Changes by native FreeBSD processes, hard link sibling events and a few calls are not covered: see `docs/development/FSEVENTS-KERNEL.md` in the docs repository.  Apple's `vfs_fsevents.c` and `fsevents.h` are kept in `upstream/xnu-fsevents/` (APSL 2.0).
+
+**Lab stack with libxpc of `pearOS-bsd/libxpc`** (`tests/lab/`, own launchd tree, `DYLD_LIBRARY_PATH` of our libxpc for launchd and its jobs; Apple's libxpc as the control, same scripts):
+daemons of d (notifyd, wsbridge, cfprefsd daemon and agent, opendirectoryd, coreservicesd, launchservicesd, usernoted, distnoted, tccd, ...), SystemUIServer, ControlCenter, Dock and Finder ran 90 s
+on both with the same set of processes at the end; **no stub of our libxpc was called** (`PEAR_XPC_STUBLOG` stayed empty); the screenshot of the headless WindowServer is identical, pixel for pixel
+(an empty desktop with the menu bar: nothing is drawn by this WindowServer).  Difference: with Apple's libxpc the Dock goes on to check in its services (`com.apple.dock.*`) and asks for
+`iconservices`, `analyticsd`, `dmd.policy`, `uninstall.service` and the user `cfprefsd.agent`, which starts the on-demand jobs behind them; with ours the Dock stays in a `mach_msg` wait after its
+first lookups and does not (open: why, the first thing to look at).  Not in the lab: QuickLook and ViewBridge (their programs are not installed on the VM).
 
 ## System Integrity Protection
 
