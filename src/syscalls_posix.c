@@ -680,6 +680,44 @@ darwin_has_entitlement(struct thread *td, const char *key)
 	return (found);
 }
 
+/* Has the calling program a code signature at all (the CodeDirectory slot)? */
+bool
+darwin_has_signature(struct thread *td)
+{
+	void *blob;
+	size_t blen;
+
+	if (darwin_cs_entitlements(td, 0, 0, &blob, &blen) != 0)
+		return (false);
+	free(blob, M_TEMP);
+	return (true);
+}
+
+/* Does the calling program have the entitlement KEY (a Boolean true in the XML plist of its code signature, slot 5)?  kern.darwinator.entitlements=0 answers no.  Used by user clients
+ * that check the caller as the kernel extensions of the Mac do (AppleKeyStore: com.apple.keystore.*). */
+bool
+darwin_entitled(struct thread *td, const char *key)
+{
+	void *blob;
+	size_t blen;
+	char pat[160];
+	const char *p, *e;
+	bool ok = false;
+
+	if (darwin_entitlements == 0 || darwin_cs_entitlements(td, 0, 5, &blob, &blen) != 0)
+		return (false);
+	snprintf(pat, sizeof(pat), "<key>%s</key>", key);
+	if ((p = (const char *)memmem((const char *)blob + 8, blen - 8, pat, strlen(pat))) != NULL) {
+		p += strlen(pat);
+		e = (const char *)blob + blen;
+		while (p < e && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+			p++;
+		ok = (size_t)(e - p) >= 7 && strncmp(p, "<true/>", 7) == 0;
+	}
+	free(blob, M_TEMP);
+	return (ok);
+}
+
 /* The signing identifier of a program (CS_OPS_IDENTITY): the identifier of the CodeDirectory in the code signature of its executable.  A program of pearOS has no signature (the build
  * does not sign: nothing here checks one), but the programs that ask for it compare it with the bundle identifier: IMKLaunchAgentEndpointRegistry -setIMKXPCEndpoint:forBundleIdentifier:
  * invalidates the connection of an input method whose SecTaskCopySigningIdentifier differs from its bundle identifier (found with dtrace: csops op 11 of the agent for AinuIM, answered

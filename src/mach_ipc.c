@@ -3085,6 +3085,8 @@ static const struct ionode io_nodes[] = {
 	{ "VM", "IOMedia", 6, "disk3s6" },
 	/* the GPU: Apple's Metal asks for IOAccelerator services, reads MetalPluginName / MetalPluginClassName and loads that driver bundle; ours is PearMetalDriver (github.com/pearOS-bsd/Metal) */
 	{ "pear-gpu", "IOAccelerator", 1, NULL },
+	/* the key store of the Mac (AppleKeyStore.kext): libaks / AppleKeyStore.framework opens it and calls its methods; src/applekeystore.c */
+	{ "AppleKeyStore", "AppleKeyStore", 3, NULL },
 };
 #define	IO_NNODES	((int)nitems(io_nodes))
 #define	IO_ITER_BASE	0x1000
@@ -3405,6 +3407,55 @@ io_reply_in_buffer(struct ktask *t, struct kmsg *m, int id, const uint8_t *val, 
 	TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
 	m->reply.port->qn++; kq_post(m->reply.port);
 	mq_wake(m->reply.port);
+}
+
+/* AppleKeyStore user client: io_connect_method as MIG packs it (selector, scalars, in-band input, out-of-line input, the sizes asked for the output); the work is applekeystore.c */
+#define	AKS_MAXSC	16
+static void
+aks_glue(struct thread *td, struct kmsg *m, int id)
+{
+	uint8_t *d = m->data;
+	uint32_t sel, nsc, off, incnt, nosc_max, outcap, i, inlen;
+	uint64_t sc[AKS_MAXSC], osc[AKS_MAXSC], ool_in, ool_in_size, ool_out;
+	uint32_t nosc = 0, outlen = 0;
+	uint8_t *in = NULL, *out = NULL, *rep;
+	size_t replen, inbandcnt;
+	int kr;
+
+	if (m->size < 44) { mig_reply(NULL, m, id, (int)0xe00002c2, NULL, NULL, 0, NULL, 0); return; }
+	sel = rd32(d, 32); nsc = rd32(d, 36);
+	if (nsc > AKS_MAXSC || 40 + (size_t)nsc * 8 + 4 > m->size) { mig_reply(NULL, m, id, (int)0xe00002c2, NULL, NULL, 0, NULL, 0); return; }
+	for (i = 0; i < nsc; i++) memcpy(&sc[i], d + 40 + i * 8, 8);
+	off = 40 + nsc * 8; incnt = rd32(d, off); off += 4;
+	if (off + roundup2(incnt, 4) + 8 + 8 + 4 + 4 + 8 + 8 > m->size) { mig_reply(NULL, m, id, (int)0xe00002c2, NULL, NULL, 0, NULL, 0); return; }
+	in = (uint8_t *)d + off; off += roundup2(incnt, 4);
+	memcpy(&ool_in, d + off, 8); memcpy(&ool_in_size, d + off + 8, 8); off += 16;
+	inbandcnt = rd32(d, off); nosc_max = rd32(d, off + 4); off += 8;
+	memcpy(&ool_out, d + off, 8); memcpy(&outcap, d + off + 8, 4); (void)outcap; off += 16;
+	{ uint64_t oos; memcpy(&oos, d + off - 8, 8); outcap = (uint32_t)oos; }
+	if (nosc_max > AKS_MAXSC) nosc_max = AKS_MAXSC;
+	inlen = incnt;
+	if (ool_in_size != 0) {				/* the input struct is out of line: in the memory of the caller */
+		if (ool_in_size > (1u << 20)) { mig_reply(NULL, m, id, (int)0xe00002c2, NULL, NULL, 0, NULL, 0); return; }
+		in = malloc(ool_in_size, M_DARWIN_IPC, M_WAITOK | M_ZERO); inlen = (uint32_t)ool_in_size;
+		if (copyin((void *)(uintptr_t)ool_in, in, inlen) != 0) { free(in, M_DARWIN_IPC); mig_reply(NULL, m, id, (int)0xe00002c1, NULL, NULL, 0, NULL, 0); return; }
+	}
+	nosc = nosc_max;
+	{ size_t cap = ool_out != 0 ? outcap : inbandcnt; if (cap > (1u << 20)) cap = 1u << 20; out = malloc(cap + 8, M_DARWIN_IPC, M_WAITOK | M_ZERO); outlen = (uint32_t)cap; }
+	kr = darwin_aks_call(td, sel, sc, nsc, in, inlen, osc, &nosc, out, &outlen);
+	if (kr == 0 && ool_out != 0 && outlen > 0 && copyout(out, (void *)(uintptr_t)ool_out, outlen) != 0) kr = (int)0xe00002c1;
+	if (kr != 0) { mig_reply(NULL, m, id, kr, NULL, NULL, 0, NULL, 0); goto done; }
+	{	uint32_t inb = ool_out != 0 ? 0 : outlen;
+		replen = 4 + roundup2(inb, 4) + 4 + (size_t)nosc * 8 + 8;
+		rep = malloc(replen, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+		wr32(rep, 0, inb); if (inb) memcpy(rep + 4, out, inb);
+		off = 4 + roundup2(inb, 4); wr32(rep, off, nosc); off += 4;
+		for (i = 0; i < nosc; i++) { memcpy(rep + off, &osc[i], 8); off += 8; }
+		{ uint64_t os = ool_out != 0 ? outlen : 0; memcpy(rep + off, &os, 8); }
+		mig_reply_data(m, id, 0, rep, replen); free(rep, M_DARWIN_IPC); }
+done:
+	if (ool_in_size != 0) free(in, M_DARWIN_IPC);
+	free(out, M_DARWIN_IPC);
 }
 
 /* IOSurfaceRoot user client: the request of io_connect_method as MIG packs it (iosurface.c does the work) */
@@ -3802,6 +3853,10 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		if (!conn) break;
 		if (strcmp(io_nodes[node].cls, "IOSurfaceRoot") == 0) {
 			iosurf_method(curthread, m, id);
+			return;
+		}
+		if (strcmp(io_nodes[node].cls, "AppleKeyStore") == 0) {
+			aks_glue(curthread, m, id);
 			return;
 		}
 		memset(z, 0, sizeof(z));
