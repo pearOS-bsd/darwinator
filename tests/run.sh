@@ -70,6 +70,16 @@ if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
 	[ $st -eq 0 ] && echo "ok   wqkill (SIGKILL of a process with parked workqueue threads)" || { echo "FAIL wqkill: $st failure(s)"; fail=1; }
 else echo "FAIL building wqkill"; fail=1; fi
 
+# a thread request of a workloop that libdispatch updates while a thread of the pool judges the old one is not dropped (the first message of an XPC connection was lost; x86-64 only).
+# kern.darwinator.wq_judge_delay_us widens the window of the race to 300 us for this run
+if sh tests/build-c.sh $T/wqreq "" tests/c/wqreq.c; then
+	sysctl kern.darwinator.wq_judge_delay_us=300 >/dev/null
+	out="$($T/wqreq 2>&1)"; st=$?
+	sysctl kern.darwinator.wq_judge_delay_us=0 >/dev/null
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   wqreq (updated thread requests of workloops are served)" || { echo "FAIL wqreq: $st failure(s)"; fail=1; }
+else echo "FAIL building wqreq"; fail=1; fi
+
 # the kqueues of workloops (kevent_id): one process with more than 1024 of them, the same new workloop used by four threads at once, and the events of the 200th workloop reaching a thread of the pool (x86-64 only)
 if sh tests/build-c.sh $T/kqid "" tests/c/kqid.c; then
 	out="$($T/kqid 2>&1)"; st=$?

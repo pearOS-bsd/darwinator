@@ -1,5 +1,5 @@
 /* What dyld hears from AMFI (__mac_syscall("AMFI", 90, {input flags, &output flags})): prints "amfi 0x<flags>".  Run by rootless/tests/run.sh
- * from a protected path (restricted: only the @-path bit, 0x1) and from an unprotected one (0xff). */
+ * from a protected path (restricted: only the @-path bit, 0x1) and from an unprotected one (0x3df, kern.darwinator.amfi_dyld_flags). */
 #include "dsys.h"
 
 static int strlen_(const char *s) { int n = 0; while (s[n]) n++; return n; }
