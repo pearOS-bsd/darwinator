@@ -112,7 +112,8 @@ struct wqp {
 						 * of CoreImage that never got its queue) */
 	int		nthreads;
 	struct { int64_t id; lwpid_t tid; } wl[WQ_NREQ];		/* the workloops that a thread works for now: one thread at a time for each */
-	struct { int64_t id; uint64_t udata; uint32_t qos; uint64_t eaddr, emask, evalue; } req[WQ_NREQ];	/* thread requests of workloops (libdispatch wakes a serial queue with one) */
+	struct { int64_t id; uint64_t udata; uint32_t qos; uint64_t eaddr, emask, evalue, gen; } req[WQ_NREQ];	/* thread requests of workloops (libdispatch wakes a serial queue with one); gen: which version of the request this is (a new one at every add or update) */
+	uint64_t	reqgen;			/* the last generation handed out */
 	struct wqthr	thr[WQ_MAX_THREADS];
 };
 
@@ -508,7 +509,8 @@ nowant:
 		for (k = 0; k < WQ_NREQ; k++) {	/* every slot: darwin_wq_request fills any of the WQ_NREQ (a request beyond the 16th was never served: the icon agent hung with ~50 waiting) */
 			if (darwin_wl_stale_check && w->req[k].id != 0 && w->req[k].eaddr != 0 && w->req[k].emask != 0) {		/* the queue was taken (or emptied) since the request: the state is not the one that the request was made for (libdispatch aborts: "Invalid wlh state") */
 				uint64_t qs = 0;
-				uint64_t ea = w->req[k].eaddr, em = w->req[k].emask, ev = w->req[k].evalue;
+				uint64_t ea = w->req[k].eaddr, em = w->req[k].emask, ev = w->req[k].evalue, gen = w->req[k].gen;
+				int64_t rid0 = w->req[k].id;
 
 				mtx_unlock(&wq_mtx);
 				if (copyin((void *)(uintptr_t)ea, &qs, 8) == 0 && (qs & 0xfffffffcULL) != 0 && (qs & 1) != 0) {
@@ -519,13 +521,24 @@ nowant:
 				}
 				if (qs != 0 && (qs & em & ~0x700000000ULL) != (ev & em & ~0x700000000ULL)) {
 					if (darwin_debug >= 2)
-						printf("darwinator: %s[%d]: the request of the workloop %#lx is stale (state %#lx mask %#lx want %#lx)\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)w->req[k].id, (u_long)qs, (u_long)em, (u_long)ev);
-					darwin_trlog(td, 'X', w->req[k].id, qs, em, ev);
+						printf("darwinator: %s[%d]: the request of the workloop %#lx is stale (state %#lx mask %#lx want %#lx)\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)rid0, (u_long)qs, (u_long)em, (u_long)ev);
 					mtx_lock(&wq_mtx);
-					if (w->req[k].eaddr == ea) w->req[k].id = 0;
+					/* The request is dropped only if it is still the one that was judged: the lock was off for the read of the queue state, and libdispatch may have changed the request in that time (a
+					 * second NOTE_WL_THREAD_REQUEST for the same workloop updates mask and value to the new state).  Dropping on the old mask and value threw away the new request, whose state matched:
+					 * the workloop never got its thread, and the first message of an XPC connection (the connection's queue is such a workloop) was never sent: Apple's mdfind lost 6 of 100 connections to a
+					 * 30-line echo server.  A request that changed is looked at again from its new values. */
+					if (w->req[k].id == rid0 && w->req[k].gen == gen) {
+						darwin_trlog(td, 'X', rid0, qs, em, ev);
+						w->req[k].id = 0;
+					} else
+						k--;
 					continue;
 				}
 				mtx_lock(&wq_mtx);
+				if (w->req[k].id != rid0 || w->req[k].gen != gen) {	/* changed while the lock was off (see above): judge the new version */
+					k--;
+					continue;
+				}
 			}
 			if (w->req[k].id != 0 && !wl_busy(w, w->req[k].id) && wl_claim(w, w->req[k].id, td->td_tid)) {
 				int64_t rid = w->req[k].id;
@@ -849,13 +862,13 @@ darwin_wq_request(struct thread *td, int64_t id, uint64_t udata, uint32_t qos, b
 	w->wqstart = wqstart; w->pthsize = pthsize;
 	for (i = 0; i < WQ_NREQ; i++) {
 		if (w->req[i].id == id) {
-			if (add) { w->req[i].udata = udata; w->req[i].qos = qos; w->req[i].eaddr = eaddr; w->req[i].emask = emask; w->req[i].evalue = evalue; } else w->req[i].id = 0;
+			if (add) { w->req[i].udata = udata; w->req[i].qos = qos; w->req[i].eaddr = eaddr; w->req[i].emask = emask; w->req[i].evalue = evalue; w->req[i].gen = ++w->reqgen; } else w->req[i].id = 0;
 			freei = -2;
 			break;
 		}
 		if (w->req[i].id == 0 && freei == -1) freei = i;
 	}
-	if (add && freei >= 0) { w->req[freei].id = id; w->req[freei].udata = udata; w->req[freei].qos = qos; w->req[freei].eaddr = eaddr; w->req[freei].emask = emask; w->req[freei].evalue = evalue; }
+	if (add && freei >= 0) { w->req[freei].id = id; w->req[freei].udata = udata; w->req[freei].qos = qos; w->req[freei].eaddr = eaddr; w->req[freei].emask = emask; w->req[freei].evalue = evalue; w->req[freei].gen = ++w->reqgen; }
 	if (add) {
 		for (i = 0; i < WQ_MAX_THREADS; i++)
 			if (w->thr[i].used && w->thr[i].td != NULL) {
