@@ -47,6 +47,15 @@ if sh tests/build-c.sh $T/spawn "" tests/c/spawn.c; then
 	[ $st -eq 0 ] && echo "ok   spawn (posix_spawn)" || { echo "FAIL spawn: $st failure(s)"; fail=1; }
 else echo "FAIL building spawn"; fail=1; fi
 
+# bootstrap domains: the bootstrap port is inherited by fork, a second launchd serves a private domain, the tasks below it never reach the system's launchd (needs no launchd running)
+if [ "$(sysctl -n kern.darwinator.bootstrap_system_pid 2>/dev/null)" = 0 ]; then
+	if sh tests/build-c.sh $T/bootdomains "" tests/c/bootdomains.c; then
+		out="$($T/bootdomains 2>&1)"; st=$?
+		echo "$out" | sed 's/^/     | /'
+		[ $st -eq 0 ] && echo "ok   bootdomains (a private launchd domain does not disturb the system's)" || { echo "FAIL bootdomains: $st failure(s)"; fail=1; }
+	else echo "FAIL building bootdomains"; fail=1; fi
+else echo "skip bootdomains (a launchd serves the system's bootstrap port)"; fi
+
 # descriptors over a Unix socket (SCM_RIGHTS) with the control message layout of Darwin
 if sh tests/build-c.sh $T/scmrights "" tests/c/scmrights.c; then
 	out="$($T/scmrights 2>&1)"; st=$?
