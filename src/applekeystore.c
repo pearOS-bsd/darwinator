@@ -268,6 +268,7 @@ aks_uid_init(void)
 struct kbclass { int have, wrap, ktyp, wl, haspb; uint8_t uuid[16], wpky[40], pbky[32]; };
 struct bag {
 	int used, locked, has_pass, hk_ok, rawlen, type, assertions;
+	int64_t owner;			/* the session (here: the user id) a bag was made or loaded for; -1: none (the device bag) */
 	uint8_t uuid[16], salt[20], hmck[40], usid[16], hk[32], sign[20], *raw;
 	uint32_t iter, gen;
 	struct kbclass cl[NCLASS];
@@ -450,6 +451,7 @@ bag_persist_device(void)
 	aks_file_io(AKS_DEVICE_FILE, buf, BAG_MAX + 4, 1);
 	free(buf, M_AKS);
 }
+static int64_t aks_session;		/* the user id of the caller of the call being served (the stand-in for its audit session) */
 static struct bag *
 bag_get(int64_t h)
 {
@@ -457,6 +459,9 @@ bag_get(int64_t h)
 
 	aks_uid_init();
 	if (h == -1) return (NULL);
+	if (h == 0 && aks_session != 0) {	/* the session bag: the bag of the caller's session, if it has one; else the device bag */
+		for (i = MAXBAGS - 1; i >= 2; i--) if (bags[i] != NULL && bags[i]->owner == aks_session) return (bags[i]);
+	}
 	if (h < 2) {					/* the system (device) bag: handle 0, and the handles that libaks's headers give to the session / device / system keychain bags */
 		if (bags[0] == NULL) {
 			uint8_t *buf = malloc(BAG_MAX + 4, M_AKS, M_WAITOK | M_ZERO);
@@ -466,10 +471,10 @@ bag_get(int64_t h)
 			if (aks_file_io(AKS_DEVICE_FILE, buf, BAG_MAX + 4, 0) == 0)
 				l = (int)rd32be(buf);
 			if (l > 0 && l <= BAG_MAX && bag_parse(buf + 4, l, b) == 0 && try_unlock(b, NULL, 0) == 0) {
-				bags[0] = b;		/* the system bag of an earlier boot, opened with no passcode */
+				b->owner = -1; bags[0] = b;		/* the system bag of an earlier boot, opened with no passcode */
 			} else {
 				bzero(b, sizeof(*b));
-				make_bag(b, NULL, 0, 0); try_unlock(b, NULL, 0);
+				make_bag(b, NULL, 0, 0); b->owner = -1; try_unlock(b, NULL, 0);
 				bags[0] = b;
 				bag_persist_device();
 			}
@@ -554,6 +559,7 @@ darwin_aks_call(struct thread *td, uint32_t sel, const uint64_t *sc, uint32_t ns
 		return (KIO_NOTPRIV);
 	}
 	sx_xlock(&aks_mtx);
+	aks_session = td->td_ucred->cr_uid != 0 ? (int64_t)td->td_ucred->cr_uid : 0;	/* root has no session bag of its own: handle 0 is the device bag for it */
 	switch (sel) {
 	case 0:						/* open the user client */
 		r = KIO_OK; break;
@@ -601,7 +607,7 @@ darwin_aks_call(struct thread *td, uint32_t sel, const uint64_t *sc, uint32_t ns
 		if (nsc < 4 || maxosc < 1) { r = KIO_BADARG; break; }
 		if ((r = user_pw(sc[2], sc[3], &pw, &pwl)) != 0) break;
 		nb = malloc(sizeof(*nb), M_AKS, M_WAITOK | M_ZERO);
-		make_bag(nb, pw, pwl, (int)sc[0]); try_unlock(nb, pw, pwl);
+		make_bag(nb, pw, pwl, (int)sc[0]); nb->owner = (int64_t)sc[1] != -1 ? (int64_t)sc[1] : aks_session; try_unlock(nb, pw, pwl);
 		if ((r = bag_add(nb, &h)) == 0) { osc[0] = (uint64_t)h; *nosc = 1; }
 		break;
 	}
@@ -622,6 +628,7 @@ darwin_aks_call(struct thread *td, uint32_t sel, const uint64_t *sc, uint32_t ns
 		if (maxosc < 1) { r = KIO_BADARG; break; }
 		nb = malloc(sizeof(*nb), M_AKS, M_WAITOK | M_ZERO);
 		if (bag_parse(in, inlen, nb) != 0) { free(nb, M_AKS); r = KIO_DECODE; break; }
+		nb->owner = aks_session;
 		if ((r = bag_add(nb, &h)) == 0) { osc[0] = (uint64_t)h; *nosc = 1; }
 		break;
 	}
