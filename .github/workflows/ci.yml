@@ -27,3 +27,29 @@ jobs:
             sudo tar -xf /tmp/src.txz -C / usr/src/sys
             make -k SYSDIR=/usr/src/sys
             sudo sh tests/run.sh || { echo "== dmesg"; dmesg | tail -40; exit 1; }
+      - name: Keep the module for the preload test
+        uses: actions/upload-artifact@v4
+        with:
+          name: darwinator-${{ matrix.arch }}
+          path: darwinator.ko
+
+  # the module preloaded by the boot loader: needs a reboot and the serial console, so it runs in QEMU on the runner
+  preload:
+    needs: freebsd
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: darwinator-x86-64
+      - name: Boot FreeBSD with darwinator_load="YES" and run a Mach-O file
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 >/dev/null
+          echo 'KERNEL=="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          img=FreeBSD-14.5-RELEASE-amd64-BASIC-CLOUDINIT-ufs.qcow2
+          curl -sSfLO "https://download.freebsd.org/releases/VM-IMAGES/14.5-RELEASE/amd64/Latest/$img.xz"
+          xz -d "$img.xz"
+          timeout 2400 python3 tests/preload.py "$img" darwinator.ko
