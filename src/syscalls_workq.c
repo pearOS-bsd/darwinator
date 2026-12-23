@@ -247,6 +247,7 @@ qos_of_priority(uint32_t pri)
 static void
 wq_set_regs(struct thread *td, struct wqthr *t, uint64_t wqstart, uint64_t kevent_list, uint32_t flags, uint32_t nkevents, uint64_t stack_top)
 {
+#if defined(__amd64__)
 	td->td_frame->tf_rdi = t->self;
 	td->td_frame->tf_rsi = ((uint32_t)t->tid << 8) | 0x03;
 	td->td_frame->tf_rdx = t->stackaddr + PAGE_SIZE;
@@ -258,6 +259,18 @@ wq_set_regs(struct thread *td, struct wqthr *t, uint64_t wqstart, uint64_t keven
 	td->td_pcb->pcb_gsbase = t->self + TSD_OFFSET;
 	set_pcb_flags(td->td_pcb, PCB_FULL_IRET);
 	td->td_frame->tf_gs = _ugssel;
+#else
+	/* arm64: the same six arguments in x0..x5 (XNU's workq_setup_thread), the TSD base in TPIDRRO_EL0 (what libpthread reads there) */
+	td->td_frame->tf_x[0] = t->self;
+	td->td_frame->tf_x[1] = ((uint32_t)t->tid << 8) | 0x03;
+	td->td_frame->tf_x[2] = t->stackaddr + PAGE_SIZE;
+	td->td_frame->tf_x[3] = kevent_list;
+	td->td_frame->tf_x[4] = flags;
+	td->td_frame->tf_x[5] = nkevents;
+	td->td_frame->tf_elr = wqstart;
+	td->td_frame->tf_sp = stack_top;
+	td->td_pcb->pcb_tpidrro_el0 = t->self + TSD_OFFSET;
+#endif
 }
 
 struct wq_start {
