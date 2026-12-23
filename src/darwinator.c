@@ -182,9 +182,11 @@ darwinator_modevent(module_t mod, int type, void *data)
 		darwin_cpu_number_init();
 		iosurface_dev_init();
 		error = exec_register(&macho_execsw);
-		if (error == 0)
+		if (error == 0) {
+			nxnu_names_init();		/* en0, en1 ... (net_xnu_names.c) */
 			printf("darwinator: Mach-O executables enabled (%s)\n",
 			    darwin_sysvec.sv_name);
+		}
 		break;
 	case MOD_UNLOAD:
 		if (darwin_in_use())
@@ -193,6 +195,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			return (EBUSY);
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
+			nxnu_names_fini();
 			nxnu_net_fini();
 			darwin_cpu_number_fini();
 			iosurface_dev_fini();

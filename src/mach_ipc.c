@@ -58,6 +58,7 @@
 
 #include "darwinator.h"
 #include "iosurface.h"
+#include "net_xnu.h"
 
 /* the first two arguments of a call (amd64 rdi/rsi/rdx; abort_with_reason's reason and message are in rsi and rdx, x1 and x2 on arm64) */
 #if defined(__amd64__)
@@ -3109,7 +3110,7 @@ bootstrap_server(struct thread *td, struct ktask *t, struct kport *dest, struct 
  * a request that is not understood fails (and is logged at kern.darwinator.debug >= 1).
  */
 struct ionode { const char *name, *cls; int parent; const char *bsd; };
-static const struct ionode io_nodes[] = {
+static const struct ionode io_base_nodes[] = {
 	{ "Root", "IORegistryEntry", -1, NULL },
 	{ "VirtualMac", "IOPlatformExpertDevice", 0, NULL },
 	{ "IOHIDSystem", "IOHIDSystem", 1, NULL },
@@ -3131,12 +3132,50 @@ static const struct ionode io_nodes[] = {
 	/* the key store of the Mac (AppleKeyStore.kext): libaks / AppleKeyStore.framework opens it and calls its methods; src/applekeystore.c */
 	{ "AppleKeyStore", "AppleKeyStore", 3, NULL },
 };
-#define	IO_NNODES	((int)nitems(io_nodes))
+#define	IO_NBASE	((int)nitems(io_base_nodes))
+#define	IO_MAXNODES	(IO_NBASE + 1 + 2 * 8)
+#define	IO_NNODES	io_nnodes
+/* the registry is the table above plus the network: IONetworkStack and, for each Ethernet interface, an IOEthernetController with its IOEthernetInterface (rebuilt at each request) */
+static struct ionode io_nodes[IO_MAXNODES];
+static int io_nnodes;
+static char io_dynname[2 * 8][16];
+static struct nxnu_ioif io_netif[8];
+static int io_nnetif;
 #define	IO_ITER_BASE	0x1000
 #define	IO_ITER_N	128
 #define	IO_CONN_BASE	0x2000			/* a connection (a user client made by io_service_open_extended): the node is kpid - IO_CONN_BASE */
 static struct { int list[16]; int n, pos; } io_iters[IO_ITER_N];
 static int io_iter_next_slot;
+
+static void
+io_net_refresh(void)
+{
+	int i, n;
+
+	memcpy(io_nodes, io_base_nodes, sizeof(io_base_nodes));
+	io_nnodes = IO_NBASE;
+	io_nodes[io_nnodes++] = (struct ionode){ "IONetworkStack", "IONetworkStack", 3, NULL };		/* below IOResources */
+	io_nnetif = n = nxnu_io_ifaces(io_netif, 8);
+	for (i = 0; i < n; i++) {
+		strlcpy(io_dynname[2 * i], "Ethernet Controller", 16);
+		strlcpy(io_dynname[2 * i + 1], io_netif[i].name, 16);
+		int ctl = io_nnodes;
+
+		io_nodes[io_nnodes++] = (struct ionode){ io_dynname[2 * i], "IOEthernetController", 1, NULL };
+		io_nodes[io_nnodes++] = (struct ionode){ io_dynname[2 * i + 1], "IOEthernetInterface", ctl, NULL };
+	}
+}
+
+/* the interface of a node of class IOEthernetInterface */
+static const struct nxnu_ioif *
+io_netif_of(int node)
+{
+	int k = node - IO_NBASE - 1;
+
+	if (k < 0 || (k & 1) == 0 || k / 2 >= io_nnetif)
+		return (NULL);
+	return (&io_netif[k / 2]);
+}
 
 static bool
 io_node_matches(int i, const char *cls)
@@ -3299,6 +3338,7 @@ ios_str(struct ioser *s, uint32_t type, const char *str, bool last)
 	ios_w32(s, type | (uint32_t)l | (last ? 0x80000000u : 0));
 	memset(s->b + s->n, 0, roundup2(l + 1, 4)); memcpy(s->b + s->n, str, strlen(str)); s->n += roundup2(l, 4);
 }
+static void ios_data(struct ioser *s, const void *d, uint32_t len, bool last) { ios_w32(s, 0x0a000000u | len | (last ? 0x80000000u : 0)); memset(s->b + s->n, 0, roundup2(len, 4)); memcpy(s->b + s->n, d, len); s->n += roundup2(len, 4); }
 static void ios_bool(struct ioser *s, bool v, bool last) { ios_w32(s, 0x0b000000u | (v ? 1 : 0) | (last ? 0x80000000u : 0)); }
 static void ios_num(struct ioser *s, uint64_t v, bool last) { ios_w32(s, 0x04000000u | 64 | (last ? 0x80000000u : 0)); memcpy(s->b + s->n, &v, 8); s->n += 8; }
 static void ios_dict(struct ioser *s, uint32_t count, bool last) { ios_w32(s, 0x01000000u | count | (last ? 0x80000000u : 0)); }
@@ -3336,6 +3376,35 @@ io_property_value(struct ioser *s, int node, const char *key, bool last)
 	bool whole;
 	int i;
 
+	if (strcmp(io_nodes[node].cls, "IOEthernetInterface") == 0) {
+		const struct nxnu_ioif *f = io_netif_of(node);
+
+		if (f == NULL) return (false);
+		if (strcmp(key, "BSD Name") == 0) ios_str(s, 0x09000000u, f->name, last);
+		else if (strcmp(key, "IOInterfaceNamePrefix") == 0) ios_str(s, 0x09000000u, f->prefix, last);
+		else if (strcmp(key, "IOInterfaceType") == 0) ios_num(s, 6, last);
+		else if (strcmp(key, "IOInterfaceUnit") == 0) ios_num(s, f->unit, last);
+		else if (strcmp(key, "IOPrimaryInterface") == 0) ios_bool(s, f->primary, last);
+		else if (strcmp(key, "IOBuiltin") == 0) ios_bool(s, true, last);
+		else if (strcmp(key, "IOMACAddress") == 0) ios_data(s, f->mac, 6, last);
+		else if (strcmp(key, "IOLocation") == 0) ios_str(s, 0x09000000u, "", last);
+		else if (strcmp(key, "IOMaxTransferUnit") == 0) ios_num(s, f->mtu, last);
+		else if (strcmp(key, "IOInterfaceFlags") == 0) ios_num(s, f->flags, last);
+		else if (strcmp(key, "IOInterfaceState") == 0) ios_num(s, 3, last);
+		else if (strcmp(key, "IOControllerEnabled") == 0) ios_bool(s, true, last);
+		else if (strcmp(key, "IOLinkActiveCount") == 0) ios_num(s, 0, last);
+		else if (strcmp(key, "IOMediaAddressLength") == 0) ios_num(s, 6, last);
+		else if (strcmp(key, "IOMediaHeaderLength") == 0) ios_num(s, 14, last);
+		else return (false);
+		return (true);
+	}
+	if (strcmp(io_nodes[node].cls, "IOEthernetController") == 0) {
+		if (strcmp(key, "IOBuiltin") == 0) ios_bool(s, true, last);
+		else if (strcmp(key, "IOModel") == 0) ios_str(s, 0x09000000u, "Virtual Ethernet", last);
+		else if (strcmp(key, "IOLocation") == 0) ios_str(s, 0x09000000u, "", last);
+		else return (false);
+		return (true);
+	}
 	for (i = 0; io_nodes[node].bsd != NULL && i < (int)nitems(io_media_of); i++)
 		if (strcmp(io_media_of[i].bsd, io_nodes[node].bsd) == 0) md = &io_media_of[i];
 	whole = md != NULL && strcmp(md->bsd, "disk3") == 0;
@@ -3413,7 +3482,11 @@ io_properties_bin(int node, uint8_t *out)
 	struct ioser s = { out, 0 };
 	int i, n = 0;
 
-	if (io_nodes[node].bsd != NULL) { keys = media_keys; n = nitems(media_keys); }
+	static const char *const eth_keys[] = { "BSD Name", "IOInterfaceNamePrefix", "IOInterfaceType", "IOInterfaceUnit", "IOPrimaryInterface", "IOBuiltin", "IOMACAddress", "IOLocation", "IOMaxTransferUnit", "IOInterfaceFlags", "IOInterfaceState", "IOControllerEnabled", "IOLinkActiveCount", "IOMediaAddressLength", "IOMediaHeaderLength" };
+	static const char *const ctl_keys[] = { "IOBuiltin", "IOModel", "IOLocation" };
+	if (strcmp(io_nodes[node].cls, "IOEthernetInterface") == 0) { keys = eth_keys; n = nitems(eth_keys); }
+	else if (strcmp(io_nodes[node].cls, "IOEthernetController") == 0) { keys = ctl_keys; n = nitems(ctl_keys); }
+	else if (io_nodes[node].bsd != NULL) { keys = media_keys; n = nitems(media_keys); }
 	else if (strcmp(io_nodes[node].cls, "IOBlockStorageDevice") == 0) { keys = device_keys; n = nitems(device_keys); }
 	else if (strcmp(io_nodes[node].cls, "IOAccelerator") == 0) { keys = gpu_keys; n = nitems(gpu_keys); }
 	ios_w32(&s, 0xd3);
@@ -3609,6 +3682,7 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 	struct kport *np;
 	int list[16], n, i;
 
+	io_net_refresh();
 	switch (id) {
 	case 2877: {					/* io_server_version(master, *version): the version of the IOKit server (the one of macOS 12: 20190423) */
 		uint64_t v = 20190423;
@@ -3744,7 +3818,7 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		}
 		if (bsdname[0] != 0) {		/* a medium by its BSD name */
 			for (i = 0; i < IO_NNODES && n < 16; i++)
-				if (io_nodes[i].bsd != NULL && strcmp(io_nodes[i].bsd, bsdname) == 0 && (!found || io_node_matches(i, cls))) list[n++] = i;
+				if (((io_nodes[i].bsd != NULL && strcmp(io_nodes[i].bsd, bsdname) == 0) || (strcmp(io_nodes[i].cls, "IOEthernetInterface") == 0 && strcmp(io_nodes[i].name, bsdname) == 0)) && (!found || io_node_matches(i, cls))) list[n++] = i;
 			found = true; strlcpy(cls, bsdname, sizeof(cls));
 		} else if (found)
 			for (i = 0; i < IO_NNODES && n < 16; i++)

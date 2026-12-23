@@ -141,6 +141,21 @@ int	nxnu_conv_iflist(const char *in, size_t inlen, const char *mc, size_t mclen,
 int	nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, int msgtype, struct nxnu_buf *out);
 size_t	nxnu_sa_out_pub(const struct sockaddr *sa, int rtax, int index, char *dst);
 
+/* net_xnu_names.c: en0, en1 ... */
+void	nxnu_names_init(void);
+void	nxnu_names_fini(void);
+
+/* net_xnu_ioreg.c: the Ethernet interfaces for the IOKit registry */
+struct nxnu_ioif {
+	char		name[16], prefix[16];
+	unsigned	unit, index, flags;
+	int		mtu;
+	uint64_t	baud;
+	uint8_t		mac[6];
+	bool		primary;
+};
+int	nxnu_io_ifaces(struct nxnu_ioif *out, int max);
+
 /* net_xnu_kev.c */
 int	nxnu_socket_system(struct thread *td, int type, int proto);
 bool	nxnu_is_kev(struct thread *td, int fd);
