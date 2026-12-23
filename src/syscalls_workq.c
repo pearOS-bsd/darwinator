@@ -425,6 +425,11 @@ wq_untake(struct wqp *w, int q, int kind)
 static int darwin_wq_spare = 1;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, wq_spare, CTLFLAG_RW, &darwin_wq_spare, 0, "keep one parked thread in every workqueue pool (0: only for tests)");
 
+/* tests/c/wqreq.c: how long (microseconds) a thread of the pool waits between taking a request and reading the state of its queue, with the lock off.  The window is a few hundred
+ * nanoseconds; the test widens it, so that libdispatch's update of the request comes inside it on every round. */
+static int darwin_wq_judge_delay;
+SYSCTL_INT(_kern_darwinator, OID_AUTO, wq_judge_delay_us, CTLFLAG_RW, &darwin_wq_judge_delay, 0, "wait this long (us) before a pool thread reads the state of a requested queue (0: only tests set it)");
+
 static void
 wq_keep_spare(struct thread *td, struct wqp *w, struct wqthr *self)
 {
@@ -513,6 +518,8 @@ nowant:
 				int64_t rid0 = w->req[k].id;
 
 				mtx_unlock(&wq_mtx);
+				if (darwin_wq_judge_delay > 0)
+					DELAY(darwin_wq_judge_delay);
 				if (copyin((void *)(uintptr_t)ea, &qs, 8) == 0 && (qs & 0xfffffffcULL) != 0 && (qs & 1) != 0) {
 					/* the queue is owned by a thread that does a dispatch_sync on it (the owner is in the lock bits of dq_state: NOTE_WL_DISCOVER_OWNER makes XNU read it): as XNU does, the request is not served while somebody owns the workloop;
 					 * it stays, and the thread that looks again (the pool polls) takes it when the owner has gone (libdispatch aborts when it gets the queue locked by another thread and not enqueued any more) */
