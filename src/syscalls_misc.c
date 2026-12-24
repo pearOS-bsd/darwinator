@@ -243,7 +243,7 @@ darwin_pid_resume(struct thread *td, struct darwin_args *uap)
 static int
 darwin_open_dprotected(struct thread *td, struct darwin_args *uap)
 {
-	return (kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[4]));
+	return (darwin_kopen(td, AT_FDCWD, (const char *)uap->a[0], (int)uap->a[1], (int)uap->a[4]));
 }
 
 /* initgroups(ngroups, gidset, gmuid) */

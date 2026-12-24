@@ -167,7 +167,8 @@ darwin_fcntl(struct thread *td, struct darwin_args *uap)
 		char *path, *freepath = NULL;
 		cap_rights_t rights;
 
-		error = getvnode(td, fd, cap_rights_init_one(&rights, CAP_FSTAT), &fp);
+		/* an O_PATH descriptor too: a link opened with O_SYMLINK */
+		error = getvnode_path(td, fd, cap_rights_init_one(&rights, CAP_FSTAT), NULL, &fp);
 		if (error != 0)
 			return (error);
 		vp = fp->f_vnode;

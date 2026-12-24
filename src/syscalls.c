@@ -78,6 +78,21 @@ darwin_oflags(int d)
 	return (f);
 }
 
+/* Darwin's O_SYMLINK opens a symbolic link itself (Foundation looks at each item of a path this way, with O_EVTONLY); any other file opens as without the flag.
+ * FreeBSD has such a descriptor as O_PATH | O_NOFOLLOW, which reads no data: it is used only when the last component is a link. */
+int
+darwin_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mode)
+{
+	int flags = darwin_oflags(dflags), error;
+
+	if ((dflags & DARWIN_O_SYMLINK) == 0)
+		return (kern_openat(td, dirfd, path, UIO_USERSPACE, flags, mode));
+	error = kern_openat(td, dirfd, path, UIO_USERSPACE, flags | O_NOFOLLOW, mode);
+	if (error == EMLINK)
+		error = kern_openat(td, dirfd, path, UIO_USERSPACE, O_PATH | O_NOFOLLOW | (flags & O_CLOEXEC), 0);
+	return (error);
+}
+
 static int
 darwin_open(struct thread *td, struct darwin_args *uap)
 {
@@ -103,7 +118,7 @@ darwin_open(struct thread *td, struct darwin_args *uap)
 			printf("darwinator: %s[%d]: /dev/ptmx opened: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, error);
 		return (error);
 	}
-	int error = kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[2]);
+	int error = darwin_kopen(td, AT_FDCWD, (const char *)uap->a[0], (int)uap->a[1], (int)uap->a[2]);
 
 	if (error == 0 && strncmp(path, "/dev/bpf", 8) == 0)	/* the records it reads have XNU's header (net_xnu_bpf.c) */
 		nxnu_bpf_attach(td, td->td_retval[0]);
