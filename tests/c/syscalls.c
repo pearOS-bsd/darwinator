@@ -318,6 +318,13 @@ int cmain(void)
 	  check("fileport_makefd on a name that is no fileport is EINVAL", S(431, 0x1234, 0, 0, 0, 0, 0) == -22, 0);
 	  S(SYS_close, nfd, 0, 0, 0, 0, 0); S(SYS_close, ffd, 0, 0, 0, 0, 0); S(10, "/tmp/darwinator-fp", 0, 0, 0, 0, 0); }
 
+	/* lseek: Darwin's SEEK_HOLE (3) and SEEK_DATA (4) are FreeBSD's the other way round */
+	{ long sfd = S(SYS_open, "/tmp/darwinator-seek", 0x602, 0644, 0, 0, 0);
+	  S(SYS_write, sfd, "0123456789", 10, 0, 0, 0);
+	  r = S(199, sfd, 0, 4, 0, 0, 0); check("lseek SEEK_DATA (4) finds the data at 0", r == 0, r);
+	  r = S(199, sfd, 0, 3, 0, 0, 0); check("lseek SEEK_HOLE (3) finds the end", r == 10, r);
+	  S(SYS_close, sfd, 0, 0, 0, 0, 0); S(10, "/tmp/darwinator-seek", 0, 0, 0, 0, 0); }
+
 	check("setprivexec ok, mount EPERM", S(152, 0, 0, 0, 0, 0, 0) == 0 && S(167, 0, 0, 0, 0, 0, 0) == -1, 0);	/* reboot (55) is tried in reboot.c: as root it restarts the machine */
 
 	/* signals' mask, limits, ids */

@@ -10,6 +10,7 @@
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
+#include <sys/unistd.h>
 #include <sys/mman.h>
 #include <sys/proc.h>
 #include <sys/stat.h>
@@ -227,6 +228,20 @@ darwin_getentropy(struct thread *td, struct darwin_args *uap)
 	return (error);
 }
 
+/* Darwin's SEEK_HOLE is 3 and SEEK_DATA 4, FreeBSD's the other way round.  Passed on unchanged, a sparse-aware copy (copyfile: cp, install) took all
+ * data for a hole and wrote a file of zeros. */
+static int
+darwin_lseek(struct thread *td, struct lseek_args *uap)
+{
+	struct lseek_args a = *uap;
+
+	if (a.whence == 3 /* Darwin SEEK_HOLE */)
+		a.whence = SEEK_HOLE;
+	else if (a.whence == 4 /* Darwin SEEK_DATA */)
+		a.whence = SEEK_DATA;
+	return (sys_lseek(td, &a));
+}
+
 /* ---- the table ---- */
 
 #define	ENTRY(num, nargs, fn, ev) \
@@ -262,7 +277,7 @@ struct sysent darwin_sysent[DARWIN_NSYSCALLS] = {
 	ENTRY(153, 4, sys_pread,	AUE_PREAD),
 	ENTRY(154, 4, sys_pwrite,	AUE_PWRITE),
 	ENTRY(197, 6, darwin_mmap,	AUE_MMAP),
-	ENTRY(199, 3, sys_lseek,	AUE_LSEEK),
+	ENTRY(199, 3, darwin_lseek,	AUE_LSEEK),
 	ENTRY(201, 2, sys_ftruncate,	AUE_FTRUNCATE),
 	ENTRY(327, 0, sys_issetugid,	AUE_ISSETUGID),
 	ENTRY(338, 2, darwin_stat64,	AUE_STAT),
