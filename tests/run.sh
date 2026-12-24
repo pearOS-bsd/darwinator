@@ -104,6 +104,13 @@ if sh tests/build-c.sh $T/wqestale "" tests/c/wqestale.c; then
 	[ $st -eq 0 ] && echo "ok   wqestale (ESTALE of a thread request comes back)" || { echo "FAIL wqestale: $st failure(s)"; fail=1; }
 else echo "FAIL building wqestale"; fail=1; fi
 
+# a wake of the workloop synchronisation ends the wait of its own process and workloop only (the thread port names are the same in every process)
+if sh tests/build-c.sh $T/wqsyncwake "" tests/c/wqsyncwake.c; then
+	out="$($T/wqsyncwake 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   wqsyncwake (a wake stays in its process and workloop)" || { echo "FAIL wqsyncwake: $st failure(s)"; fail=1; }
+else echo "FAIL building wqsyncwake"; fail=1; fi
+
 # the kqueues of workloops (kevent_id): one process with more than 1024 of them, the same new workloop used by four threads at once, and the events of the 200th workloop reaching a thread of the pool (x86-64 only)
 if sh tests/build-c.sh $T/kqid "" tests/c/kqid.c; then
 	out="$($T/kqid 2>&1)"; st=$?

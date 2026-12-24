@@ -58,6 +58,7 @@ extern int darwin_necp_trace;
 struct proc;
 void darwin_kq_exit(struct proc *p);
 void darwin_wq_exit(struct proc *p);
+void darwin_wl_sync_exit(struct proc *p);
 int darwin_workq_open(struct thread *, struct darwin_args *);
 int darwin_workq_kernreturn(struct thread *, struct darwin_args *);
 int darwin_pth_info(struct proc *p, uint64_t *wqstart, uint64_t *pthsize);

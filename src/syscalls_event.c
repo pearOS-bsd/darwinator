@@ -363,7 +363,10 @@ timer_fflags_from_darwin(uint32_t f)
 #define	NOTE_WL_SYNC_WAKE	0x8
 #define	NOTE_WL_END_OWNERSHIP	0x20
 #define	SW_N	1024
-static struct { bool used; uint64_t tid; int state; } sw_tab[SW_N];		/* state: 0 waiting, 1 woken (it has not run yet), 2 a wake that came first, 3 owner (woken and running), 4 cancelled */
+/* A waiter (or owner) is one knote of XNU: it belongs to the workloop (the queue, udata of the change) of one process, and its ident is a thread port name.  Port names are only unique inside a process
+ * (the main thread has the same name in every one), so the three together are the key.  Keyed by the ident alone, a wake that one process left for its thread ended the wait of another process: that thread
+ * went on as the owner of a queue that somebody else held, and libdispatch released the queue while it was still enqueued ("release of a locked queue"/corrupt state, in any client at a busy moment). */
+static struct { bool used; pid_t pid; uint64_t wl, tid; int state; } sw_tab[SW_N];		/* state: 0 waiting, 1 woken (it has not run yet), 2 a wake that came first, 3 owner (woken and running), 4 cancelled */
 static struct mtx sw_mtx;
 MTX_SYSINIT(darwin_sw_mtx, &sw_mtx, "darwin wl sync", MTX_DEF);
 
@@ -383,7 +386,7 @@ darwin_wl_dump_sysctl(SYSCTL_HANDLER_ARGS)
 	for (i = 0; i < SW_N; i++)
 		if (sw_tab[i].used) {
 			n++;
-			printf("darwinator: wl entry %d: ident %#lx state %d\n", i, (u_long)sw_tab[i].tid, sw_tab[i].state);
+			printf("darwinator: wl entry %d: pid %d wl %#lx ident %#lx state %d\n", i, sw_tab[i].pid, (u_long)sw_tab[i].wl, (u_long)sw_tab[i].tid, sw_tab[i].state);
 		}
 	mtx_unlock(&sw_mtx);
 	printf("darwinator: wl table: %d entries\n", n);
@@ -396,6 +399,7 @@ static int
 darwin_wl_sync(uint64_t tid, uint32_t fflags, uint16_t flags, uint64_t value, uint64_t udata)
 {
 	int i, free_i = -1, error = 0;
+	pid_t pid = curthread->td_proc->p_pid;
 
 	if (darwin_wl_trace && (fflags & NOTE_WL_SYNC_WAIT) != 0 && udata != 0) {		/* the queue of the wait (udata): its first words, where dq_state is */
 		uint64_t q[12] = { 0 };
@@ -407,7 +411,7 @@ darwin_wl_sync(uint64_t tid, uint32_t fflags, uint16_t flags, uint64_t value, ui
 	if (darwin_wl_trace)
 		printf("darwinator: %s[%d] tid %d: wl sync ident %#lx fflags %#x flags %#x value %#lx\n", curthread->td_proc->p_comm, curthread->td_proc->p_pid, curthread->td_tid, (u_long)tid, fflags, flags, (u_long)value);
 	for (i = 0; i < SW_N; i++) {
-		if (sw_tab[i].used && sw_tab[i].tid == tid)
+		if (sw_tab[i].used && sw_tab[i].tid == tid && sw_tab[i].wl == udata && sw_tab[i].pid == pid)
 			break;
 		if (!sw_tab[i].used && free_i < 0)
 			free_i = i;
@@ -418,7 +422,7 @@ darwin_wl_sync(uint64_t tid, uint32_t fflags, uint16_t flags, uint64_t value, ui
 		/* NOTE_WL_IGNORE_ESTALE | DISCOVER_OWNER | SYNC_WAKE with the owner of the queue as the ident (libdispatch: _dispatch_event_loop_wait_for_ownership, before the wait): the waiter tells the kernel
 		 * who owns the queue.  It wakes nobody; it makes the knote of the owner, which the end of its ownership (EV_DELETE) finds later (without it that end is ENOENT and libdispatch stops).
 		 * Taken as a wake it woke an owner that was waiting for something else. */
-		if (i < 0 && free_i >= 0) { sw_tab[free_i].used = true; sw_tab[free_i].tid = tid; sw_tab[free_i].state = 3; }
+		if (i < 0 && free_i >= 0) { sw_tab[free_i].used = true; sw_tab[free_i].pid = pid; sw_tab[free_i].wl = udata; sw_tab[free_i].tid = tid; sw_tab[free_i].state = 3; }
 	} else if ((flags & EV_DELETE) != 0 && (fflags & NOTE_WL_SYNC_WAKE) != 0) {		/* the end: the knote of the waiter (or of the owner that it became) goes */
 		if (value != 0) {		/* the owner ends its ownership (it passes the state of the queue that it knew; a waiter that is cancelled passes 0) */
 			if (i >= 0 && sw_tab[i].state != 0) sw_tab[i].used = false;
@@ -429,11 +433,11 @@ darwin_wl_sync(uint64_t tid, uint32_t fflags, uint16_t flags, uint64_t value, ui
 	} else if ((fflags & NOTE_WL_SYNC_WAKE) != 0) {					/* a wake: the waiter goes on and its knote stays until the end; with no waiter yet the wake is kept */
 		if (i >= 0 && sw_tab[i].state == 0) { sw_tab[i].state = 1; wakeup(sw_tab); }
 		else if (i >= 0 && sw_tab[i].state == 3) sw_tab[i].state = 2;		/* a knote that is left from an ownership, and the wake is for the wait that comes next: kept (a wake that is ignored here is lost, the wait never ends) */
-		else if (i < 0 && free_i >= 0) { sw_tab[free_i].used = true; sw_tab[free_i].tid = tid; sw_tab[free_i].state = 2; }
+		else if (i < 0 && free_i >= 0) { sw_tab[free_i].used = true; sw_tab[free_i].pid = pid; sw_tab[free_i].wl = udata; sw_tab[free_i].tid = tid; sw_tab[free_i].state = 2; }
 	} else if ((fflags & NOTE_WL_SYNC_WAIT) != 0) {					/* the wait */
 		if (i >= 0 && sw_tab[i].state == 2) sw_tab[i].state = 3;			/* the wake came first: owner now */
 		else if (free_i >= 0 || i >= 0) {
-			if (i < 0) { i = free_i; sw_tab[i].used = true; sw_tab[i].tid = tid; }
+			if (i < 0) { i = free_i; sw_tab[i].used = true; sw_tab[i].pid = pid; sw_tab[i].wl = udata; sw_tab[i].tid = tid; }
 			sw_tab[i].state = 0;
 			while (sw_tab[i].state == 0 && sw_tab[i].used) {
 				int e = msleep(sw_tab, &sw_mtx, PCATCH, "wlsync", hz / 4);
@@ -462,6 +466,19 @@ darwin_wl_sync(uint64_t tid, uint32_t fflags, uint16_t flags, uint64_t value, ui
 	if (error != 0)
 		printf("darwinator: %s[%d] tid %d: wl sync ident %#lx fflags %#x flags %#x value %#lx: error %d (entry %d)\n", curthread->td_proc->p_comm, curthread->td_proc->p_pid, curthread->td_tid, (u_long)tid, fflags, flags, (u_long)value, error, i);
 	return (error);
+}
+
+/* the knotes of a process go with it (a wake that was kept must not meet the next process with this pid) */
+void
+darwin_wl_sync_exit(struct proc *p)
+{
+	int i;
+
+	mtx_lock(&sw_mtx);
+	for (i = 0; i < SW_N; i++)
+		if (sw_tab[i].used && sw_tab[i].pid == p->p_pid)
+			sw_tab[i].used = false;
+	mtx_unlock(&sw_mtx);
 }
 
 static int

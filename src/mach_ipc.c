@@ -4641,6 +4641,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 	darwin_kq_exit(p);
 	darwin_necp_exit(p);
 	darwin_wq_exit(p);
+	darwin_wl_sync_exit(p);
 	darwin_pth_exit(p);
 }
 
