@@ -818,6 +818,30 @@ darwin_pthread_fchdir(struct thread *td, struct darwin_args *uap)
 #define DARWIN_CMSG_ALIGN(n)	(((n) + 3) & ~3)
 #define DARWIN_CMSG_MAX		512					/* all the control data of one message: descriptors, credentials, addresses */
 
+/* the family byte of the address in a message header: AF_INET6 is 30 on Darwin, 28 here (RTADVSocket.c of configd sends its router solicitations with sendmsg) */
+static bool
+darwin_msg_name_is_inet6(const struct msghdr *msg)
+{
+	uint8_t fam;
+
+	return (msg->msg_name != NULL && msg->msg_namelen >= 2 && copyin((const char *)msg->msg_name + 1, &fam, 1) == 0 && fam == DARWIN_AF_INET6);
+}
+
+/* after a receive: the address the kernel wrote gets Darwin's family */
+static void
+darwin_msg_name_out(const struct msghdr *umsg)
+{
+	struct msghdr msg;
+	uint8_t fam;
+
+	if (copyin(umsg, &msg, sizeof(msg)) != 0 || msg.msg_name == NULL || msg.msg_namelen < 2)
+		return;
+	if (copyin((char *)msg.msg_name + 1, &fam, 1) == 0 && fam == AF_INET6) {
+		fam = DARWIN_AF_INET6;
+		(void)copyout(&fam, (char *)msg.msg_name + 1, 1);
+	}
+}
+
 static int
 darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, flags) */
 {
@@ -831,11 +855,15 @@ darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 
 	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
 		return (error);
-	if (msg.msg_control == NULL || msg.msg_controllen == 0)
-		return (sys_sendmsg(td, &sa));
-	if (msg.msg_controllen > sizeof(in) || msg.msg_controllen < DARWIN_CMSG_HDR)
+	if (msg.msg_control == NULL || msg.msg_controllen == 0) {
+		if (!darwin_msg_name_is_inet6(&msg))
+			return (sys_sendmsg(td, &sa));
+		msg.msg_control = NULL;
+		msg.msg_controllen = 0;
+	}
+	if (msg.msg_controllen != 0 && (msg.msg_controllen > sizeof(in) || msg.msg_controllen < DARWIN_CMSG_HDR))
 		return (EINVAL);
-	if ((error = copyin(msg.msg_control, in, msg.msg_controllen)) != 0)
+	if (msg.msg_controllen != 0 && (error = copyin(msg.msg_control, in, msg.msg_controllen)) != 0)
 		return (error);
 	control = m_get2(MCLBYTES, M_WAITOK, MT_CONTROL, 0);
 	out = mtod(control, uint8_t *);
@@ -874,7 +902,13 @@ darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 			free(iov, M_IOV);
 			return (error);
 		}
+		if (to->sa_family == DARWIN_AF_INET6)
+			to->sa_family = AF_INET6;
 		msg.msg_name = to;
+	}
+	if (used == 0) {
+		m_freem(control);
+		control = NULL;
 	}
 	msg.msg_control = NULL;
 	msg.msg_controllen = 0;
@@ -899,8 +933,11 @@ darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 
 	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
 		return (error);
-	if (msg.msg_control == NULL || msg.msg_controllen == 0)
-		return (sys_recvmsg(td, &ra));
+	if (msg.msg_control == NULL || msg.msg_controllen == 0) {
+		if ((error = sys_recvmsg(td, &ra)) == 0)
+			darwin_msg_name_out((const struct msghdr *)uap->a[1]);
+		return (error);
+	}
 	room = MIN(msg.msg_controllen, sizeof(out));
 	uiov = msg.msg_iov;
 	if ((error = copyiniov(uiov, msg.msg_iovlen, &iov, EMSGSIZE)) != 0)
@@ -942,6 +979,8 @@ darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 		error = copyout(out, msg.msg_control, used);
 	if (error == 0)
 		error = copyout(&msg, (void *)uap->a[1], sizeof(msg));
+	if (error == 0)
+		darwin_msg_name_out((const struct msghdr *)uap->a[1]);
 out:
 	m_freem(control);
 	return (error);

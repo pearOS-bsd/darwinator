@@ -21,6 +21,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
+#include "net_xnu.h"
 #include "darwin_abi.h"
 
 /* ---- errno ---- */
@@ -102,7 +103,11 @@ darwin_open(struct thread *td, struct darwin_args *uap)
 			printf("darwinator: %s[%d]: /dev/ptmx opened: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, error);
 		return (error);
 	}
-	return (kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[2]));
+	int error = kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[2]);
+
+	if (error == 0 && strncmp(path, "/dev/bpf", 8) == 0)	/* the records it reads have XNU's header (net_xnu_bpf.c) */
+		nxnu_bpf_attach(td, td->td_retval[0]);
+	return (error);
 }
 
 /* ---- mmap ---- */

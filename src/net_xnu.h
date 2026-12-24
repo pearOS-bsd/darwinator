@@ -190,6 +190,9 @@ void	nxnu_path_changed(void);
 int	nxnu_bsd_rtdump_fib(struct thread *td, int fam, int fib, char **bufp, size_t *lenp);
 void	*nxnu_alloc_rtbuf(size_t len);
 void	nxnu_free_rtbuf(void *p);
+/* net_xnu_bpf.c */
+void	nxnu_bpf_attach(struct thread *td, int fd);
+int	nxnu_bpf_ioctl(struct thread *td, int fd, u_long com, void *uaddr, bool *handled);
 /* syscalls_necp.c: a path may have changed */
 void	darwin_necp_path_update(void);
 /* net_xnu_route.c: the module is unloading */

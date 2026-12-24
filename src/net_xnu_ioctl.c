@@ -22,6 +22,7 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/sockio.h>
@@ -624,6 +625,67 @@ nxnu_aifaddr(struct thread *td, int fd, void *uaddr)
 /* ---- the entry point ---- */
 
 /*
+ * The requests with which configd's IPConfiguration (and IPMonitor) set an interface up.  On XNU IPv4 and IPv6 are attached to an interface on request; FreeBSD has them
+ * attached from the start, so attaching (and arming the ARP of an IPv4 link-local address) succeeds as it does there.  What FreeBSD does have a switch for is applied:
+ * SIOCPROTOATTACH_IN6 / SIOCLL_START turn IPv6 on (IFDISABLED off, AUTO_LINKLOCAL on), SIOCAUTOCONF_START / _STOP the router advertisements, SIOCSIFINFO_FLAGS the
+ * flags both kernels have.  Returns -1 for a request that is not one of these.
+ */
+static int
+nxnu_attach(struct thread *td, int fd, u_long com, void *uaddr)
+{
+	struct in6_ndireq b;
+	struct nxnu_in6_ndireq m;
+	struct ifnet *ifp;
+	char name[NXNU_IFNAMSIZ + 1];
+	u_long op = com & 0xff, len = IOCPARM_LEN(com);
+	uint32_t set = 0, clear = 0;
+	int error;
+
+	if (len == sizeof(struct nxnu_ifreq) && (op == 38 || op == 39 || op == 40 || op == 80 || op == 81 || op == 181))
+		;	/* SIOCAUTOADDR, SIOCAUTONETMASK, SIOCARPIPLL, SIOCPROTOATTACH, SIOCPROTODETACH, SIOCSQOSMARKINGENABLED */
+	else if ((len == 24 && op == 85) || (len == 40 && op == 174) || (len == 16 && op == 178))
+		;	/* SIOCSDEFIFACE_IN6, SIOCSIFNETSIGNATURE, SIOCSIFORDER: kept by XNU for its own path choice, nothing here reads them */
+	else if (len == 128 && (op == 110 || op == 130))
+		set = ND6_IFF_AUTO_LINKLOCAL, clear = ND6_IFF_IFDISABLED;	/* SIOCPROTOATTACH_IN6, SIOCLL_START */
+	else if (len == 128 && (op == 111 || op == 131))
+		;	/* SIOCPROTODETACH_IN6, SIOCLL_STOP: the addresses stay FreeBSD's */
+	else if (len == 288 && op == 132)
+		set = ND6_IFF_ACCEPT_RTADV, clear = ND6_IFF_IFDISABLED;	/* SIOCAUTOCONF_START */
+	else if (len == 288 && op == 133)
+		clear = ND6_IFF_ACCEPT_RTADV;	/* SIOCAUTOCONF_STOP */
+	else if (len != sizeof(m) || op != NI_SIOCSIFINFO_FLAGS)
+		return (-1);
+	if (priv_check(td, PRIV_NET_SETIFFLAGS) != 0)
+		return (EPERM);
+	if (op == 178)		/* struct if_order: a list of indexes, no name */
+		return (0);
+	memset(name, 0, sizeof(name));
+	if ((error = copyin(uaddr, name, NXNU_IFNAMSIZ)) != 0)
+		return (error);
+	if ((ifp = ifunit_ref(name)) == NULL)
+		return (ENXIO);
+	if_rele(ifp);
+	if (set == 0 && clear == 0 && op != NI_SIOCSIFINFO_FLAGS)
+		return (0);
+	memset(&b, 0, sizeof(b));
+	memcpy(b.ifname, name, NXNU_IFNAMSIZ);
+	if ((error = kern_ioctl(td, fd, SIOCGIFINFO_IN6, (caddr_t)&b)) != 0)
+		return (error == EAFNOSUPPORT || error == EPFNOSUPPORT ? 0 : error);
+	if (op == NI_SIOCSIFINFO_FLAGS && len == sizeof(m)) {
+		const uint32_t both = ND6_IFF_PERFORMNUD | ND6_IFF_ACCEPT_RTADV | ND6_IFF_PREFER_SOURCE | ND6_IFF_IFDISABLED;	/* the same bits on both */
+
+		if ((error = copyin(uaddr, &m, sizeof(m))) != 0)
+			return (error);
+		set = m.ndi.flags & both;
+		clear = ~m.ndi.flags & both;
+	}
+	b.ndi.flags = (b.ndi.flags & ~clear) | set;
+	/* a socket of another family has no such request: the interface keeps what it has */
+	error = kern_ioctl(td, fd, SIOCSIFINFO_FLAGS, (caddr_t)&b);
+	return (error);
+}
+
+/*
  * Called by darwin_ioctl for a request of group 'i'.  *handled says whether it was a request that belongs to the interface layer (then the answer is the result);
  * a request on a descriptor that is not a socket is left to the caller.
  */
@@ -661,6 +723,13 @@ nxnu_ioctl(struct thread *td, int fd, u_long com, void *uaddr, bool *handled)
 	if (op == NI_SIOCGIFXMEDIA && IOCPARM_LEN(com) != sizeof(struct nxnu_ifmediareq))	/* 72 is also SIOCGIFALTMTU, an ifreq: the table */
 		op = 1000;
 	CURVNET_SET(TD_TO_VNET(td));
+	if ((error = nxnu_attach(td, fd, com, uaddr)) >= 0) {
+		CURVNET_RESTORE();
+		if (nxnu_net_trace > 1 || (error != 0 && nxnu_net_trace))
+			nxnu_trace(td, "attach", com, error);
+		return (error);
+	}
+	error = 0;
 	switch (op) {
 	case NI_SIOCGIFCONF: {
 		struct nxnu_ifconf ifc;

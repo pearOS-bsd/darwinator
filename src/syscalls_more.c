@@ -276,6 +276,9 @@ darwin_ioctl(struct thread *td, struct darwin_args *uap)
 		error = nxnu_ioctl(td, fd, com, (void *)uap->a[2], &handled);
 		if (handled)
 			return (error);
+		error = nxnu_bpf_ioctl(td, fd, com, (void *)uap->a[2], &handled);	/* /dev/bpf: net_xnu_bpf.c */
+		if (handled)
+			return (error);
 		/* the other request numbers are built the same way on both systems (IOC_IN/OUT, size, group, number) */
 		return (sys_ioctl(td, (struct ioctl_args *)uap));
 	}
@@ -1080,6 +1083,17 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 		return (darwin_sysctl_name2oid(td, uap));
 	if (mib[0] == CTL_NET || mib[0] == NXNU_CTL_NET_NAMED)	/* net.*: net_xnu_route.c */
 		return (nxnu_net_sysctl(td, mib, namelen, (void *)uap->a[2], (void *)uap->a[3], (void *)uap->a[4], (size_t)uap->a[5]));
+	if (mib[0] == CTL_KERN && mib[1] == KERN_HOSTNAME && namelen == 2 && uap->a[4] != 0 && uap->a[5] != 0) {
+		/* sethostname(3): the one value of the table that is written (configd's set-hostname.c); the kernel checks the privilege */
+		char hostname[MAXHOSTNAMELEN];
+		int hmib[2] = { CTL_KERN, KERN_HOSTNAME };
+
+		if (uap->a[5] >= sizeof(hostname))
+			return (EINVAL);
+		if ((error = copyin((void *)uap->a[4], hostname, uap->a[5])) != 0)
+			return (error);
+		return (kernel_sysctl(td, hmib, 2, NULL, NULL, hostname, uap->a[5], NULL, 0));
+	}
 	if (uap->a[4] != 0 && uap->a[5] != 0)
 		return (EPERM);			/* read-only */
 	if (mib[0] == DARWIN_CTL_NAMED && namelen == 2 && mib[1] >= 0 && (u_int)mib[1] < nitems(darwin_sysctls))
