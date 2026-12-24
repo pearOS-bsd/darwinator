@@ -146,7 +146,7 @@ static void sessions(void)
 {
 	uint32_t prio = 4, id1, id2, ids[64];
 	uint16_t port;
-	struct { uint8_t prefix; struct sockaddr_in s; } __attribute__((packed)) ad = { 32, { .sin_len = sizeof(struct sockaddr_in), .sin_family = AF_INET } };
+	struct { uint8_t prefix; struct sockaddr_in s; uint8_t rest[12]; } __attribute__((packed)) ad = { 32, { .sin_len = sizeof(struct sockaddr_in), .sin_family = AF_INET } };
 	uint8_t out[4096];
 	long r;
 
@@ -172,14 +172,14 @@ static void sessions(void)
 	printf("  connect to the dropped address: errno %d\n", tcp("203.0.113.7", 80));
 	putaddr(13, "203.0.113.7", 80); match("dropped");
 	putaddr(13, "10.0.2.2", 80); match("other");
-	putaddr(201, "203.0.113.7", 80); client("dropped by policy");
+	putaddr(13, "203.0.113.7", 80); client("dropped by policy");
 	{ uint32_t sc = if_nametoindex("lo0"); (void)sc; }
 	policy(5, 12, "lo0", 4, 13, 0, &ad, sizeof(ad));		/* scoped, before the drop */
 	sact(4, NULL, 0, NULL, 0);
-	putaddr(201, "203.0.113.7", 80); client("scoped by policy");
+	putaddr(13, "203.0.113.7", 80); client("scoped by policy");
 	printf("  delete all %s\n", err(sact(6, NULL, 0, NULL, 0)));
 	sact(4, NULL, 0, NULL, 0);
-	putaddr(201, "203.0.113.7", 80); client("after delete all");
+	putaddr(13, "203.0.113.7", 80); client("after delete all");
 	printf("  lock %s\n", err(sact(8, NULL, 0, NULL, 0)));
 	close(sfd);
 }

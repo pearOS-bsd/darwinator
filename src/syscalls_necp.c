@@ -478,7 +478,7 @@ necp_evaluate(const struct necp_want *w, struct necp_info *info, struct necp_agg
 	struct sockaddr_storage dst;
 	struct necp_way way = { NULL, false, false };
 	u_int output;
-	bool have_dst, listener = (w->flags & NECP_PARAM_FLAG_LISTENER) != 0;
+	bool have_dst;
 	int i;
 
 	memset(a, 0, sizeof(*a));
@@ -539,6 +539,15 @@ necp_evaluate(const struct necp_want *w, struct necp_info *info, struct necp_agg
 		way.ifp = NULL;
 	if (way.ifp == NULL)
 		goto out;
+	/* FreeBSD routes this system's own addresses over lo0; XNU keeps the interface that has the address */
+	if (have_dst && (way.ifp->if_flags & IFF_LOOPBACK) != 0 && !necp_is_loopback_addr(&w->dst)) {
+		CK_STAILQ_FOREACH(ifp, &V_ifnet, if_link)
+			if ((ifp->if_flags & IFF_LOOPBACK) == 0 && necp_if_up(ifp) && necp_on_link(ifp, (const struct sockaddr *)&w->dst, true)) {
+				way.ifp = ifp;
+				way.gateway = way.is_default = false;
+				break;
+			}
+	}
 	a->routed = way.ifp->if_index;
 	if (w->local.ss_family != 0 && (way.ifp->if_flags & IFF_LOOPBACK) == 0 && !necp_on_link(way.ifp, (const struct sockaddr *)&w->local, true)) {
 		a->routed = 0;				/* the local address is not on the routed interface */
@@ -546,7 +555,7 @@ necp_evaluate(const struct necp_want *w, struct necp_info *info, struct necp_agg
 	}
 	p->routed_by_table = true;
 	p->mtu = way.ifp->if_mtu;
-	if (!listener) {
+	{
 		bool local = have_dst && (necp_on_link(way.ifp, (const struct sockaddr *)&w->dst, true) ||
 		    (lo != NULL && necp_on_link(lo, (const struct sockaddr *)&w->dst, true)) || (way.ifp->if_flags & IFF_LOOPBACK) != 0);
 
@@ -1235,6 +1244,9 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 		if ((ifp = ifnet_byindex(ix)) != NULL) {	/* an unknown index is answered with zeros, as the Mac does */
 			uint32_t flags = (ifp->if_flags & IFF_MULTICAST) ? 0x200 : 0;
 
+			if ((ifp->if_flags & IFF_LOOPBACK) == 0)
+				flags |= 0x2;			/* TXSTART, as the en interfaces of XNU */
+
 			strlcpy((char *)det, ifp->if_xname, 24);
 			v = ifp->if_index; memcpy(det + 24, &v, 4);
 			v = 1; memcpy(det + 28, &v, 4);				/* generation */
@@ -1356,7 +1368,7 @@ darwin_necp_client_action(struct thread *td, struct darwin_args *uap)
 	if ((error = fget(td, (int)uap->a[0], cap_rights_init_one(&rights, CAP_READ), &fp)) != 0)
 		return (error);
 	if (fp->f_ops != &necp_fileops)
-		error = EBADF;
+		error = EINVAL;			/* also a session descriptor */
 	else
 		error = necp_action(td, uap, fp->f_data);
 	if (darwin_necp_trace)
