@@ -1020,7 +1020,7 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 }
 
 #define	DARWIN_CTL_NAMED	110	/* a first level that neither system uses: the entries of the table that have no number of their own */
-#define	DARWIN_CTL_NSPACE	111	/* vfs.nspace.* */
+#define	DARWIN_CTL_NSPACE	112	/* vfs.nspace.* (111 is net.*, net_xnu.h) */
 
 static int
 darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
