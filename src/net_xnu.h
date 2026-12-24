@@ -162,6 +162,25 @@ bool	nxnu_is_kev(struct thread *td, int fd);
 void	nxnu_kev_unregister(void);
 int	nxnu_kev_recv(struct thread *td, int fd, void *buf, size_t len);
 int	nxnu_kev_recvmsg(struct thread *td, int fd, void *umsg);
+/* net_xnu_scope.c: interface-scoped routes (RTF_IFSCOPE) */
+struct socket;
+void	nxnu_scope_init(void);
+void	nxnu_scope_fini(void);
+void	nxnu_scope_listen(struct socket *so);
+void	nxnu_scope_unlisten(struct socket *so);
+u_int	nxnu_scope_of_fib(uint32_t fib);
+uint32_t nxnu_scope_fib_of(u_int ifindex);	/* 0: no table of its own */
+int	nxnu_scope_bind(struct thread *td, int fd, u_int ifindex);
+int	nxnu_scope_bound(struct thread *td, int fd, u_int *ifindex);
+int	nxnu_scope_rt_write(struct socket *so, char *in, size_t len, struct thread *td);
+int	nxnu_scope_dump(struct thread *td, int fam, char **bufp, size_t *lenp);
+void	nxnu_path_changed(void);
+/* net_xnu_route.c, for the dump of one table */
+int	nxnu_bsd_rtdump_fib(struct thread *td, int fam, int fib, char **bufp, size_t *lenp);
+void	*nxnu_alloc_rtbuf(size_t len);
+void	nxnu_free_rtbuf(void *p);
+/* syscalls_necp.c: a path may have changed */
+void	darwin_necp_path_update(void);
 /* net_xnu_route.c: the module is unloading */
 void	nxnu_net_fini(void);
 

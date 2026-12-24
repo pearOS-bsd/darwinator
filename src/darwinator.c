@@ -215,6 +215,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 		error = exec_register(&macho_execsw);
 		if (error == 0) {
 			nxnu_names_init();		/* en0, en1 ... (net_xnu_names.c) */
+			nxnu_scope_init();		/* scoped routes (net_xnu_scope.c) */
 			printf("darwinator: Mach-O executables enabled (%s)\n",
 			    "Darwin Mach-O");
 		}
@@ -227,6 +228,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 		error = exec_unregister(&macho_execsw);
 		if (error == 0) {
 			nxnu_names_fini();
+			nxnu_scope_fini();
 			nxnu_net_fini();
 			darwin_cpu_number_fini();
 			iosurface_dev_fini();
