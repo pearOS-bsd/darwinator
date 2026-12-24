@@ -3,8 +3,8 @@
  * tells the kernel what traffic is dropped, tunnelled, scoped to an interface or handed to a network agent.  A session holds policies (an order, a result, conditions,
  * route rules); they act after POLICY_APPLY_ALL.  Sessions are ordered by their priority, policies by their order; the first policy whose conditions all hold and
  * whose result ends the search wins (XNU: necp.c).  The results act on NECP clients, necp_match_policy and on the sockets of Darwin programs at connect and sendto.
- * A session needs root (XNU: a platform binary that is root or has the entitlement).  Domain filters and domain tries are kept and listed but a policy with such a
- * condition does not match.  BSD-2-Clause, pearOS.
+ * A session needs root (XNU: a platform binary that is root or has the entitlement).  Domain filters and domain tries: syscalls_necp_domain.c.
+ * BSD-2-Clause, pearOS.
  */
 #include <sys/param.h>
 #include <sys/capsicum.h>
@@ -74,7 +74,6 @@ static MALLOC_DEFINE(M_NECP_POL, "darwin_necppol", "darwinator NECP policies");
 
 #define	MAX_TLV_BUFFER			16384
 #define	MAX_POLICIES			4096
-#define	MAX_FILTERS			64
 #define	PRIORITY_DEFAULT		10
 #define	PRIORITY_LAST			11
 
@@ -93,9 +92,6 @@ struct necp_session {
 	bool		locked;
 	pid_t		pid;
 	struct vnode	*exec;
-	uint32_t	next_filter, nfilters, ntries;
-	uint32_t	filters[MAX_FILTERS];
-	struct trie_head { uint32_t id, h[9]; } tries[8];
 };
 
 static TAILQ_HEAD(, necp_session) necp_sessions = TAILQ_HEAD_INITIALIZER(necp_sessions);	/* by priority, then control unit */
@@ -423,7 +419,21 @@ condition_holds(const struct necp_info *i, const uint8_t *c, uint32_t len)
 
 		return (i->tlv != NULL && (p = tlv_next(i->tlv, i->tlvlen, &off, c[0], &l)) != NULL && l >= 2 && memcmp(p, v, 2) == 0);
 	}
-	default:		/* entitlement, agent type, platform binary, SDK version, signing identifier, filter tags, domain filter: nothing here has them */
+	case NECP_COND_DOMAIN_FILTER: {		/* the client's domain without the dots and stars around it */
+		uint32_t off = 0, l;
+		const char *p;
+
+		if (i->tlv == NULL || (p = (const char *)tlv_next(i->tlv, i->tlvlen, &off, NECP_COND_DOMAIN, &l)) == NULL)
+			return (false);
+		l = strnlen(p, l);
+		while (l > 0 && (p[0] == '.' || p[0] == '*'))
+			p++, l--;
+		while (l > 0 && (p[l - 1] == '.' || p[l - 1] == '*'))
+			l--;
+		memcpy(&x, v, 4);
+		return (necp_domain_match(x, p, l));
+	}
+	default:		/* entitlement, agent type, platform binary, SDK version, signing identifier, filter tags: nothing here has them */
 		return (false);
 	}
 }
@@ -438,10 +448,20 @@ conditions_hold(const struct necp_info *i, const uint8_t *b, uint32_t blen)
 	uint64_t want = 0, got = 0;
 	uint32_t off = 0, l;
 	const uint8_t *c;
+	bool filtered = false;
 
 	while ((c = tlv_next(b, blen, &off, -1, &l)) != NULL) {
-		bool neg = l >= 2 && (c[1] & NECP_COND_NEGATIVE) != 0, holds = condition_holds(i, c, l);
+		bool neg = l >= 2 && (c[1] & NECP_COND_NEGATIVE) != 0, holds;
 		uint64_t bit = 1ull << (c[0] & 63);
+
+		if (c[0] == NECP_COND_DOMAIN_FILTER) {	/* XNU takes the first number that is not 0 */
+			static const uint8_t zero[4];
+
+			if (filtered || l < 6 || memcmp(c + 2, zero, 4) == 0)
+				continue;
+			filtered = true;
+		}
+		holds = condition_holds(i, c, l);
 
 		if (neg) {
 			if (holds)
@@ -651,6 +671,7 @@ session_close(struct file *fp, struct thread *td)
 	TAILQ_REMOVE(&necp_sessions, s, link);
 	mtx_unlock(&necp_pol_mtx);
 	policy_free_list(freed);
+	necp_domain_session_closed(s);
 	free(s, M_NECP_POL);
 	fp->f_ops = &badfileops;
 	darwin_necp_path_update();
@@ -952,57 +973,16 @@ session_action(struct thread *td, struct necp_session *s, uint32_t action, const
 			return (EINVAL);
 		return (session_dump(out, outlen));
 	case SESSION_ACTION_ADD_FILTER:
-		if (inlen == 0 || in == NULL || outlen < 4 || out == NULL || s->nfilters >= MAX_FILTERS)
-			return (EINVAL);
-		id = ++s->next_filter;
-		s->filters[s->nfilters++] = id;
-		error = copyout(&id, out, 4);
-		break;
 	case SESSION_ACTION_REMOVE_FILTER:
-		if (inlen < 4 || in == NULL || copyin(in, &id, 4) != 0)
-			return (EINVAL);
-		for (v = 0; v < s->nfilters && s->filters[v] != id; v++)
-			;
-		if (v == s->nfilters)
-			return (ENOENT);
-		s->filters[v] = s->filters[--s->nfilters];
-		break;
 	case SESSION_ACTION_REMOVE_ALL_FILTERS:
-		s->nfilters = 0;
-		break;
-	case SESSION_ACTION_ADD_TRIE: {
-		struct trie_head h;
-
-		if (inlen < sizeof(h) || in == NULL || outlen < 4 || out == NULL || s->ntries >= nitems(s->tries))
-			return (EINVAL);
-		if (copyin(in, &h, sizeof(h)) != 0)
-			return (EFAULT);
-		h.id = ++s->next_filter;
-		s->tries[s->ntries++] = h;
-		error = copyout(&h.id, out, 4);
-		break;
-	}
+	case SESSION_ACTION_ADD_TRIE:
 	case SESSION_ACTION_REMOVE_TRIE:
-		if (inlen < 4 || in == NULL || copyin(in, &id, 4) != 0)
-			return (EINVAL);
-		for (v = 0; v < s->ntries && s->tries[v].id != id; v++)
-			;
-		if (v == s->ntries)
-			return (ENOENT);
-		s->tries[v] = s->tries[--s->ntries];
-		break;
 	case SESSION_ACTION_REMOVE_ALL_TRIES:
-		s->ntries = 0;
+	case SESSION_ACTION_DUMP_TRIES:
+		error = necp_domain_action(s, action, in, inlen, out, outlen);
+		if (error == 0 && action != SESSION_ACTION_DUMP_TRIES)
+			darwin_necp_path_update();
 		break;
-	case SESSION_ACTION_DUMP_TRIES: {
-		uint8_t count = s->ntries;
-
-		if (out == NULL || outlen < 1 + count * sizeof(s->tries[0]))
-			return (EINVAL);
-		if ((error = copyout(&count, out, 1)) == 0 && count > 0)
-			error = copyout(s->tries, (char *)out + 1, count * sizeof(s->tries[0]));
-		break;
-	}
 	default:
 		error = EINVAL;
 		break;

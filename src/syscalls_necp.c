@@ -6,9 +6,10 @@
  * This is the kernel side of the question "is there a path": the clients belong to the necp descriptor; the result of a client comes from FreeBSD's routing tables (the unscoped
  * one, or the interface's own table of net_xnu_scope.c) with the interface constraints of the parameters (bound, required type, prohibited); the descriptor is readable while a
  * client has a result that was not read, and the results are built again when routes, addresses or links change (XNU: necp_client.c, necp_fd_poll / necp_client_copy).  Also
- * COPY_PARAMETERS, COPY_LIST, COPY_INTERFACE, ADD_FLOW / REMOVE_FLOW (registration id and the statistics blocks), CLAIM, AGENT (accepted, nothing is done), MAP_SYSCTLS (ENOTSUP).
- * The agent actions (trigger, assert, copy, use count) go to net_xnu_agent.c, the policies of necp_session_* and necp_match_policy are in syscalls_necp_policy.c.  Not
- * there: nexus (skywalk); no interface here says it has one, so Network.framework uses sockets.  The constants and the layout of the result are those of Apple's public header bsd/net/necp.h (APSL, read
+ * COPY_PARAMETERS, COPY_LIST, COPY_INTERFACE, ADD_FLOW / REMOVE_FLOW (registration id and the statistics blocks), CLAIM, MAP_SYSCTLS (ENOTSUP).
+ * The agent actions (trigger, assert, copy, use count) go to net_xnu_agent.c, the policies of necp_session_* and necp_match_policy are in syscalls_necp_policy.c.  A nexus
+ * provider in user space gets the flows (ADD_FLOW with a nexus, REQUEST_NEXUS_INSTANCE) and assigns their results.  Not there: Skywalk's own channels and kernel
+ * providers; no interface here says it has one, so Network.framework uses sockets.  The constants and the layout of the result are those of Apple's public header bsd/net/necp.h (APSL, read
  * for the numbers only; no code is copied).
  */
 #include <sys/param.h>
@@ -73,10 +74,12 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "darwinator NECP clients");
 #define	NECP_ACTION_COPY_PARAMETERS	3
 #define	NECP_ACTION_COPY_RESULT		4
 #define	NECP_ACTION_COPY_LIST		5
+#define	NECP_ACTION_REQUEST_NEXUS	6
 #define	NECP_ACTION_AGENT		7
 #define	NECP_ACTION_COPY_AGENT		8
 #define	NECP_ACTION_COPY_INTERFACE	9
 #define	NECP_ACTION_AGENT_USE		12
+#define	NECP_ACTION_ACQUIRE_TOKEN	22
 #define	NECP_ACTION_MAP_SYSCTLS		13
 #define	NECP_ACTION_UPDATE_CACHE	14
 #define	NECP_ACTION_COPY_UPDATED_RESULT	16
@@ -93,6 +96,7 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "darwinator NECP clients");
 #define	R_FLAGS		7
 #define	R_INTERFACE_INDEX	5
 #define	R_NETAGENT	6
+#define	R_INTERFACE_OPTION	9
 #define	R_INTERFACE	8
 #define	R_INTERFACE_DELTA	17
 #define	R_LINK_QUALITY	218
@@ -112,6 +116,26 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "darwinator NECP clients");
 #define	NECP_MAX_PARAMS		16384
 #define	NECP_RESULT_MAX		1024
 
+/*
+ * A flow of a client that a network agent serves (XNU: a nexus flow of a user space provider; also a browse or resolve flow).  The agent is told of it
+ * (REQUEST_NEXUS or CLIENT_ASSERT) and may answer with assigned results, which the client reads behind its path result.
+ */
+#define	NECP_FLOWF_ALLOW_NEXUS	0x01
+#define	NECP_FLOWF_USE_CLIENT	0x02
+#define	NECP_FLOWF_BROWSE	0x04
+#define	NECP_FLOWF_RESOLVE	0x08
+#define	NECP_FLOWF_ON_BEHALF	0x40
+#define	NECP_MAX_ASKED		64
+struct necp_asked {
+	LIST_ENTRY(necp_asked)	link;
+	uint8_t			id[16], told[16], agent[16];	/* registration id; the id the agent was given; the agent */
+	u_int			ifindex;
+	uint16_t		flags;
+	bool			assigned;
+	uint8_t			*res;
+	uint32_t		rlen;
+};
+
 struct necp_client {
 	LIST_ENTRY(necp_client)	link;
 	uint8_t			id[16];
@@ -122,6 +146,11 @@ struct necp_client {
 	pid_t			pid;		/* who added it, for the policies */
 	uid_t			uid, ruid;
 	uint8_t			asserted[4][16];	/* agents that wait for an unassert */
+	LIST_HEAD(, necp_asked)	asked;
+	uint8_t			*group;			/* group members an agent assigned */
+	uint32_t		glen;
+	u_int			routed;			/* of the last result */
+	uint32_t		policy, path_flags;
 	bool			unread;		/* the program has not copied this result yet: the descriptor is readable */
 };
 
@@ -423,6 +452,14 @@ necp_agent_applies(const uint8_t *uuid, const struct necp_want *w, uint32_t *gen
 
 	if (!necp_agent_lookup(uuid, &t, &flags, generation))
 		return (false);
+	if ((flags & NECP_AF_NEXUS) != 0) {		/* a provider of the kind the client asks for */
+		if (((w->flags & NECP_PARAM_FLAG_CUSTOM_ETHER) != 0 && (flags & NECP_AF_CUSTOM_ETHER) == 0) ||
+		    ((w->flags & NECP_PARAM_FLAG_CUSTOM_IP) != 0 && (flags & NECP_AF_CUSTOM_IP) == 0) ||
+		    ((w->flags & NECP_PARAM_FLAG_INTERPOSE) != 0 && (flags & NECP_AF_INTERPOSE) == 0) ||
+		    ((w->flags & (NECP_PARAM_FLAG_CUSTOM_ETHER | NECP_PARAM_FLAG_CUSTOM_IP | NECP_PARAM_FLAG_INTERPOSE)) == 0 &&
+		    (flags & NECP_AF_NEXUS_PROVIDER) == 0))
+			return (false);
+	}
 	for (i = 0; i < w->navoid; i++)
 		if (memcmp(w->avoid[i], uuid, 16) == 0)
 			return (false);
@@ -634,7 +671,7 @@ necp_put_agent(uint8_t *b, uint32_t off, const uint8_t *uuid, const struct necp_
 
 /* the result of a client: what the kernel tells about the path; *delta: where the seconds since the interface came up are (they are no news) */
 static uint32_t
-necp_build_result(const struct necp_client *c, uint8_t *b, uint32_t *delta)
+necp_build_result(struct necp_client *c, uint8_t *b, uint32_t *delta)
 {
 	struct necp_want w;
 	struct necp_info info = { .tlv = c->params, .tlvlen = c->plen, .pid = c->pid, .uid = c->uid, .ruid = c->ruid, .has_client = true };
@@ -651,6 +688,9 @@ necp_build_result(const struct necp_client *c, uint8_t *b, uint32_t *delta)
 	necp_parse(c->params, c->plen, &w);
 	necp_evaluate(&w, &info, a, &p);
 	flags = p.flags;
+	c->routed = a->routed;
+	c->policy = a->result;
+	c->path_flags = p.flags;
 	if (a->routed != 0 || ((w.flags & NECP_PARAM_FLAG_LISTENER) != 0 && a->result != NECP_RESULT_DROP && !p.no_interface))
 		flags |= RF_SATISFIED;
 	off = tlv_put(b, off, R_FLAGS, &flags, 4);
@@ -694,6 +734,18 @@ necp_build_result(const struct necp_client *c, uint8_t *b, uint32_t *delta)
 			n = necp_agent_interface(a->routed, ids, NECP_MAX_NETAGENTS);
 		for (k = 0; k < n; k++)
 			off = necp_put_agent(b, off, ids[k], &w);
+		/* the interface option of the first nexus provider of the interface (a client of one flow): index, generation, agent */
+		for (k = 0; k < n && (w.flags & NECP_PARAM_FLAG_BROWSE) == 0 && off + 5 + 24 <= NECP_RESULT_MAX; k++) {
+			struct { uint32_t index, gen; uint8_t agent[16]; } o = { a->routed, 1 };
+			uint32_t af, gen;
+
+			if (!necp_agent_applies(ids[k], &w, &gen) || !necp_agent_lookup(ids[k], NULL, &af, NULL) || (af & NECP_AF_NEXUS) == 0 ||
+			    ((w.flags & NECP_PARAM_FLAG_LISTENER) != 0 && (af & NECP_AF_NEXUS_LISTENER) == 0))
+				continue;
+			memcpy(o.agent, ids[k], 16);
+			off = tlv_put(b, off, R_INTERFACE_OPTION, &o, sizeof(o));
+			break;
+		}
 		free(ids, M_DARWIN_NECP);
 	}
 	free(a, M_DARWIN_NECP);
@@ -899,15 +951,184 @@ necp_fo_kqfilter(struct file *fp, struct knote *kn)
 	return (0);
 }
 
+static struct necp_client *necp_find(struct necp_fdata *d, const uint8_t *id);
+
+/* the agent hears that a flow goes (necp_mtx held, or the client is not listed any more) */
+static void
+necp_asked_drop(struct necp_asked *q)
+{
+	if ((q->flags & NECP_FLOWF_ALLOW_NEXUS) != 0)
+		(void)necp_agent_message(q->agent, q->told, 12, NULL, 0);	/* CLOSE_NEXUS */
+	else
+		(void)necp_agent_message(q->agent, q->told, 15, NULL, 0);	/* CLIENT_UNASSERT */
+	free(q->res, M_DARWIN_NECP);
+	free(q, M_DARWIN_NECP);
+}
+
+/*
+ * A flow for a network agent (necp_mtx held): a nexus flow needs the agent in the client's interface option, a browse or resolve flow only the agent.  id: the
+ * flow's registration id.  The agent is told of it.
+ */
+static int
+necp_ask_agent(struct necp_client *c, const uint8_t *agent, const uint8_t *id, const uint8_t *told, uint16_t flags)
+{
+	bool nexus = (flags & NECP_FLOWF_ALLOW_NEXUS) != 0;
+	struct necp_asked *q, *o;
+	uint32_t af, off = 0, n = 0, l;
+	u_int ifindex = c->routed;
+	int error;
+
+	if (!necp_agent_lookup(agent, NULL, &af, NULL))
+		return (nexus ? EINVAL : ENOENT);
+	if (nexus) {
+		bool offered = false;
+
+		while (off + 5 <= c->rlen) {
+			memcpy(&l, c->result + off + 1, 4);
+			if (c->result[off] == R_INTERFACE_OPTION && l == 24 && memcmp(c->result + off + 5 + 8, agent, 16) == 0)
+				offered = true;
+			off += 5 + l;
+		}
+		if (!offered || (af & NECP_AF_NEXUS) == 0 || (af & NECP_AF_ACTIVE) == 0)
+			return (EINVAL);
+	}
+	LIST_FOREACH(o, &c->asked, link)
+		n++;
+	if (n >= NECP_MAX_ASKED || (q = malloc(sizeof(*q), M_DARWIN_NECP, M_NOWAIT | M_ZERO)) == NULL)
+		return (ENOMEM);
+	memcpy(q->id, id, 16);
+	memcpy(q->told, told, 16);
+	memcpy(q->agent, agent, 16);
+	q->ifindex = ifindex;
+	q->flags = flags;
+	LIST_INSERT_HEAD(&c->asked, q, link);		/* before the message: the answer may come at once */
+	if ((error = necp_agent_message(agent, told, nexus ? 10 : 14, NULL, 0)) != 0) {
+		LIST_REMOVE(q, link);
+		free(q, M_DARWIN_NECP);
+	}
+	return (error);
+}
+
+/* the bytes of the group members and the flows behind a result; with b they are written there.  only: the one flow with this registration id */
+static uint32_t
+necp_extra(const struct necp_client *c, const struct necp_asked *only, uint8_t *b)
+{
+	const struct necp_asked *q;
+	uint32_t n = 0, off, v;
+
+	if (only == NULL && c->glen > 0) {
+		if (b != NULL)
+			memcpy(b, c->group, c->glen);
+		n = c->glen;
+	}
+	LIST_FOREACH(q, &c->asked, link) {
+		struct { uint32_t gen; uint8_t uuid[16]; } ag;
+		uint32_t ifr[2] = { 0, q->ifindex }, inner = 21 + 9 + 13 + 25 + q->rlen;
+
+		if (!q->assigned || (only != NULL && q != only))
+			continue;
+		if (b == NULL) {
+			n += 5 + inner;
+			continue;
+		}
+		off = n;
+		b[off] = 11;				/* NECP_CLIENT_RESULT_FLOW */
+		memcpy(b + off + 1, &inner, 4);
+		off = tlv_put(b, off + 5, 16, q->id, 16);	/* FLOW_ID */
+		v = 0x40;				/* FLOW_ASSIGNED, FLOW_VIABLE and the path's flags */
+		if (c->routed != 0 && c->policy != NECP_RESULT_DROP)
+			v |= 0x80;
+		v |= c->path_flags;
+		off = tlv_put(b, off, R_FLAGS, &v, 4);
+		off = tlv_put(b, off, R_INTERFACE, ifr, 8);
+		if (!necp_agent_lookup(q->agent, NULL, NULL, &ag.gen))
+			ag.gen = 0;
+		memcpy(ag.uuid, q->agent, 16);
+		off = tlv_put(b, off, R_NETAGENT, &ag, sizeof(ag));
+		memcpy(b + off, q->res, q->rlen);
+		n = off + q->rlen;
+	}
+	return (n);
+}
+
+/* ASSIGN_NEXUS of an agent: the results of the flow (or client) it was told of.  data is copied. */
+int
+necp_assign_result(const uint8_t *agent, const uint8_t *id, const uint8_t *data, uint32_t len)
+{
+	struct necp_fdata *d;
+	struct necp_client *c;
+	struct necp_asked *q;
+	uint8_t *copy = NULL;
+	int error = ENOENT;
+
+	if (len > 0) {
+		copy = malloc(len, M_DARWIN_NECP, M_WAITOK);
+		memcpy(copy, data, len);
+	}
+	mtx_lock(&necp_mtx);
+	LIST_FOREACH(d, &necp_fds, link)
+		LIST_FOREACH(c, &d->clients, link)
+			LIST_FOREACH(q, &c->asked, link)
+				if (error != 0 && memcmp(q->told, id, 16) == 0 && memcmp(q->agent, agent, 16) == 0) {
+					free(q->res, M_DARWIN_NECP);
+					q->res = copy;
+					q->rlen = len;
+					q->assigned = true;
+					c->unread = true;
+					necp_wake(d);
+					error = 0;
+				}
+	mtx_unlock(&necp_mtx);
+	if (error != 0)
+		free(copy, M_DARWIN_NECP);
+	return (error);
+}
+
+/* ASSIGN_GROUP_MEMBERS: the members a client reads behind its result */
+int
+necp_assign_group(const uint8_t *id, const uint8_t *data, uint32_t len)
+{
+	struct necp_fdata *d;
+	struct necp_client *c;
+	uint8_t *copy = NULL;
+	int error = ENOENT;
+
+	if (len > 0) {
+		copy = malloc(len, M_DARWIN_NECP, M_WAITOK);
+		memcpy(copy, data, len);
+	}
+	mtx_lock(&necp_mtx);
+	LIST_FOREACH(d, &necp_fds, link)
+		LIST_FOREACH(c, &d->clients, link)
+			if (error != 0 && memcmp(c->id, id, 16) == 0) {
+				free(c->group, M_DARWIN_NECP);
+				c->group = copy;
+				c->glen = len;
+				c->unread = true;
+				necp_wake(d);
+				error = 0;
+			}
+	mtx_unlock(&necp_mtx);
+	if (error != 0)
+		free(copy, M_DARWIN_NECP);
+	return (error);
+}
+
 static void
 necp_client_free(struct necp_client *c)
 {
+	struct necp_asked *q;
 	static const uint8_t none[16];
 	int i;
 
 	for (i = 0; i < (int)nitems(c->asserted); i++)		/* an agent hears that the client that asserted it is gone */
 		if (memcmp(c->asserted[i], none, 16) != 0)
-			(void)necp_agent_message(c->asserted[i], c->id, 15, 0, false);
+			(void)necp_agent_message(c->asserted[i], c->id, 15, NULL, 0);
+	while ((q = LIST_FIRST(&c->asked)) != NULL) {
+		LIST_REMOVE(q, link);
+		necp_asked_drop(q);
+	}
+	free(c->group, M_DARWIN_NECP);
 	free(c->params, M_DARWIN_NECP);
 	free(c, M_DARWIN_NECP);
 }
@@ -1006,12 +1227,14 @@ necp_flow_unmap(struct proc *p, struct necp_flow *f)
  * and its address in stats_addr.
  */
 static int
-necp_add_flow(struct thread *td, uint64_t baddr, uint32_t bsize)
+necp_add_flow(struct thread *td, struct necp_fdata *d, const uint8_t *client, uint64_t baddr, uint32_t bsize)
 {
 	struct necp_flow *f;
 	uint8_t *b;
 	uint16_t count;
 	uint32_t i, nflows = 0;
+	uint16_t aflags;
+	uint8_t behalf[16];
 	int error = 0;
 
 	if (bsize < NECP_FLOW_HDR || bsize > NECP_FLOW_HDR + NECP_FLOW_MAX_STATS * NECP_FLOW_STATS_REQ + 256)
@@ -1028,6 +1251,8 @@ necp_add_flow(struct thread *td, uint64_t baddr, uint32_t bsize)
 	f->pid = td->td_proc->p_pid;
 	arc4rand(f->id, 16, 0);
 	f->id[6] = (f->id[6] & 0x0f) | 0x40; f->id[8] = (f->id[8] & 0x3f) | 0x80;
+	memcpy(&aflags, b + 32, 2);
+	memcpy(behalf, b + 16, 16);			/* on behalf of a client: the id the agent is told */
 	memcpy(b + 16, f->id, 16);
 	for (i = 0; i < count && error == 0; i++) {
 		uint8_t *r = b + NECP_FLOW_HDR + i * NECP_FLOW_STATS_REQ;
@@ -1059,6 +1284,23 @@ necp_add_flow(struct thread *td, uint64_t baddr, uint32_t bsize)
 	td->td_retval[0] = 0;
 	if (error == 0)
 		error = copyout(b, (void *)(uintptr_t)baddr, bsize);
+	if (error == 0 && (aflags & (NECP_FLOWF_ALLOW_NEXUS | NECP_FLOWF_BROWSE | NECP_FLOWF_RESOLVE)) != 0) {
+		static const uint8_t none[16];
+		struct necp_client *c;
+		const uint8_t *told = f->id;
+
+		mtx_lock(&necp_mtx);
+		if ((c = necp_find(d, client)) == NULL)
+			error = ENOENT;
+		else {
+			if ((aflags & NECP_FLOWF_USE_CLIENT) != 0)
+				told = c->id;
+			else if ((aflags & NECP_FLOWF_ON_BEHALF) != 0 && memcmp(behalf, none, 16) != 0)
+				told = behalf;
+			error = necp_ask_agent(c, b, f->id, told, aflags);
+		}
+		mtx_unlock(&necp_mtx);
+	}
 	if (error == 0) {
 		struct necp_flow *o;
 
@@ -1184,21 +1426,37 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 
 		if (baddr == 0 || bsize == 0)
 			return (EINVAL);
-		buf = malloc(params ? NECP_MAX_PARAMS : NECP_RESULT_MAX, M_DARWIN_NECP, M_WAITOK | M_ZERO);
+		const struct necp_asked *one = NULL;
+		uint32_t cap = params ? NECP_MAX_PARAMS : NECP_RESULT_MAX;
+
 		mtx_lock(&necp_mtx);
 		if (wild && !params) {				/* an id of zeros: any client whose result was not read */
 			LIST_FOREACH(c, &d->clients, link)
 				if (c->unread)
 					break;
-		} else if ((c = necp_find(d, id)) == NULL)
-			error = ENOENT;
-		if (c != NULL && params) {
+		} else if ((c = necp_find(d, id)) == NULL) {
+			if (!params)				/* the registration id of a flow: the path and that flow */
+				LIST_FOREACH(c, &d->clients, link) {
+					LIST_FOREACH(one, &c->asked, link)
+						if (memcmp(one->id, id, 16) == 0)
+							break;
+					if (one != NULL)
+						break;
+				}
+			if (c == NULL)
+				error = ENOENT;
+		}
+		if (c != NULL && !params)
+			cap = c->rlen + necp_extra(c, one, NULL);
+		if (error == 0 && (buf = malloc(cap + 1, M_DARWIN_NECP, M_NOWAIT | M_ZERO)) == NULL)
+			error = ENOMEM;
+		if (error == 0 && c != NULL && params) {
 			len = c->plen;
 			if (len > 0)
 				memcpy(buf, c->params, len);
-		} else if (c != NULL && (!updated || c->unread)) {
-			len = c->rlen;
-			memcpy(buf, c->result, len);
+		} else if (error == 0 && c != NULL && (!updated || c->unread)) {
+			memcpy(buf, c->result, c->rlen);
+			len = c->rlen + necp_extra(c, one, buf + c->rlen);
 			if (len <= bsize || action == NECP_ACTION_COPY_UPDATED_RESULT_FINAL)
 				c->unread = false;
 		}
@@ -1294,19 +1552,28 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 			if (l < 16)
 				continue;
 			if (type == NECP_PARAM_TRIGGER_AGENT)
-				error = necp_agent_message(v, c->id, 13, 0, false);
+				error = necp_agent_message(v, c->id, 13, NULL, 0);
 			else if (type == NECP_PARAM_REPORT_AGENT_ERROR && l >= 20) {
 				int32_t code;
 
 				memcpy(&code, v + 16, 4);
-				error = necp_agent_message(v, c->id, 26, code, true);
+				error = necp_agent_message(v, c->id, 26, &code, 4);
+			} else if (type == NECP_PARAM_AGENT_ADD_MEMBERS || type == NECP_PARAM_AGENT_REMOVE_MEMBERS) {
+				uint32_t af;
+
+				if (!necp_agent_lookup(v, NULL, &af, NULL))
+					error = ENOENT;
+				else if ((af & NECP_AF_GROUPS) == 0 || (af & NECP_AF_ACTIVE) == 0)
+					error = EINVAL;
+				else				/* ADD_GROUP_MEMBERS 18, REMOVE_GROUP_MEMBERS 19 */
+					error = necp_agent_message(v, c->id, type == NECP_PARAM_AGENT_ADD_MEMBERS ? 18 : 19, v + 16, l - 16);
 			} else if (type == NECP_PARAM_ASSERT_AGENT || type == NECP_PARAM_UNASSERT_AGENT) {
 				static const uint8_t none[16];
 
 				for (slot = -1, i = 0; i < (int)nitems(c->asserted); i++)
 					if (memcmp(c->asserted[i], v, 16) == 0 || (type == NECP_PARAM_ASSERT_AGENT && slot < 0 && memcmp(c->asserted[i], none, 16) == 0))
 						slot = i;
-				if ((error = necp_agent_message(v, c->id, type == NECP_PARAM_ASSERT_AGENT ? 14 : 15, 0, false)) == 0 && slot >= 0)
+				if ((error = necp_agent_message(v, c->id, type == NECP_PARAM_ASSERT_AGENT ? 14 : 15, NULL, 0)) == 0 && slot >= 0)
 					memcpy(c->asserted[slot], type == NECP_PARAM_ASSERT_AGENT ? v : none, 16);
 			}
 		}
@@ -1340,9 +1607,64 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 		mtx_unlock(&necp_mtx);
 		if (c == NULL)
 			return (ENOENT);
-		return (necp_add_flow(td, baddr, bsize));
-	case NECP_ACTION_REMOVE_FLOW:
-		return (necp_remove_flow(td, id, idlen));	/* the "client id" is the registration id here */
+		return (necp_add_flow(td, d, id, baddr, bsize));
+	case NECP_ACTION_REMOVE_FLOW: {			/* the "client id" is the registration id here */
+		struct necp_asked *q = NULL;
+
+		if (idlen < 16)
+			return (EINVAL);
+		mtx_lock(&necp_mtx);
+		LIST_FOREACH(c, &d->clients, link) {
+			LIST_FOREACH(q, &c->asked, link)
+				if (memcmp(q->id, id, 16) == 0)
+					break;
+			if (q != NULL) {
+				LIST_REMOVE(q, link);
+				necp_asked_drop(q);
+				c->unread = true;
+				necp_wake(d);
+				break;
+			}
+		}
+		mtx_unlock(&necp_mtx);
+		error = necp_remove_flow(td, id, idlen);
+		return (q != NULL && error == ENOENT ? 0 : error);
+	}
+	case NECP_ACTION_REQUEST_NEXUS: {		/* a client of one flow: the provider of its interface option, told the client id */
+		uint8_t agent[16], rid[16];
+		uint32_t off = 0, l;
+		bool found = false;
+
+		mtx_lock(&necp_mtx);
+		if ((c = necp_find(d, id)) == NULL)
+			error = ENOENT;
+		while (c != NULL && off + 5 <= c->rlen) {
+			memcpy(&l, c->result + off + 1, 4);
+			if (c->result[off] == R_INTERFACE_OPTION && l == 24) {
+				memcpy(agent, c->result + off + 5 + 8, 16);
+				found = true;
+				break;
+			}
+			off += 5 + l;
+		}
+		if (c != NULL && !found)
+			error = ENETDOWN;
+		if (error == 0) {
+			arc4rand(rid, 16, 0);
+			error = necp_ask_agent(c, agent, rid, c->id, NECP_FLOWF_ALLOW_NEXUS | NECP_FLOWF_USE_CLIENT);
+		}
+		mtx_unlock(&necp_mtx);
+		return (error);
+	}
+	case NECP_ACTION_ACQUIRE_TOKEN: {		/* the "client id" is the agent's uuid */
+		uint32_t tlen = 0;
+
+		if (idlen != 16 || idaddr == 0 || baddr == 0 || bsize == 0)
+			return (EINVAL);
+		if ((error = necp_agent_token(id, (void *)(uintptr_t)baddr, bsize, &tlen)) == 0)
+			td->td_retval[0] = tlen;
+		return (error);
+	}
 	case NECP_ACTION_CLAIM:
 	case NECP_ACTION_UPDATE_CACHE:
 		return (0);

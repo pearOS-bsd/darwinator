@@ -61,11 +61,31 @@
 #define	NECP_PARAM_TRIGGER_AGENT	130
 #define	NECP_PARAM_ASSERT_AGENT		131
 #define	NECP_PARAM_UNASSERT_AGENT	132
+#define	NECP_PARAM_AGENT_ADD_MEMBERS	133
+#define	NECP_PARAM_AGENT_REMOVE_MEMBERS	134
 #define	NECP_PARAM_REPORT_AGENT_ERROR	135
 #define	NECP_PARAM_REMOTE_ENDPOINT	201
 #define	NECP_PARAM_FLAGS		250
 
-#define	NECP_PARAM_FLAG_LISTENER	0x04
+#define	NECP_PARAM_FLAG_BROWSE		0x0002
+#define	NECP_PARAM_FLAG_LISTENER	0x0008
+#define	NECP_PARAM_FLAG_MULTIPATH	0x0001
+#define	NECP_PARAM_FLAG_CUSTOM_ETHER	0x0200
+#define	NECP_PARAM_FLAG_CUSTOM_IP	0x0400
+#define	NECP_PARAM_FLAG_INTERPOSE	0x0800
+
+/* NETAGENT_FLAG_* */
+#define	NECP_AF_ACTIVE			0x2
+#define	NECP_AF_VOLUNTARY		0x10
+#define	NECP_AF_SPECIFIC_USE		0x20
+#define	NECP_AF_NETWORK_PROVIDER	0x40
+#define	NECP_AF_NEXUS_PROVIDER		0x80
+#define	NECP_AF_NEXUS_LISTENER		0x400
+#define	NECP_AF_CUSTOM_ETHER		0x2000
+#define	NECP_AF_CUSTOM_IP		0x4000
+#define	NECP_AF_INTERPOSE		0x8000
+#define	NECP_AF_GROUPS			0x20000
+#define	NECP_AF_NEXUS			(NECP_AF_NEXUS_PROVIDER | NECP_AF_NEXUS_LISTENER | NECP_AF_CUSTOM_ETHER | NECP_AF_CUSTOM_IP | NECP_AF_INTERPOSE)
 
 /* policy results */
 #define	NECP_RESULT_NONE		0
@@ -131,10 +151,18 @@ void	necp_policy_fini(void);
 bool	necp_agent_lookup(const uint8_t *uuid, struct necp_agent_type *type, uint32_t *flags, uint32_t *generation);
 int	necp_agent_interface(u_int ifindex, uint8_t (*uuids)[16], int max);
 int	necp_agent_copy(const uint8_t *uuid, void *buf, uint32_t size, uint32_t *len);
-int	necp_agent_message(const uint8_t *uuid, const uint8_t *client, uint8_t type, int32_t error_code, bool with_error);
+int	necp_agent_message(const uint8_t *uuid, const uint8_t *client, uint8_t type, const void *extra, uint32_t elen);
+int	necp_agent_token(const uint8_t *uuid, void *uaddr, uint32_t size, uint32_t *len);
 int	necp_agent_use(const uint8_t *uuid, uint64_t *count);
 
+/* syscalls_necp_domain.c */
+bool	necp_domain_match(uint32_t id, const char *name, uint32_t len);
+int	necp_domain_action(const void *owner, uint32_t action, const void *in, size_t inlen, void *out, size_t outlen);
+void	necp_domain_session_closed(const void *owner);
+
 /* syscalls_necp.c */
+int	necp_assign_result(const uint8_t *agent, const uint8_t *id, const uint8_t *data, uint32_t len);
+int	necp_assign_group(const uint8_t *id, const uint8_t *data, uint32_t len);
 int	necp_sysent(int num, int nargs, sy_call_t *fn, const char *name);
 
 #endif

@@ -2,7 +2,8 @@
  * net_xnu_agent.c: the network agents of XNU.  A program (configd, nesessionmanager, mDNSResponder, identityservicesd ...) opens the kernel control
  * "com.apple.net.netagent" (socket(PF_SYSTEM, SOCK_DGRAM, SYSPROTO_CONTROL), CTLIOCGINFO, connect) and registers agents on it: setsockopt or messages.  The kernel
  * sends it the triggers and assertions of NECP clients, lists the agents in path results, posts KEV_NETAGENT events and answers the interface agent ioctls
- * (XNU: network_agent.c, network_agent.h; APSL 2.0, read for the numbers only).  Not done: nexus assignment and group members (skywalk), tokens.
+ * (XNU: network_agent.c, network_agent.h; APSL 2.0, read for the numbers only).  Nexus providers in user space
+ * are told of the flows of NECP clients (request, close) and answer with the assigned results or group members; tokens are kept here until a client takes one.
  * BSD-2-Clause, pearOS.
  */
 #include <sys/param.h>
@@ -36,6 +37,7 @@
 #include <netinet/in.h>
 
 #include "darwinator.h"
+#include "darwin_abi.h"
 #include "net_xnu.h"
 #include "necp.h"
 
@@ -48,7 +50,13 @@ static MALLOC_DEFINE(M_NXNU_AG, "darwin_netagent", "darwinator network agents");
 #define	OPT_REGISTER		1
 #define	OPT_UNREGISTER		2
 #define	OPT_UPDATE		3
+#define	OPT_ASSIGN_NEXUS	11
 #define	OPT_USE_COUNT		16
+#define	OPT_ASSIGN_GROUP	20
+#define	OPT_ADD_TOKEN		21
+#define	OPT_FLUSH_TOKENS	22
+#define	OPT_TOKEN_COUNT		23
+#define	OPT_TOKEN_LOW_WATER	24
 #define	OPT_RESET_ERROR		27
 #define	OPT_SESSION_MODE	28
 #define	OPT_UNREGISTER_ALL	29
@@ -59,6 +67,10 @@ static MALLOC_DEFINE(M_NXNU_AG, "darwin_netagent", "darwinator network agents");
 #define	MSG_ERR_INVALID		3
 #define	MSG_ERR_NOT_REGISTERED	4
 #define	MSG_ERR_EXISTS		5
+#define	MSG_ERR_CANNOT_ASSIGN	7
+#define	MSG_TOKENS_NEEDED	25
+#define	TOKEN_MAX		256
+#define	ASSIGN_MAX		16384
 
 #define	AGENT_FLAG_REGISTERED	0x1
 #define	AGENT_FLAG_ACTIVE	0x2
@@ -93,8 +105,17 @@ struct agent_sock {
 	bool		connected, session_mode;
 };
 
+struct agent_token {
+	STAILQ_ENTRY(agent_token) link;
+	uint32_t		len;
+	uint8_t			data[];
+};
+
 struct agent {
 	LIST_ENTRY(agent)	link;
+	STAILQ_HEAD(, agent_token) tokens;
+	uint32_t		ntokens, low_water;
+	time_t			asked;		/* TOKENS_NEEDED was sent, not again for 10 seconds */
 	struct agent_sock	*owner;
 	struct netagent		a;
 	uint8_t			*data;
@@ -175,29 +196,83 @@ agent_header(uint8_t *h, const struct agent_sock *s, uint8_t type, uint8_t flags
 	return (n);
 }
 
-/* a message of the kernel to the agent's owner: trigger, assert, unassert, client error */
+/* a message of the kernel to the agent's owner: the client's (or flow's) id, and for some types more bytes */
 int
-necp_agent_message(const uint8_t *uuid, const uint8_t *client, uint8_t type, int32_t error_code, bool with_error)
+necp_agent_message(const uint8_t *uuid, const uint8_t *client, uint8_t type, const void *extra, uint32_t elen)
 {
 	struct agent *g;
-	uint8_t h[32], body[20];
-	uint32_t blen = 16;
+	uint8_t h[32], *body;
 	size_t n;
 
+	if ((body = malloc(16 + (size_t)elen, M_NXNU_AG, M_NOWAIT)) == NULL)
+		return (ENOMEM);
 	memcpy(body, client, 16);
-	if (with_error) {
-		memcpy(body + 16, &error_code, 4);
-		blen = 20;
-	}
+	if (elen > 0)
+		memcpy(body + 16, extra, elen);
 	mtx_lock(&agent_mtx);
 	if ((g = agent_find(uuid)) == NULL) {
 		mtx_unlock(&agent_mtx);
+		free(body, M_NXNU_AG);
 		return (ENOENT);
 	}
-	n = agent_header(h, g->owner, type, 0, 0, 0, uuid, blen);
-	agent_enqueue(g->owner, h, n, body, blen);
+	n = agent_header(h, g->owner, type, 0, 0, 0, uuid, 16 + elen);
+	agent_enqueue(g->owner, h, n, body, 16 + (size_t)elen);
 	mtx_unlock(&agent_mtx);
+	free(body, M_NXNU_AG);
 	return (0);
+}
+
+static void
+tokens_free(struct agent *g)
+{
+	struct agent_token *t;
+
+	while ((t = STAILQ_FIRST(&g->tokens)) != NULL) {
+		STAILQ_REMOVE_HEAD(&g->tokens, link);
+		free(t, M_NXNU_AG);
+	}
+	g->ntokens = 0;
+}
+
+static void
+tokens_needed(struct agent *g)
+{
+	uint8_t h[32];
+	size_t n = agent_header(h, g->owner, MSG_TOKENS_NEEDED, 0, 0, 0, g->a.uuid, 0);
+
+	agent_enqueue(g->owner, h, n, NULL, 0);
+}
+
+/* NECP_CLIENT_ACTION_ACQUIRE_AGENT_TOKEN: the oldest token, once */
+int
+necp_agent_token(const uint8_t *uuid, void *uaddr, uint32_t size, uint32_t *len)
+{
+	struct agent_token *t = NULL;
+	struct agent *g;
+	int error = 0;
+
+	mtx_lock(&agent_mtx);
+	if ((g = agent_find(uuid)) == NULL)
+		error = ENOENT;
+	else if ((t = STAILQ_FIRST(&g->tokens)) == NULL) {
+		if (g->low_water != 0 && time_uptime >= g->asked) {
+			tokens_needed(g);
+			g->asked = time_uptime + 10;
+		}
+		error = DARWIN_ERRNO_RAW + 96;		/* ENODATA */
+	} else if (size < t->len) {
+		error = EMSGSIZE;
+		t = NULL;
+	} else {
+		STAILQ_REMOVE_HEAD(&g->tokens, link);
+		if (--g->ntokens < g->low_water)
+			tokens_needed(g);
+	}
+	mtx_unlock(&agent_mtx);
+	if (error == 0 && (error = copyout(t->data, uaddr, t->len)) == 0)
+		*len = t->len;
+	free(t, M_NXNU_AG);
+	return (error);
 }
 
 bool
@@ -317,6 +392,7 @@ agent_register(struct agent_sock *s, const uint8_t *buf, size_t len, bool update
 			new->a.flags |= AGENT_FLAG_REGISTERED;
 			new->data = data;
 			new->owner = s;
+			STAILQ_INIT(&new->tokens);
 			new->generation = agent_generation++;
 			LIST_INSERT_HEAD(&agents, new, link);
 			agent_count++;
@@ -355,6 +431,7 @@ agent_unregister(struct agent_sock *s, const uint8_t *uuid)
 		mtx_unlock(&agent_mtx);
 		if (g == NULL)
 			break;
+		tokens_free(g);
 		free(g->data, M_NXNU_AG);
 		free(g, M_NXNU_AG);
 		agent_changed(KEV_AGENT_UNREGISTERED, id);
@@ -380,6 +457,72 @@ agent_use_count(struct agent_sock *s, uint64_t *v, bool set)
 	}
 	mtx_unlock(&agent_mtx);
 	return (g != NULL ? 0 : ENOENT);
+}
+
+/*
+ * The options that act on one agent of the socket (assign, tokens): in session mode the value starts with the agent's uuid.  b is the value (len bytes), and for
+ * the ones that are read (count, low water) the four bytes after the uuid are filled in.
+ */
+static int
+agent_option(struct agent_sock *s, int name, uint8_t *b, uint32_t len, bool set)
+{
+	uint32_t off = s->session_mode ? 16 : 0, v;
+	struct agent_token *t = NULL;
+	struct agent *g;
+	uint8_t uuid[16];
+	int error = 0;
+
+	if (len < off)
+		return (EINVAL);
+	if (name == OPT_ADD_TOKEN) {
+		if (len - off == 0 || len - off > AGENT_MAX_DATA)
+			return (EINVAL);
+		t = malloc(sizeof(*t) + len - off, M_NXNU_AG, M_WAITOK);
+		t->len = len - off;
+		memcpy(t->data, b + off, t->len);
+	}
+	mtx_lock(&agent_mtx);
+	LIST_FOREACH(g, &agents, link)
+		if (g->owner == s && (off == 0 || memcmp(g->a.uuid, b, 16) == 0))
+			break;
+	if (g == NULL)
+		error = ENOENT;
+	else if (name == OPT_ADD_TOKEN) {
+		if (g->ntokens >= TOKEN_MAX)
+			error = EINVAL;
+		else {
+			STAILQ_INSERT_TAIL(&g->tokens, t, link);
+			g->ntokens++;
+			g->asked = 0;
+			t = NULL;
+		}
+	} else if (name == OPT_FLUSH_TOKENS) {
+		if (off != 0 && len != 16)
+			error = EINVAL;
+		else
+			tokens_free(g);
+	} else if (name == OPT_TOKEN_COUNT || name == OPT_TOKEN_LOW_WATER) {
+		if (len != off + 4)
+			error = EINVAL;
+		else if (set && name == OPT_TOKEN_LOW_WATER)
+			memcpy(&g->low_water, b + off, 4);
+		else if (!set) {
+			v = name == OPT_TOKEN_COUNT ? g->ntokens : g->low_water;
+			memcpy(b + off, &v, 4);
+		} else
+			error = ENOPROTOOPT;
+	} else {				/* assign: uuid of the client or flow, then the results */
+		memcpy(uuid, g->a.uuid, 16);
+	}
+	mtx_unlock(&agent_mtx);
+	free(t, M_NXNU_AG);
+	if (error == 0 && (name == OPT_ASSIGN_NEXUS || name == OPT_ASSIGN_GROUP)) {
+		if (len < off + 16)
+			return (EINVAL);
+		error = name == OPT_ASSIGN_NEXUS ? necp_assign_result(uuid, b + off, b + off + 16, len - off - 16) :
+		    necp_assign_group(b + off, b + off + 16, len - off - 16);
+	}
+	return (error);
 }
 
 /* ---- the control socket ---- */
@@ -460,6 +603,15 @@ nxnu_agent_sockopt(struct thread *td, int fd, int level, int name, void *uval, u
 		error = ENOTCONN;
 		goto out;
 	}
+	if (!set && (name == OPT_TOKEN_COUNT || name == OPT_TOKEN_LOW_WATER)) {
+		uint8_t o[20] = { 0 };
+
+		if ((error = copyin(ulen, &len, 4)) == 0 && len > sizeof(o))
+			error = EINVAL;
+		if (error == 0 && (error = copyin(uval, o, len)) == 0 && (error = agent_option(s, name, o, len, false)) == 0)
+			error = copyout(o, uval, len);
+		goto out;
+	}
 	if (!set) {
 		if (name != OPT_USE_COUNT) {
 			error = ENOPROTOOPT;
@@ -473,7 +625,7 @@ nxnu_agent_sockopt(struct thread *td, int fd, int level, int name, void *uval, u
 		}
 		goto out;
 	}
-	if (len > sizeof(struct netagent) + AGENT_MAX_DATA) {
+	if (len > ASSIGN_MAX) {
 		error = EINVAL;
 		goto out;
 	}
@@ -506,6 +658,13 @@ nxnu_agent_sockopt(struct thread *td, int fd, int level, int name, void *uval, u
 		break;
 	case OPT_RESET_ERROR:
 		break;
+	case OPT_ASSIGN_NEXUS:
+	case OPT_ASSIGN_GROUP:
+	case OPT_ADD_TOKEN:
+	case OPT_FLUSH_TOKENS:
+	case OPT_TOKEN_LOW_WATER:
+		error = agent_option(s, name, b, len, true);
+		break;
 	default:
 		error = ENOPROTOOPT;
 		break;
@@ -528,7 +687,7 @@ agent_write(struct file *fp, struct uio *uio, struct ucred *cred, int flags, str
 
 	if (!s->connected)
 		return (ENOTCONN);
-	if (len < 16 || len > 16 + sizeof(struct netagent) + AGENT_MAX_DATA)
+	if (len < 16 || len > 16 + ASSIGN_MAX)
 		return (EINVAL);
 	b = malloc(len, M_NXNU_AG, M_WAITOK);
 	if ((error = uiomove(b, len, uio)) != 0) {
@@ -547,6 +706,12 @@ agent_write(struct file *fp, struct uio *uio, struct ucred *cred, int flags, str
 	case OPT_UNREGISTER:
 		if (agent_unregister(s, NULL) != 0)
 			err = MSG_ERR_NOT_REGISTERED;
+		break;
+	case OPT_ASSIGN_NEXUS:
+		if (s->session_mode || len < 32)
+			err = MSG_ERR_INVALID;
+		else if (agent_option(s, OPT_ASSIGN_NEXUS, b + 16, len - 16, true) != 0)
+			err = MSG_ERR_CANNOT_ASSIGN;
 		break;
 	default:
 		err = MSG_ERR_UNKNOWN_TYPE;
