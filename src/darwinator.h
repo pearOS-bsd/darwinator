@@ -90,6 +90,7 @@ struct darwin_auxargs {
 #define	DARWIN_CLASS_DIAG	4
 
 int	darwin_oflags(int);				/* Darwin open flags -> FreeBSD's */
+int	darwin_kopen(struct thread *, int, const char *, int, int);	/* openat with Darwin flags, O_SYMLINK included */
 int	darwin_errno(int);				/* FreeBSD errno -> Darwin errno */
 /* the handler of the signals of faults when the process has Mach exception handlers (mach_ipc.c: darwin_exc_catch, darwin_exc_raise) */
 #define	DARWIN_EXC_CATCHER	((sig_t)(uintptr_t)0xda55e1c0)

@@ -18,6 +18,7 @@
 #define	DARWIN_O_EXCL		0x0800
 #define	DARWIN_O_NOCTTY		0x20000
 #define	DARWIN_O_DIRECTORY	0x100000
+#define	DARWIN_O_SYMLINK	0x200000	/* open the link itself */
 #define	DARWIN_O_DSYNC		0x400000
 #define	DARWIN_O_CLOEXEC	0x1000000
 

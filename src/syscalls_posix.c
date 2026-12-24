@@ -63,8 +63,7 @@ dat(int64_t d)
 static int
 darwin_openat(struct thread *td, struct darwin_args *uap)
 {
-	return (kern_openat(td, dfd(uap->a[0]), (const char *)uap->a[1], UIO_USERSPACE, darwin_oflags((int)uap->a[2]),
-	    (int)uap->a[3]));
+	return (darwin_kopen(td, dfd(uap->a[0]), (const char *)uap->a[1], (int)uap->a[2], (int)uap->a[3]));
 }
 
 static int

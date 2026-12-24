@@ -239,6 +239,15 @@ if sh tests/build-c.sh $T/fsevents-api "" tests/c/fsevents-api.c; then
 else echo "FAIL building fsevents-api"; fail=1; fi
 umount /private/tmp/fsvol 2>/dev/null; [ -n "$fsmd" ] && mdconfig -d -u $fsmd
 
+# O_SYMLINK opens the link itself (NSFileCoordinator's arbiter walks paths this way)
+if sh tests/build-c.sh $T/opensymlink "" tests/c/opensymlink.c; then
+	mkdir -p /private/tmp/osl && echo "012345678" > /private/tmp/osl/file && ln -sfn file /private/tmp/osl/lnk
+	$T/opensymlink > $T/opensymlink.out 2>&1; st=$?
+	grep -v '^ok ' $T/opensymlink.out | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   opensymlink" || { echo "FAIL opensymlink: $st failure(s)"; fail=1; }
+	rm -rf /private/tmp/osl
+else echo "FAIL building opensymlink"; fail=1; fi
+
 # the dataless-file resolver upcall (src/nspace.c): needs nobody else to be the resolver (no filecoordinationd running)
 if sh tests/build-c.sh $T/nspace "" tests/c/nspace.c; then
 	mkdir -p /private/tmp/nsp/dir /private/tmp/nsp/other && echo "0123456789abcdef" > /private/tmp/nsp/f && : > /private/tmp/nsp/dir/child
