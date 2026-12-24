@@ -325,6 +325,16 @@ int cmain(void)
 	  r = S(199, sfd, 0, 3, 0, 0, 0); check("lseek SEEK_HOLE (3) finds the end", r == 10, r);
 	  S(SYS_close, sfd, 0, 0, 0, 0, 0); S(10, "/tmp/darwinator-seek", 0, 0, 0, 0, 0); }
 
+	/* access control lists: a kauth_filesec set by chmod_extended comes back from stat64_extended; (void *)1 removes it */
+	{ static unsigned char fs[68], got[128], st[144]; unsigned m = 0x012cc16d, n = 1; unsigned long sz = sizeof got; long afd = S(SYS_open, "/tmp/darwinator-acl", 0x602, 0644, 0, 0, 0); int k;
+	  S(SYS_close, afd, 0, 0, 0, 0, 0);
+	  memcpy(fs, &m, 4); memcpy(fs + 36, &n, 4); for (k = 44; k < 68; k++) fs[k] = (unsigned char)k;
+	  r = S(282, "/tmp/darwinator-acl", -101, -101, -1, fs, 0); check("chmod_extended with an access control list", r == 0, r);
+	  r = S(341, "/tmp/darwinator-acl", st, got, &sz, 0, 0); check("stat64_extended gives it back", r == 0 && sz == 68 && got[36] == 1 && got[67] == 67, sz);
+	  r = S(282, "/tmp/darwinator-acl", -101, -101, -1, 1, 0); sz = sizeof got; S(341, "/tmp/darwinator-acl", st, got, &sz, 0, 0); check("  _FILESEC_REMOVE_ACL removes it", r == 0 && sz == 0, sz);
+	  m = 1; memcpy(fs, &m, 4); r = S(282, "/tmp/darwinator-acl", -101, -101, -1, fs, 0); check("  a wrong magic is EINVAL", r == -22, r);
+	  S(10, "/tmp/darwinator-acl", 0, 0, 0, 0, 0); }
+
 	check("setprivexec ok, mount EPERM", S(152, 0, 0, 0, 0, 0, 0) == 0 && S(167, 0, 0, 0, 0, 0, 0) == -1, 0);	/* reboot (55) is tried in reboot.c: as root it restarts the machine */
 
 	/* signals' mask, limits, ids */

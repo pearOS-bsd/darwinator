@@ -42,6 +42,7 @@
 #include "darwinator.h"
 #include "net_xnu.h"
 #include "darwin_abi.h"
+#include "darwinator_acl.h"
 
 /* ---- stat, lstat, fstat: the 120 byte structure of the 32 bit inodes ---- */
 
@@ -124,21 +125,13 @@ darwin_fstatat(struct thread *td, struct darwin_args *uap)		/* (fd, path, ub, fl
 	return (error != 0 ? error : stat32_out(&sb, (void *)uap->a[2]));
 }
 
-/* the *_extended forms: (path, ub, xsecurity, *xsecurity_size): no ACL, the size comes back 0 */
-static int
-xsec_size_zero(void *p)
-{
-	size_t z = 0;
-
-	return (p != NULL ? copyout(&z, p, sizeof(z)) : 0);
-}
-
+/* the *_extended stat forms: (path or fd, ub, xsecurity, *xsecurity_size); the access control list is acl.c's */
 static int
 darwin_stat_extended(struct thread *td, struct darwin_args *uap)
 {
 	int error = darwin_stat(td, uap);
 
-	return (error != 0 ? error : xsec_size_zero((void *)uap->a[3]));
+	return (error != 0 ? error : darwin_acl_get(td, (const char *)uap->a[0], -1, true, (void *)uap->a[2], (size_t *)uap->a[3]));
 }
 
 static int
@@ -146,7 +139,7 @@ darwin_lstat_extended(struct thread *td, struct darwin_args *uap)
 {
 	int error = darwin_lstat(td, uap);
 
-	return (error != 0 ? error : xsec_size_zero((void *)uap->a[3]));
+	return (error != 0 ? error : darwin_acl_get(td, (const char *)uap->a[0], -1, false, (void *)uap->a[2], (size_t *)uap->a[3]));
 }
 
 static int
@@ -154,7 +147,7 @@ darwin_fstat_extended(struct thread *td, struct darwin_args *uap)
 {
 	int error = darwin_fstat(td, uap);
 
-	return (error != 0 ? error : xsec_size_zero((void *)uap->a[3]));
+	return (error != 0 ? error : darwin_acl_get(td, NULL, (int)uap->a[0], true, (void *)uap->a[2], (size_t *)uap->a[3]));
 }
 
 static int
@@ -171,18 +164,26 @@ darwin_stat64_extended_common(struct thread *td, struct darwin_args *uap, int ki
 		error = kern_fstat(td, (int)uap->a[0], &sb);
 	if (error == 0)
 		error = darwin_stat_out(td, &sb, (void *)uap->a[1]);
-	return (error != 0 ? error : xsec_size_zero((void *)uap->a[3]));
+	if (error != 0)
+		return (error);
+	return (darwin_acl_get(td, kind == 2 ? NULL : (const char *)uap->a[0], kind == 2 ? (int)uap->a[0] : -1, kind != 1,
+	    (void *)uap->a[2], (size_t *)uap->a[3]));
 }
 static int darwin_stat64_extended(struct thread *td, struct darwin_args *uap) { return (darwin_stat64_extended_common(td, uap, 0)); }
 static int darwin_lstat64_extended(struct thread *td, struct darwin_args *uap) { return (darwin_stat64_extended_common(td, uap, 1)); }
 static int darwin_fstat64_extended(struct thread *td, struct darwin_args *uap) { return (darwin_stat64_extended_common(td, uap, 2)); }
 
 /* open_extended(path, flags, uid, gid, mode, xsecurity), umask_extended(newmask, xsecurity), chmod_extended(path, uid, gid, mode, xsec), fchmod_extended(fd, uid, gid, mode, xsec),
- * mkfifo_extended(path, uid, gid, mode, xsec), mkdir_extended(path, uid, gid, mode, xsec): the mode goes on, the owner and the ACL do not */
+ * mkfifo_extended(path, uid, gid, mode, xsec), mkdir_extended(path, uid, gid, mode, xsec): the mode and the access control list go on, the owner does not */
 static int
 darwin_open_extended(struct thread *td, struct darwin_args *uap)
 {
-	return (kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[4]));
+	int error = kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[4]);
+
+	/* the list is for a file that the call creates; the open stands even when it cannot be kept */
+	if (error == 0 && (uap->a[1] & 0x200 /* Darwin O_CREAT */) != 0 && uap->a[5] > 1)
+		(void)darwin_acl_set(td, NULL, (int)td->td_retval[0], true, (const void *)uap->a[5]);
+	return (error);
 }
 
 static int
@@ -197,28 +198,34 @@ static int
 darwin_chmod_extended(struct thread *td, struct darwin_args *uap)
 {
 	struct chmod_args ca = { .path = (char *)uap->a[0], .mode = (int)uap->a[3] };
+	int error = (int)uap->a[3] == -1 ? 0 : sys_chmod(td, &ca);
 
-	return ((int)uap->a[3] == -1 ? 0 : sys_chmod(td, &ca));
+	return (error != 0 ? error : darwin_acl_set(td, (const char *)uap->a[0], -1, true, (const void *)uap->a[4]));
 }
 
 static int
 darwin_fchmod_extended(struct thread *td, struct darwin_args *uap)
 {
 	struct fchmod_args fa = { .fd = (int)uap->a[0], .mode = (int)uap->a[3] };
+	int error = (int)uap->a[3] == -1 ? 0 : sys_fchmod(td, &fa);
 
-	return ((int)uap->a[3] == -1 ? 0 : sys_fchmod(td, &fa));
+	return (error != 0 ? error : darwin_acl_set(td, NULL, (int)uap->a[0], true, (const void *)uap->a[4]));
 }
 
 static int
 darwin_mkfifo_extended(struct thread *td, struct darwin_args *uap)
 {
-	return (kern_mkfifoat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, (int)uap->a[3]));
+	int error = kern_mkfifoat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, (int)uap->a[3]);
+
+	return (error != 0 ? error : darwin_acl_set(td, (const char *)uap->a[0], -1, false, (const void *)uap->a[4]));
 }
 
 static int
 darwin_mkdir_extended(struct thread *td, struct darwin_args *uap)
 {
-	return (kern_mkdirat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, (int)uap->a[3]));
+	int error = kern_mkdirat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, (int)uap->a[3]);
+
+	return (error != 0 ? error : darwin_acl_set(td, (const char *)uap->a[0], -1, false, (const void *)uap->a[4]));
 }
 
 static int
