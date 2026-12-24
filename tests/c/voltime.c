@@ -24,6 +24,15 @@ int run(void)
 		    dsys(242, (i64)"/private/tmp/vtvol", 0x40046813, (i64)&written, 0, 0, 0) == 0 && written > 0 && written <= mounted && mounted - written < 120,
 		    "both times of a volume mounted again");
 	}
+	/* a nullfs mount of "/" (as pearOS mounts its data volume) answers as the root does */
+	if (dsys(SYS_open, (i64)"/private/tmp/vtnull/etc/fstab", 0, 0, 0, 0, 0) >= 0) {
+		unsigned m2 = 0, w2 = 0;
+		mounted = written = 0;
+		dsys(242, (i64)"/", 0x40046812, (i64)&mounted, 0, 0, 0);
+		dsys(242, (i64)"/", 0x40046813, (i64)&written, 0, 0, 0);
+		check(dsys(242, (i64)"/private/tmp/vtnull", 0x40046812, (i64)&m2, 0, 0, 0) == 0 && m2 == mounted &&
+		    dsys(242, (i64)"/private/tmp/vtnull", 0x40046813, (i64)&w2, 0, 0, 0) == 0 && w2 == written, "a nullfs mount of / answers as /");
+	}
 	return failed;
 }
 

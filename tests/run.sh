@@ -198,12 +198,13 @@ else echo "FAIL building auditsession"; fail=1; fi
 # fsctl: when a volume was mounted and last written before that (fseventsd checks its history with them)
 mkdir -p /private/tmp/vtvol
 vtmd="$(mdconfig -s 16m)" && newfs -U /dev/$vtmd >/dev/null && mount /dev/$vtmd /private/tmp/vtvol && touch /private/tmp/vtvol/written && sleep 1 && umount /private/tmp/vtvol && mount /dev/$vtmd /private/tmp/vtvol
+mkdir -p /private/tmp/vtnull && mount -t nullfs / /private/tmp/vtnull
 if sh tests/build-c.sh $T/voltime "" tests/c/voltime.c; then
 	out="$($T/voltime 2>&1)"; st=$?
 	echo "$out" | sed 's/^/     | /'
 	[ $st -eq 0 ] && echo "ok   voltime" || { echo "FAIL voltime: $st failure(s)"; fail=1; }
 else echo "FAIL building voltime"; fail=1; fi
-umount /private/tmp/vtvol 2>/dev/null; [ -n "$vtmd" ] && mdconfig -d -u $vtmd
+umount /private/tmp/vtnull 2>/dev/null; umount /private/tmp/vtvol 2>/dev/null; [ -n "$vtmd" ] && mdconfig -d -u $vtmd
 
 # /dev/fsevents: the records of the file calls are what a Mac's xnu sends for the same calls (tests/data/fsevents-mac*.txt were made on macOS 26.7.2 with tests/mac/fsevents-dump.c: the
 # freestanding build of the same source must print the same bytes), then the parts of the interface that a list of calls does not show
