@@ -1102,7 +1102,7 @@ static const struct {
 	E(225, 6, darwin_enotsup,	"searchfs"),
 	E(226, 1, darwin_enotsup,	"delete"),
 	E(227, 4, darwin_enotsup,	"copyfile"),
-	E(242, 4, darwin_enotsup,	"fsctl"),
+	E(242, 4, darwin_fsctl,	"fsctl"),
 	E(245, 4, darwin_enotsup,	"ffsctl"),
 	E(462, 4, darwin_enotsup,	"clonefileat"),
 	E(479, 4, darwin_enotsup,	"openbyid_np"),

@@ -213,6 +213,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 		darwin_syscalls_init();		/* the table; the vector is made at the first exec (darwin_runtime_init) */
 		darwin_mach_init();
 		iosurface_dev_init();
+		darwin_voltime_init();
 		error = exec_register(&macho_execsw);
 		if (error == 0) {
 			nxnu_names_init();		/* en0, en1 ... (net_xnu_names.c) */
@@ -234,6 +235,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			necp_policy_fini();
 			darwin_cpu_number_fini();
 			iosurface_dev_fini();
+			darwin_voltime_fini();
 			darwin_mach_fini();
 			darwin_dyld_syscalls_fini();
 		}

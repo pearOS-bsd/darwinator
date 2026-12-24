@@ -195,6 +195,13 @@ if sh tests/build-c.sh $T/auditsession "" tests/c/auditsession.c; then
 	[ $st -eq 0 ] && echo "ok   auditsession" || { echo "FAIL auditsession: $st failure(s)"; fail=1; }
 else echo "FAIL building auditsession"; fail=1; fi
 
+# fsctl: when a volume was mounted and last written before that (fseventsd checks its history with them)
+if sh tests/build-c.sh $T/voltime "" tests/c/voltime.c; then
+	out="$($T/voltime 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   voltime" || { echo "FAIL voltime: $st failure(s)"; fail=1; }
+else echo "FAIL building voltime"; fail=1; fi
+
 # /dev/fsevents: the records of the file calls are what a Mac's xnu sends for the same calls (tests/data/fsevents-mac*.txt were made on macOS 26.7.2 with tests/mac/fsevents-dump.c: the
 # freestanding build of the same source must print the same bytes), then the parts of the interface that a list of calls does not show
 mkdir -p /private/tmp

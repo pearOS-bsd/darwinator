@@ -137,6 +137,9 @@ int	darwin_fileport_makeport(struct thread *, struct darwin_args *);
 int	darwin_fileport_makefd(struct thread *, struct darwin_args *);
 void	darwin_misc_syscalls_init(void);		/* syscalls_misc.c */
 void	darwin_dyld_syscalls_fini(void);
+void	darwin_voltime_init(void);		/* volume_times.c: when each volume was mounted */
+void	darwin_voltime_fini(void);
+int	darwin_fsctl(struct thread *, struct darwin_args *);	/* HFSIOC_GET_MOUNT_TIME, HFSIOC_GET_LAST_MTIME */
 void	darwin_wq_dump_all(void);
 void	darwin_dyld_syscalls_init(void);		/* syscalls_dyld.c */
 void	darwin_proc_syscalls_init(void);		/* syscalls_proc.c */
