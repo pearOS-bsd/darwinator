@@ -19,11 +19,13 @@ int run(void)
 	check(dsys(357, (i64)ai, sizeof ai, 0, 0, 0, 0) == 0, "getaudit_addr");
 	check(ai[9] == 100000 + uid, "getaudit_addr: asid is 100000 + uid");
 	check(ai[0] == owner, "getaudit_addr: the owner is the user (none for root)");
+	check(ai[10] == (uid ? 0x30u : 0x1u) && ai[11] == 0, "getaudit_addr: ai_flags (graphic access and tty for a user, is-root for root)");
 	check(dsys(353, (i64)&auid, 0, 0, 0, 0, 0) == 0 && auid == owner, "getauid is the owner of the session");
 	for (i = 0; i < 12; i++) ai[i] = 0;
 	ai[9] = 101064;
 	check(dsys(351, 32, (i64)ai, sizeof ai, 0, 0, 0) == 0, "auditon(A_GETSINFO_ADDR)");
 	check(ai[0] == 1064 && ai[9] == 101064, "the owner of session 101064 is uid 1064");
+	check(ai[10] == 0x30u, "a user session has graphic access");
 	ai[9] = 100000;
 	check(dsys(351, 32, (i64)ai, sizeof ai, 0, 0, 0) == 0 && ai[0] == 0xffffffffu, "the session 100000 has no owner");
 	check(dsys(351, 32, (i64)ai, 8, 0, 0, 0) == -84, "a short buffer is EOVERFLOW");

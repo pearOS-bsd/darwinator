@@ -1140,6 +1140,15 @@ darwin_sysctlbyname(struct thread *td, struct darwin_args *uap)
 
 /* ---- the entries ---- */
 
+/* ai_flags of a session (XNU <bsm/audit_session.h>): the session of a user has the screen and a terminal (AU_SESSION_FLAG_HAS_GRAPHIC_ACCESS | HAS_TTY), so authd and
+ * securityd may show their password windows for it; root's session is the system's (AU_SESSION_FLAG_IS_ROOT).  One session per user: an ssh login of a user counts
+ * as the same session, unlike on a Mac, where it has no graphic access. */
+static uint64_t
+darwin_session_flags(int32_t asid)
+{
+	return (asid == DARWIN_ASID_BASE ? 0x1 : 0x10 | 0x20);
+}
+
 /* getaudit_addr(auditinfo_addr_t *, length) (357): the audit session of the process; LaunchServices and the window server name sessions with the id.  There is no audit session here: one id for each user (100000 + uid), no mask, no terminal. */
 static int
 darwin_getaudit_addr(struct thread *td, struct darwin_args *uap)
@@ -1151,6 +1160,7 @@ darwin_getaudit_addr(struct thread *td, struct darwin_args *uap)
 	memset(ai, 0, sizeof(ai));
 	*(uint32_t *)(ai + 36) = DARWIN_ASID_BASE + td->td_ucred->cr_ruid;		/* ai_asid */
 	*(uint32_t *)(ai + 0) = darwin_auid_of_asid(*(int32_t *)(ai + 36));		/* ai_auid: the user of the session, AU_DEFAUDITID for root's */
+	*(uint64_t *)(ai + 40) = darwin_session_flags(*(int32_t *)(ai + 36));		/* ai_flags */
 	td->td_retval[0] = 0;
 	return (copyout(ai, (void *)uap->a[0], sizeof(ai)));
 }
@@ -1175,6 +1185,7 @@ darwin_auditon(struct thread *td __unused, struct darwin_args *uap)
 	if (error != 0)
 		return (error);
 	*(uint32_t *)(ai + 0) = darwin_auid_of_asid(*(int32_t *)(ai + 36));
+	*(uint64_t *)(ai + 40) = darwin_session_flags(*(int32_t *)(ai + 36));
 	td->td_retval[0] = 0;
 	return (copyout(ai, (void *)uap->a[1], sizeof(ai)));
 }
