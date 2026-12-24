@@ -93,6 +93,23 @@ static i64 policy(int s, const unsigned char *result, int rlen, const unsigned c
 	return r != 0 ? r : (i64)id;
 }
 
+/* a policy whose condition is this process (XNU refuses address conditions for the socket-only results) */
+static i64 policy_pid(int s, const unsigned char *result, int rlen)
+{
+	unsigned char p[128], cond[6];
+	unsigned order = 10, id = 0, pid = (unsigned)dsys(SYS_getpid, 0, 0, 0, 0, 0, 0);
+	int n;
+	i64 r;
+
+	cond[0] = 6; cond[1] = 0;
+	mcpy(cond + 2, &pid, 4);
+	n = tlv(p, 0, 2, &order, 4);
+	n = tlv(p, n, 4, result, rlen);
+	n = tlv(p, n, 3, cond, sizeof(cond));
+	r = action(s, 1, p, n, &id, 4);
+	return r != 0 ? r : (i64)id;
+}
+
 /* necp_match_policy for a remote address: the aggregate result */
 static int match(const unsigned char *remote, unsigned *agg)
 {
@@ -170,7 +187,8 @@ void cmain(void)
 		check("POLICY_DELETE + APPLY_ALL", action(s, 3, &pid, 4, 0, 0) == 0 && action(s, 4, 0, 0, 0, 0) == 0);
 		check("deleted: GET answers ENOENT, connect works", action(s, 2, &pid, 4, buf, sizeof(buf)) == -2 && udp_connect(peer) == 0);
 	}
-	id = policy(s, scoped, sizeof(scoped), peer);
+	check("an address condition with SOCKET_SCOPED is EINVAL", policy(s, scoped, sizeof(scoped), peer) == -22);
+	id = policy_pid(s, scoped, sizeof(scoped));
 	check("a SOCKET_SCOPED policy matches with the interface", id > 0 && action(s, 4, 0, 0, 0, 0) == 0 && match(peer, agg) == 0 && agg[0] == 12 && agg[1] == (unsigned)idx);
 	dsys(SYS_close, s, 0, 0, 0, 0, 0);
 	check("closing the session removes its policies", match(peer, agg) == 0 && agg[0] != 12);

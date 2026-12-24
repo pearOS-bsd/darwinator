@@ -84,7 +84,8 @@ else echo "FAIL building netscope"; fail=1; fi
 # NECP policy sessions, network agents, COPY_INTERFACE: src/syscalls_necp_policy.c, src/net_xnu_agent.c
 if sh tests/build-c.sh $T/necp "" tests/c/necp.c; then
 	ifconfig epair9 create && ifconfig epair9a inet 10.99.0.1/24 up && ifconfig epair9b up
-	sleep 1
+	ifconfig epair9a inet6 -ifdisabled auto_linklocal up
+	sleep 3
 	out="$($T/necp 2>&1)"; st=$?
 	ifconfig epair9a destroy
 	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
