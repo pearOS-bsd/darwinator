@@ -71,6 +71,16 @@ if sh tests/build-c.sh $T/netxnu "" tests/c/netxnu.c; then
 	[ $st -eq 0 ] && echo "ok   netxnu (XNU's network interface)" || { echo "FAIL netxnu: $st failure(s)"; fail=1; }
 else echo "FAIL building netxnu"; fail=1; fi
 
+# interface-scoped routes (RTF_IFSCOPE, IP_BOUND_IF) and the path state of NECP: src/net_xnu_scope.c, src/syscalls_necp.c
+if sh tests/build-c.sh $T/netscope "" tests/c/netscope.c; then
+	ifconfig epair9 create && ifconfig epair9a inet 10.99.0.1/24 up && ifconfig epair9b up
+	out="$($T/netscope 2>&1)"; st=$?
+	ifconfig epair9a destroy
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+	[ $st -eq 0 ] && echo "ok   netscope (scoped routes, NECP path state)" || { echo "FAIL netscope: $st failure(s)"; fail=1; }
+else echo "FAIL building netscope"; fail=1; fi
+
 # the mounts a Darwin program sees: a user's tmpfs is a volume, the live image's overlays are not (tests/c/mounts.c)
 if sh tests/build-c.sh $T/mounts "" tests/c/mounts.c; then
 	mkdir -p /mnt/dwm/vis /mnt/dwm/hid /mnt/dwm/src && mount -t tmpfs tmpfs /mnt/dwm/vis && mount -t nullfs /mnt/dwm/src /mnt/dwm/hid

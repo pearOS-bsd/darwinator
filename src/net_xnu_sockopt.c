@@ -36,7 +36,6 @@ nxnu_ip6_name(int name, int *out)
 	case 61:	*out = IPV6_RECVPKTINFO; return (M_MAP);	/* XNU RECVPKTINFO 61 */
 	case 35:	*out = IPV6_RECVTCLASS; return (M_MAP);		/* XNU RECVTCLASS 35 */
 	case 36:	*out = IPV6_TCLASS; return (M_MAP);		/* XNU TCLASS 36 */
-	case 125:	return (M_IGNORE);				/* IPV6_BOUND_IF */
 	case 28: case 29: case 30:				/* IPSEC_POLICY, FAITH, FW_* */
 		return (M_IGNORE);
 	default:
@@ -64,7 +63,7 @@ static int
 nxnu_ip_name(int name, int *out)
 {
 	switch (name) {
-	case 25: case 26: case 23:		/* IP_BOUND_IF, IP_PKTINFO, IP_STRIPHDR */
+	case 26: case 23:			/* IP_PKTINFO, IP_STRIPHDR */
 		return (M_IGNORE);
 	default:
 		if (name >= 0x80 && name != 0)			/* IP_NO_IFT_CELLULAR, IP_OUT_IF ... */
@@ -105,6 +104,24 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 	if (level == SOL_SOCKET && nxnu_is_kev(td, (int)uap->a[0])) {	/* a kernel event socket: its buffer sizes and the like are accepted, read as 0 */
 		how = M_IGNORE;
 		goto ignore;
+	}
+	if ((level == 0 && name == 25) || (level == IPPROTO_IPV6 && name == 125)) {	/* IP_BOUND_IF, IPV6_BOUND_IF: the interface's scope (net_xnu_scope.c) */
+		u_int ix = 0;
+		socklen_t len;
+
+		if (set) {
+			if ((socklen_t)uap->a[4] != sizeof(ix))
+				*res = EINVAL;
+			else if ((*res = copyin((void *)uap->a[3], &ix, sizeof(ix))) == 0)
+				*res = nxnu_scope_bind(td, (int)uap->a[0], ix);
+			return (0);
+		}
+		if ((*res = copyin((void *)uap->a[4], &len, sizeof(len))) == 0 && (*res = nxnu_scope_bound(td, (int)uap->a[0], &ix)) == 0) {
+			len = MIN(len, sizeof(ix));
+			if ((*res = copyout(&ix, (void *)uap->a[3], len)) == 0)
+				*res = copyout(&len, (void *)uap->a[4], sizeof(len));
+		}
+		return (0);
 	}
 	switch (level) {
 	case 0:			/* IPPROTO_IP */

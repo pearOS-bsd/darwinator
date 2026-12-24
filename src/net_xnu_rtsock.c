@@ -143,7 +143,10 @@ nxnu_rt_write(struct file *fp, struct uio *uio, struct ucred *cred, int flags, s
 		return (EMSGSIZE);
 	in = malloc(len, M_NXNU_RT, M_WAITOK);
 	out = malloc(RT_BUFMAX, M_NXNU_RT, M_WAITOK);
-	if ((error = uiomove(in, len, uio)) == 0 && (error = nxnu_rt_msg_in(in, len, out, RT_BUFMAX, &olen)) == 0) {
+	if ((error = uiomove(in, len, uio)) == 0 && (error = nxnu_rt_msg_in(in, len, out, RT_BUFMAX, &olen)) == 0 &&
+	    (((const struct nxnu_rt_msghdr *)in)->rtm_flags & NXNU_RTF_IFSCOPE) != 0 && ((const struct nxnu_rt_msghdr *)in)->rtm_index != 0) {
+		error = nxnu_scope_rt_write(fp->f_data, out, olen, td);		/* a scoped route: its own table (net_xnu_scope.c) */
+	} else if (error == 0) {
 		iov.iov_base = out;
 		iov.iov_len = olen;
 		kuio.uio_iov = &iov;
@@ -216,6 +219,13 @@ nxnu_rt_read(struct file *fp, struct uio *uio, struct ucred *cred, int flags, st
 	return (error);
 }
 
+static int
+nxnu_rt_close(struct file *fp, struct thread *td)
+{
+	nxnu_scope_unlisten(fp->f_data);
+	return (socketops.fo_close(fp, td));
+}
+
 /* the descriptor fd was made by socket(PF_ROUTE, ...): give it the read and write of XNU's messages */
 void
 nxnu_rt_attach(struct thread *td, int fd)
@@ -227,11 +237,14 @@ nxnu_rt_attach(struct thread *td, int fd)
 		nxnu_rtops = socketops;
 		nxnu_rtops.fo_read = nxnu_rt_read;
 		nxnu_rtops.fo_write = nxnu_rt_write;
+		nxnu_rtops.fo_close = nxnu_rt_close;
 		nxnu_rtops_init = true;
 	}
 	if (fget(td, fd, cap_rights_init_one(&rights, CAP_READ), &fp) != 0)
 		return;
-	if (fp->f_type == DTYPE_SOCKET)
+	if (fp->f_type == DTYPE_SOCKET) {
+		nxnu_scope_listen(fp->f_data);
 		fp->f_ops = &nxnu_rtops;
+	}
 	fdrop(fp, td);
 }

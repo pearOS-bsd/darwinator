@@ -260,9 +260,9 @@ nxnu_buf_room(struct nxnu_buf *b, size_t more)
 /* ---- one FreeBSD routing sysctl, in kernel memory ---- */
 
 static int
-nxnu_bsd_rtsysctl(struct thread *td, int fam, int op, int arg, char **bufp, size_t *lenp)
+nxnu_rtsysctl_n(struct thread *td, int fam, int op, int arg, int fib, u_int miblen, char **bufp, size_t *lenp)
 {
-	int mib[6] = { CTL_NET, PF_ROUTE, 0, fam, op, arg };
+	int mib[7] = { CTL_NET, PF_ROUTE, 0, fam, op, arg, fib };
 	size_t need = 0, have = 0, ret = 0;
 	char *buf = NULL;
 	int error, tries;
@@ -271,7 +271,7 @@ nxnu_bsd_rtsysctl(struct thread *td, int fam, int op, int arg, char **bufp, size
 		ret = 0;
 		{
 			CURVNET_SET(TD_TO_VNET(td));	/* kernel_sysctl (unlike userland_sysctl) does not set the vnet: V_ifnet of the walk would be a NULL dereference */
-			error = kernel_sysctl(td, mib, 6, NULL, NULL, NULL, 0, &ret, 0);
+			error = kernel_sysctl(td, mib, miblen, NULL, NULL, NULL, 0, &ret, 0);
 			CURVNET_RESTORE();
 		}
 		if (error != 0)
@@ -282,7 +282,7 @@ nxnu_bsd_rtsysctl(struct thread *td, int fam, int op, int arg, char **bufp, size
 		ret = 0;
 		{
 			CURVNET_SET(TD_TO_VNET(td));
-			error = kernel_sysctl(td, mib, 6, buf, &have, NULL, 0, &ret, 0);
+			error = kernel_sysctl(td, mib, miblen, buf, &have, NULL, 0, &ret, 0);
 			CURVNET_RESTORE();
 		}
 		if (error == 0) {
@@ -295,6 +295,30 @@ nxnu_bsd_rtsysctl(struct thread *td, int fam, int op, int arg, char **bufp, size
 			return (error);
 	}
 	return (ENOMEM);
+}
+
+static int
+nxnu_bsd_rtsysctl(struct thread *td, int fam, int op, int arg, char **bufp, size_t *lenp)
+{
+	return (nxnu_rtsysctl_n(td, fam, op, arg, 0, 6, bufp, lenp));
+}
+
+int
+nxnu_bsd_rtdump_fib(struct thread *td, int fam, int fib, char **bufp, size_t *lenp)
+{
+	return (nxnu_rtsysctl_n(td, fam, NET_RT_DUMP, 0, fib, 7, bufp, lenp));
+}
+
+void *
+nxnu_alloc_rtbuf(size_t len)
+{
+	return (malloc(len, M_NXNU, M_WAITOK));
+}
+
+void
+nxnu_free_rtbuf(void *p)
+{
+	free(p, M_NXNU);
 }
 
 /* the first address of a family on an interface (for rtm_addrs' RTAX_IFA of a route) */
@@ -554,7 +578,7 @@ nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, int ms
 		h.rtm_version = RTM_VERSION;
 		h.rtm_type = msgtype != 0 ? rtm->rtm_type : two ? NXNU_RTM_GET2 : RTM_GET;
 		h.rtm_index = rtm->rtm_index;
-		h.rtm_flags = nxnu_route_flags(rtm->rtm_flags, is_default);
+		h.rtm_flags = nxnu_route_flags(rtm->rtm_flags, is_default) | (rtm->rtm_flags & NXNU_RTF_IFSCOPE);	/* the bit is free in FreeBSD: net_xnu_scope.c marks with it */
 		h.rtm_addrs = newaddrs;
 		h.rtm_pid = rtm->rtm_pid;
 		h.rtm_seq = rtm->rtm_seq;
@@ -660,6 +684,10 @@ nxnu_route_sysctl(struct thread *td, int *mib, void *old, void *uoldlenp)
 		    op == NXNU_NET_RT_FLAGS || op == NXNU_NET_RT_FLAGS_PRIV ? nxnu_flags_to_bsd(arg) : arg, &a, &alen);
 		if (error != 0)
 			return (error);
+		if ((op == NXNU_NET_RT_DUMP || op == NXNU_NET_RT_DUMP2) && (error = nxnu_scope_dump(td, fam, &a, &alen)) != 0) {
+			free(a, M_NXNU);
+			return (error);
+		}
 		cap = alen * 2 + 4096;
 		out.p = malloc(cap, M_NXNU, M_WAITOK);
 		out.len = 0;
