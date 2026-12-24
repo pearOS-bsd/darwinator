@@ -309,10 +309,11 @@ static const struct {
 	/* system management: not for this user */
 	E(51,  1, darwin_m_eperm,		"acct"),
 	E(85,  1, darwin_m_eperm,		"swapon"),
-	E(159, 2, darwin_m_eperm,		"unmount"),
+	E(159, 2, darwin_unmount,		"unmount"),
 	E(164, 2, darwin_m_eperm,		"funmount"),
 	E(165, 4, darwin_m_eperm,		"quotactl"),
-	E(167, 4, darwin_m_eperm,		"mount"),
+	E(167, 4, darwin_mount,		"mount"),
+	E(453, 1, darwin_memorystatus_get_level, "memorystatus_get_level"),
 	E(526, 4, darwin_m_eperm,		"fmount"),
 	E(537, 2, darwin_m_eperm,		"pivot_root"),
 	E(439, 3, darwin_m_eperm,		"kas_info"),

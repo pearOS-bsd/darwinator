@@ -914,6 +914,8 @@ static const struct darwin_sysctl {
 #else
 	{ "hw.optional.arm64",	-1, -1,	K_INT, NULL, 11 },
 #endif
+	{ "kern.memorystatus_level",	-1, -1,	K_INT, NULL, 15 },
+	{ "kern.memorystatus_vm_pressure_level", -1, -1, K_INT, NULL, 16 },
 	{ "hw.logicalcpu",	-1, -1,	K_INT, NULL, 2 },
 	{ "hw.physicalcpu",	-1, -1,	K_INT, NULL, 2 },
 };
@@ -960,6 +962,8 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 		case 12: v.i = 1234; break;
 		case 13: v.i = 32768; break;
 		case 14: v.i = 262144; break;
+		case 15: v.i = darwin_memorystatus_level(); break;
+		case 16: v.i = darwin_memorystatus_pressure(); break;
 		default: v.i = (int)MIN((uint64_t)ptoa((uint64_t)physmem), (uint64_t)INT_MAX); break;
 		}
 		data = (const char *)&v;

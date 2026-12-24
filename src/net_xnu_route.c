@@ -32,6 +32,10 @@
 #include <net/route.h>
 #include <net/vnet.h>
 #include <netinet/in.h>
+#include <netinet/ip.h>
+#include <netinet/ip_var.h>
+#include <netinet/udp.h>
+#include <netinet/udp_var.h>
 #include <netinet/in_var.h>
 #include <netinet6/in6_var.h>
 #include <net/if_mib.h>
@@ -944,11 +948,11 @@ nxnu_sysctl_name2oid(struct thread *td, const char *name, int *oid, u_int *oidle
 
 	if (strncmp(name, "net.route.0.", 12) == 0)
 		return (nxnu_route_name(name, oid, oidlen));
-	/* does FreeBSD have it? */
+	/* does FreeBSD have it?  net.inet.udp.pcbcount is made below (netstat prints a count of its own when the name is missing) */
 	CURVNET_SET(TD_TO_VNET(td));
 	error = kernel_sysctl(td, (int[]){ 0, 3 }, 2, boid, &blen, __DECONST(char *, name), strlen(name), &ret, 0);
 	CURVNET_RESTORE();
-	if (error != 0)
+	if (error != 0 && strcmp(name, "net.inet.udp.pcbcount") != 0)
 		return (ENOENT);
 	mtx_lock(&nxnu_names_mtx);
 	for (i = 0; i < nxnu_nnames; i++)
@@ -978,6 +982,53 @@ nxnu_sysctl_name2oid(struct thread *td, const char *name, int *oid, u_int *oidle
 	return (0);
 }
 
+/*
+ * net.inet.udp.stats (netstat -s -p udp): XNU's struct udpstat (bsd/netinet/udp_var.h) has 32-bit counters and more of them than FreeBSD's.  The counters of
+ * the software checksums and of the suppressed port-unreachable messages are not kept here: zero.
+ */
+struct nxnu_udpstat {
+	uint32_t	ipackets, hdrops, badsum, badlen, noport, noportbcast, fullsock, pcbcachemiss, pcbhashmiss;
+	uint32_t	opackets, fastout, nosum, noportmcast, filtermcast;
+	uint32_t	swcsum[8];
+	uint64_t	unreach_dup_suppressed, unreach_not_suppressed;
+};
+
+static int
+nxnu_udpstats(struct thread *td, void *old, void *uoldlenp)
+{
+	struct udpstat b;
+	struct nxnu_udpstat d;
+	size_t len = sizeof(b), ret = 0;
+	int error;
+
+	CURVNET_SET(TD_TO_VNET(td));
+	error = kernel_sysctlbyname(td, __DECONST(char *, "net.inet.udp.stats"), &b, &len, NULL, 0, &ret, 0);
+	CURVNET_RESTORE();
+	if (error != 0)
+		return (error);
+	bzero(&d, sizeof(d));
+#define	C(n)	d.n = (uint32_t)b.udps_##n
+	C(ipackets); C(hdrops); C(badsum); C(badlen); C(noport); C(noportbcast); C(fullsock);
+	C(opackets); C(fastout); C(nosum); C(noportmcast); C(filtermcast);
+#undef C
+	d.pcbcachemiss = (uint32_t)b.udpps_pcbcachemiss;
+	d.pcbhashmiss = (uint32_t)b.udpps_pcbhashmiss;
+	return (nxnu_copyout_sysctl(old, uoldlenp, (const char *)&d, sizeof(d)));
+}
+
+/* net.inet.udp.pcbcount: the count in the header of FreeBSD's list of UDP sockets (struct xinpgen: length, count) */
+static int
+nxnu_udp_pcbcount(struct thread *td, void *old, void *uoldlenp)
+{
+	uint32_t head[8] = { 0 };
+	size_t len = sizeof(head), ret = 0;
+
+	CURVNET_SET(TD_TO_VNET(td));
+	(void)kernel_sysctlbyname(td, __DECONST(char *, "net.inet.udp.pcblist"), head, &len, NULL, 0, &ret, 0);	/* ENOMEM: only the header is wanted */
+	CURVNET_RESTORE();
+	return (nxnu_copyout_sysctl(old, uoldlenp, (const char *)&head[1], sizeof(head[1])));
+}
+
 /* sysctlbyname("net.*"): *handled says whether the name was ours */
 int
 nxnu_sysctlbyname(struct thread *td, const char *name, void *old, void *uoldlenp, void *new, size_t newlen, bool *handled)
@@ -989,6 +1040,8 @@ nxnu_sysctlbyname(struct thread *td, const char *name, void *old, void *uoldlenp
 	if (strncmp(name, "net.", 4) != 0)
 		return (ENOENT);
 	*handled = true;
+	if (strcmp(name, "net.inet.udp.stats") == 0 && new == NULL)
+		return (nxnu_udpstats(td, old, uoldlenp));
 	if (strncmp(name, "net.route.0.", 12) == 0) {
 		int mib[6];
 
@@ -1023,7 +1076,13 @@ nxnu_net_sysctl(struct thread *td, int *mib, u_int namelen, void *old, void *uol
 		mtx_unlock(&nxnu_names_mtx);
 		if (name == NULL)
 			return (ENOMEM);
-		error = nxnu_bsd_sysctl(td, NULL, 0, name, old, uoldlenp, new, newlen);
+		/* the sysctlbyname of libc asks for the number of the name first: the converted names arrive here too */
+		if (strcmp(name, "net.inet.udp.stats") == 0 && new == NULL)
+			error = nxnu_udpstats(td, old, uoldlenp);
+		else if (strcmp(name, "net.inet.udp.pcbcount") == 0 && new == NULL)
+			error = nxnu_udp_pcbcount(td, old, uoldlenp);
+		else
+			error = nxnu_bsd_sysctl(td, NULL, 0, name, old, uoldlenp, new, newlen);
 		free(name, M_NXNU);
 		return (error);
 	}

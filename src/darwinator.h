@@ -68,6 +68,12 @@ int darwin_wq_kevent(struct thread *td, int64_t kqid, uint64_t in, int nin, uint
 void darwin_wq_note(struct thread *td);
 uint32_t darwin_thread_kport(struct thread *td);
 int darwin_work_interval_ctl(struct thread *, struct darwin_args *);
+/* syscalls_admin.c */
+int	darwin_mount(struct thread *, struct darwin_args *);
+int	darwin_unmount(struct thread *, struct darwin_args *);
+int	darwin_memorystatus_get_level(struct thread *, struct darwin_args *);
+int	darwin_memorystatus_level(void);
+int	darwin_memorystatus_pressure(void);
 void darwin_wq_request(struct thread *td, int64_t id, uint64_t udata, uint32_t qos, bool add, uint64_t eaddr, uint64_t emask, uint64_t evalue);
 void darwin_pth_exit(struct proc *p);
 struct thread;
