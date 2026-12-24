@@ -101,6 +101,10 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 {
 	int level = (int)uap->a[1], name = (int)uap->a[2], mapped = name, how = M_MAP;
 
+	if (nxnu_is_agent(td, (int)uap->a[0])) {		/* the network agent control socket */
+		*res = nxnu_agent_sockopt(td, (int)uap->a[0], level, name, (void *)uap->a[3], (uint32_t)uap->a[4], (void *)uap->a[4], set);
+		return (0);
+	}
 	if (level == SOL_SOCKET && nxnu_is_kev(td, (int)uap->a[0])) {	/* a kernel event socket: its buffer sizes and the like are accepted, read as 0 */
 		how = M_IGNORE;
 		goto ignore;

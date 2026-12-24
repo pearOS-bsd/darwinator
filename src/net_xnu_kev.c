@@ -116,7 +116,7 @@ static eventhandler_tag nxnu_kev_tags[6];
 static struct fileops nxnu_kev_fileops;
 
 /* post one event to every socket whose filter matches */
-static void
+void
 nxnu_kev_post(uint32_t cls, uint32_t sub, uint32_t code, const void *data, size_t datalen)
 {
 	struct nxnu_kev_sock *s;
@@ -511,6 +511,8 @@ nxnu_socket_system(struct thread *td, int type, int proto)
 	struct file *fp;
 	int error, fd;
 
+	if (proto == 2 && type == SOCK_DGRAM)		/* SYSPROTO_CONTROL: the network agent control only (net_xnu_agent.c) */
+		return (nxnu_agent_socket(td));
 	if (proto != 1)
 		return (EPROTONOSUPPORT);
 	if (type != SOCK_RAW)

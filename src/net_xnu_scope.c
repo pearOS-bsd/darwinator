@@ -648,6 +648,26 @@ done:
 
 /* ---- the dump: the scoped routes of every table behind the unscoped ones ---- */
 
+/* a connected route whose subnet the unscoped table gives to another interface: XNU lists it scoped ("UCSI") */
+static bool
+scope_second_interface(struct thread *td, const struct rt_msghdr *rtm, u_int ifindex)
+{
+	const struct sockaddr *dst = (const struct sockaddr *)(rtm + 1);
+	struct epoch_tracker et;
+	struct nhop_object *nh;
+	bool r;
+
+	if ((rtm->rtm_addrs & RTA_DST) == 0 || (dst->sa_family == AF_INET6 && IN6_IS_ADDR_LINKLOCAL(&((const struct sockaddr_in6 *)dst)->sin6_addr)))
+		return (false);
+	CURVNET_SET(TD_TO_VNET(td));
+	NET_EPOCH_ENTER(et);
+	nh = rib_lookup(RT_DEFAULT_FIB, dst, NHR_NONE, 0);
+	r = nh != NULL && (nhop_get_rtflags(nh) & RTF_GATEWAY) == 0 && nh->nh_ifp->if_index != ifindex && (nh->nh_ifp->if_flags & IFF_LOOPBACK) == 0;
+	NET_EPOCH_EXIT(et);
+	CURVNET_RESTORE();
+	return (r);
+}
+
 int
 nxnu_scope_dump(struct thread *td, int fam, char **bufp, size_t *lenp)
 {
@@ -669,7 +689,8 @@ nxnu_scope_dump(struct thread *td, int fam, char **bufp, size_t *lenp)
 
 			if (rtm->rtm_msglen == 0 || p + rtm->rtm_msglen > plen)
 				break;
-			if ((rtm->rtm_flags & SCOPE_MIRROR) == 0 && (rtm->rtm_flags & (RTF_STATIC | RTF_GATEWAY)) != 0) {
+			if ((rtm->rtm_flags & SCOPE_MIRROR) == 0 && ((rtm->rtm_flags & (RTF_STATIC | RTF_GATEWAY)) != 0 ||
+			    scope_second_interface(td, rtm, scopes[i].ifindex))) {
 				rtm->rtm_flags |= NXNU_RTF_IFSCOPE;
 				memcpy(nb + n, rtm, rtm->rtm_msglen);
 				n += rtm->rtm_msglen;
@@ -742,6 +763,7 @@ scope_depart(void *arg __unused, struct ifnet *ifp)
 	int i;
 	u_int j;
 
+	nxnu_agent_departed(ifp->if_index);
 	sx_xlock(&scope_sx);
 	for (i = 0; i < SCOPE_MAX; i++)
 		if (scopes[i].ifindex == ifp->if_index) {

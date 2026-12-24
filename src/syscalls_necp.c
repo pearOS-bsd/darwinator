@@ -7,7 +7,8 @@
  * one, or the interface's own table of net_xnu_scope.c) with the interface constraints of the parameters (bound, required type, prohibited); the descriptor is readable while a
  * client has a result that was not read, and the results are built again when routes, addresses or links change (XNU: necp_client.c, necp_fd_poll / necp_client_copy).  Also
  * COPY_PARAMETERS, COPY_LIST, COPY_INTERFACE, ADD_FLOW / REMOVE_FLOW (registration id and the statistics blocks), CLAIM, AGENT (accepted, nothing is done), MAP_SYSCTLS (ENOTSUP).
- * Not there: network agents, policy sessions (necp_session_*), nexus.  The constants and the layout of the result are those of Apple's public header bsd/net/necp.h (APSL, read
+ * The agent actions (trigger, assert, copy, use count) go to net_xnu_agent.c, the policies of necp_session_* and necp_match_policy are in syscalls_necp_policy.c.  Not
+ * there: nexus (skywalk); no interface here says it has one, so Network.framework uses sockets.  The constants and the layout of the result are those of Apple's public header bsd/net/necp.h (APSL, read
  * for the numbers only; no code is copied).
  */
 #include <sys/param.h>
@@ -55,6 +56,11 @@
 #include "net_xnu.h"
 
 #include <sys/sysctl.h>
+#include <sys/socketvar.h>
+#include <sys/protosw.h>
+#include <sys/time.h>
+
+#include "necp.h"
 
 SYSCTL_DECL(_kern_darwinator);
 int darwin_necp_trace;
@@ -70,6 +76,7 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "darwinator NECP clients");
 #define	NECP_ACTION_AGENT		7
 #define	NECP_ACTION_COPY_AGENT		8
 #define	NECP_ACTION_COPY_INTERFACE	9
+#define	NECP_ACTION_AGENT_USE		12
 #define	NECP_ACTION_MAP_SYSCTLS		13
 #define	NECP_ACTION_UPDATE_CACHE	14
 #define	NECP_ACTION_COPY_UPDATED_RESULT	16
@@ -79,23 +86,17 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "darwinator NECP clients");
 #define	NECP_ACTION_GET_INTERFACE_ADDRESS 21
 #define	NECP_ACTION_COPY_UPDATED_RESULT_FINAL 26
 
-#define	TLV_BOUND_INTERFACE	9
-#define	TLV_PROHIBIT_INTERFACE	100
-#define	TLV_PROHIBIT_IF_TYPE	101
-#define	TLV_REQUIRE_IF_TYPE	111
-#define	TLV_REMOTE_ENDPOINT	201
-
-/* the functional types of XNU (ifru_functional_type, net/if.h) */
-#define	FT_LOOPBACK	1
-#define	FT_WIRED	2
-#define	FT_WIFI_INFRA	3
-
 #define	R_CLIENT_ID	1
 #define	R_POLICY_RESULT	2
 #define	R_POLICY_PARAM	3
 #define	R_FILTER_UNIT	4
 #define	R_FLAGS		7
+#define	R_INTERFACE_INDEX	5
+#define	R_NETAGENT	6
 #define	R_INTERFACE	8
+#define	R_INTERFACE_DELTA	17
+#define	R_LINK_QUALITY	218
+#define	R_GATEWAY	212
 #define	R_MTU		10
 #define	R_LOCAL_ENDPOINT	200
 #define	R_REMOTE_ENDPOINT	201
@@ -105,13 +106,11 @@ static MALLOC_DEFINE(M_DARWIN_NECP, "darwin_necp", "darwinator NECP clients");
 #define	RF_HAS_IPV4	0x0004
 #define	RF_HAS_IPV6	0x0008
 #define	RF_SATISFIED	0x0020
-#define	RF_FLOW_ASSIGNED 0x0040
-#define	RF_FLOW_VIABLE	0x0080
-#define	RF_ALLOW_QOS	0x1000
+#define	RF_IS_GLOBAL	0x100000
 
 #define	NECP_MAX_CLIENTS	4096
 #define	NECP_MAX_PARAMS		16384
-#define	NECP_RESULT_MAX		256
+#define	NECP_RESULT_MAX		1024
 
 struct necp_client {
 	LIST_ENTRY(necp_client)	link;
@@ -119,7 +118,10 @@ struct necp_client {
 	uint8_t			*params;
 	uint32_t		plen;
 	uint8_t			result[NECP_RESULT_MAX];
-	uint32_t		rlen;
+	uint32_t		rlen, delta;
+	pid_t			pid;		/* who added it, for the policies */
+	uid_t			uid, ruid;
+	uint8_t			asserted[4][16];	/* agents that wait for an unassert */
 	bool			unread;		/* the program has not copied this result yet: the descriptor is readable */
 };
 
@@ -169,13 +171,43 @@ tlv_put(uint8_t *b, uint32_t off, uint8_t type, const void *val, uint32_t len)
 
 /* what the parameters of a client ask of a path */
 struct necp_want {
-	struct sockaddr_storage	dst;		/* FreeBSD's form; ss_family 0: no remote endpoint */
+	struct sockaddr_storage	local, dst;		/* FreeBSD's form; ss_family 0: none */
 	char			bound[IFNAMSIZ];
-	char			prohibit[4][IFNAMSIZ];
-	int			nprohibit;
-	uint32_t		no_types;	/* bits of functional types */
-	uint8_t			type;		/* required functional type, 0: any */
+	uint8_t			type;			/* required functional type, 0: any */
+	uint16_t		protocol;
+	uint32_t		flags, traffic_class;
+	uint8_t			need[4][16], prefer[4][16], avoid[4][16];	/* agents: required, preferred, prohibited */
+	int			nneed, nprefer, navoid;
+	struct necp_agent_type	need_type[4], avoid_type[4];
+	int			nneed_type, navoid_type;
 };
+
+/* a sockaddr of XNU (length, family, port, address) in FreeBSD's form; nothing when it is not one */
+static void
+necp_sockaddr(const uint8_t *v, uint32_t l, struct sockaddr_storage *ss)
+{
+	if (l >= 16 && v[0] == 16 && v[1] == AF_INET) {
+		struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
+
+		memset(ss, 0, sizeof(*ss));
+		s4->sin_len = sizeof(*s4);
+		s4->sin_family = AF_INET;
+		memcpy(&s4->sin_port, v + 2, 2);
+		memcpy(&s4->sin_addr, v + 4, 4);
+	} else if (l >= 28 && v[0] == 28 && v[1] == NXNU_AF_INET6) {
+		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ss;
+		uint32_t scope;
+
+		memset(ss, 0, sizeof(*ss));
+		s6->sin6_len = sizeof(*s6);
+		s6->sin6_family = AF_INET6;
+		memcpy(&s6->sin6_port, v + 2, 2);
+		memcpy(&s6->sin6_addr, v + 8, 16);
+		memcpy(&scope, v + 24, 4);
+		if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr) && scope != 0)
+			s6->sin6_addr.s6_addr16[1] = htons(scope);
+	}
+}
 
 static void
 necp_parse(const uint8_t *b, uint32_t blen, struct necp_want *w)
@@ -190,39 +222,53 @@ necp_parse(const uint8_t *b, uint32_t blen, struct necp_want *w)
 		if (l > blen - off - 5)
 			return;
 		switch (b[off]) {
-		case TLV_REMOTE_ENDPOINT:		/* a sockaddr of XNU: length, family, port, address */
-			if (l >= 8 && v[1] == AF_INET) {
-				struct sockaddr_in *s4 = (struct sockaddr_in *)&w->dst;
-
-				s4->sin_len = sizeof(*s4);
-				s4->sin_family = AF_INET;
-				memcpy(&s4->sin_addr, v + 4, 4);
-			} else if (l >= 28 && v[1] == NXNU_AF_INET6) {
-				struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&w->dst;
-				uint32_t scope;
-
-				s6->sin6_len = sizeof(*s6);
-				s6->sin6_family = AF_INET6;
-				memcpy(&s6->sin6_addr, v + 8, 16);
-				memcpy(&scope, v + 24, 4);
-				if (IN6_IS_ADDR_LINKLOCAL(&s6->sin6_addr) && scope != 0)
-					s6->sin6_addr.s6_addr16[1] = htons(scope);
-			}
+		case NECP_COND_LOCAL_ADDR:		/* struct necp_policy_condition_addr: prefix, sockaddr */
+			if (l >= 29)
+				necp_sockaddr(v + 1, l - 1, &w->local);
 			break;
-		case TLV_BOUND_INTERFACE:
-			memcpy(w->bound, v, MIN(l, IFNAMSIZ - 1));
+		case NECP_COND_REMOTE_ADDR:
+			if (l >= 29)
+				necp_sockaddr(v + 1, l - 1, &w->dst);
 			break;
-		case TLV_PROHIBIT_INTERFACE:
-			if (w->nprohibit < (int)nitems(w->prohibit))
-				memcpy(w->prohibit[w->nprohibit++], v, MIN(l, IFNAMSIZ - 1));
+		case NECP_COND_BOUND_INTERFACE:		/* the length counts the NUL */
+			if (l > 0 && l <= IFNAMSIZ)
+				memcpy(w->bound, v, l - 1);
 			break;
-		case TLV_PROHIBIT_IF_TYPE:
-			if (l >= 1 && v[0] < 32)
-				w->no_types |= 1u << v[0];
-			break;
-		case TLV_REQUIRE_IF_TYPE:
+		case NECP_PARAM_REQUIRE_IF_TYPE:
 			if (l >= 1)
 				w->type = v[0];
+			break;
+		case NECP_COND_IP_PROTOCOL:
+			if (l >= 1)
+				w->protocol = v[0];
+			break;
+		case NECP_COND_TRAFFIC_CLASS:
+			if (l >= 4)
+				memcpy(&w->traffic_class, v, 4);
+			break;
+		case NECP_PARAM_FLAGS:
+			if (l >= 4)
+				memcpy(&w->flags, v, 4);
+			break;
+		case NECP_PARAM_REQUIRE_AGENT:
+			if (l >= 16 && w->nneed < (int)nitems(w->need))
+				memcpy(w->need[w->nneed++], v, 16);
+			break;
+		case NECP_PARAM_PREFER_AGENT:
+			if (l >= 16 && w->nprefer < (int)nitems(w->prefer))
+				memcpy(w->prefer[w->nprefer++], v, 16);
+			break;
+		case NECP_PARAM_PROHIBIT_AGENT:
+			if (l >= 16 && w->navoid < (int)nitems(w->avoid))
+				memcpy(w->avoid[w->navoid++], v, 16);
+			break;
+		case NECP_PARAM_REQUIRE_AGENT_TYPE:
+			if (l >= sizeof(struct necp_agent_type) && w->nneed_type < (int)nitems(w->need_type))
+				memcpy(&w->need_type[w->nneed_type++], v, sizeof(struct necp_agent_type));
+			break;
+		case NECP_PARAM_PROHIBIT_AGENT_TYPE:
+			if (l >= sizeof(struct necp_agent_type) && w->navoid_type < (int)nitems(w->avoid_type))
+				memcpy(&w->avoid_type[w->navoid_type++], v, sizeof(struct necp_agent_type));
 			break;
 		}
 		off += 5 + l;
@@ -233,30 +279,30 @@ static int
 necp_if_type(const struct ifnet *ifp)
 {
 	if (ifp->if_flags & IFF_LOOPBACK)
-		return (FT_LOOPBACK);
-	return (strncmp(ifp->if_dname, "wlan", 4) == 0 ? FT_WIFI_INFRA : FT_WIRED);
+		return (NECP_FT_LOOPBACK);
+	return (strncmp(ifp->if_dname, "wlan", 4) == 0 ? NECP_FT_WIFI : NECP_FT_WIRED);
 }
 
 static bool
-necp_if_ok(const struct ifnet *ifp, const struct necp_want *w)
+necp_if_up(const struct ifnet *ifp)
 {
-	int i, t = necp_if_type(ifp);
-
-	if ((ifp->if_flags & IFF_UP) == 0 || ifp->if_link_state == LINK_STATE_DOWN)
-		return (false);
-	if (w->bound[0] != '\0' && strcmp(ifp->if_xname, w->bound) != 0)
-		return (false);
-	if ((w->type != 0 && t != w->type) || (w->no_types & (1u << t)) != 0)
-		return (false);
-	for (i = 0; i < w->nprohibit; i++)
-		if (strcmp(ifp->if_xname, w->prohibit[i]) == 0)
-			return (false);
-	return (true);
+	return ((ifp->if_flags & IFF_UP) != 0 && ifp->if_link_state != LINK_STATE_DOWN);
 }
 
-/* is dst inside a subnet of the interface? */
+static struct ifnet *
+necp_loopback(void)
+{
+	struct ifnet *ifp;
+
+	CK_STAILQ_FOREACH(ifp, &V_ifnet, if_link)
+		if ((ifp->if_flags & IFF_LOOPBACK) != 0)
+			return (ifp);
+	return (NULL);
+}
+
+/* is dst inside a subnet of the interface?  exact: is it one of its addresses? */
 static bool
-necp_on_link(struct ifnet *ifp, const struct sockaddr *dst)
+necp_on_link(struct ifnet *ifp, const struct sockaddr *dst, bool exact)
 {
 	struct ifaddr *ifa;
 
@@ -266,14 +312,14 @@ necp_on_link(struct ifnet *ifp, const struct sockaddr *dst)
 		if (dst->sa_family == AF_INET) {
 			uint32_t a = ((const struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr, m = ((const struct sockaddr_in *)ifa->ifa_netmask)->sin_addr.s_addr;
 
-			if (((a ^ ((const struct sockaddr_in *)dst)->sin_addr.s_addr) & m) == 0)
+			if (((a ^ ((const struct sockaddr_in *)dst)->sin_addr.s_addr) & (exact ? 0xffffffffu : m)) == 0)
 				return (true);
 		} else {
 			const uint8_t *a = ((const struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr.s6_addr, *m = ((const struct sockaddr_in6 *)ifa->ifa_netmask)->sin6_addr.s6_addr;
 			const uint8_t *d = ((const struct sockaddr_in6 *)dst)->sin6_addr.s6_addr;
 			int i;
 
-			for (i = 0; i < 16 && ((a[i] ^ d[i]) & m[i]) == 0; i++)
+			for (i = 0; i < 16 && ((a[i] ^ d[i]) & (exact ? 0xff : m[i])) == 0; i++)
 				;
 			if (i == 16)
 				return (true);
@@ -282,96 +328,366 @@ necp_on_link(struct ifnet *ifp, const struct sockaddr *dst)
 	return (false);
 }
 
-/*
- * The interface that carries dst under the constraints, NULL if none (in the net epoch).  First the unscoped route; when its interface is not allowed, every allowed
- * interface with its scoped routes, as XNU falls back to a scoped route.
- */
-static struct ifnet *
-necp_route(const struct sockaddr *dst, const struct necp_want *w, bool *direct)
+static bool
+necp_is_loopback_addr(const struct sockaddr_storage *s)
 {
+	if (s->ss_family == AF_INET)
+		return ((ntohl(((const struct sockaddr_in *)s)->sin_addr.s_addr) >> 24) == 127);
+	return (s->ss_family == AF_INET6 && IN6_IS_ADDR_LOOPBACK(&((const struct sockaddr_in6 *)s)->sin6_addr));
+}
+
+/* what a lookup found: the interface, and what the route is like */
+struct necp_way {
+	struct ifnet		*ifp;
+	bool			gateway, is_default;
+};
+
+/*
+ * The route to dst, scoped to the interface scope when it is not 0: the unscoped route when it goes there, else the interface's own table of scoped routes, else a
+ * subnet of the interface (XNU: rtalloc1_scoped).  In the net epoch.
+ */
+static struct necp_way
+necp_route(const struct sockaddr *dst, u_int scope)
+{
+	struct necp_way way = { NULL, false, false };
 	struct nhop_object *nh;
 	struct ifnet *ifp;
 	uint32_t fib;
 
 	nh = rib_lookup(RT_DEFAULT_FIB, dst, NHR_NONE, 0);
-	if (nh != NULL && (nh->nh_flags & (NHF_REJECT | NHF_BLACKHOLE)) == 0) {
-		/* an address of this host goes over lo0; the path is that of the loopback */
-		if (necp_if_ok(nh->nh_ifp, w)) {
-			*direct = (nh->nh_flags & NHF_GATEWAY) == 0;
-			return (nh->nh_ifp);
+	if (nh != NULL && (nh->nh_flags & (NHF_REJECT | NHF_BLACKHOLE)) != 0)
+		nh = NULL;
+	if (nh == NULL || (scope != 0 && nh->nh_ifp->if_index != scope)) {
+		nh = NULL;
+		if (scope == 0 || (ifp = ifnet_byindex(scope)) == NULL)
+			return (way);
+		if ((fib = nxnu_scope_fib_of(scope)) != 0)
+			nh = rib_lookup(fib, dst, NHR_NONE, 0);
+		if (nh == NULL || nh->nh_ifp != ifp) {
+			if (necp_on_link(ifp, dst, false))
+				way.ifp = ifp;
+			return (way);
 		}
 	}
-	CK_STAILQ_FOREACH(ifp, &V_ifnet, if_link) {
-		if (((ifp->if_flags & IFF_LOOPBACK) != 0 && w->bound[0] == '\0') || !necp_if_ok(ifp, w))
-			continue;
-		if ((fib = nxnu_scope_fib_of(ifp->if_index)) != 0 && (nh = rib_lookup(fib, dst, NHR_NONE, 0)) != NULL && nh->nh_ifp == ifp) {
-			*direct = (nh->nh_flags & NHF_GATEWAY) == 0;
-			return (ifp);
-		}
-		if (necp_on_link(ifp, dst)) {
-			*direct = true;
-			return (ifp);
-		}
-	}
-	return (NULL);
+	way.ifp = nh->nh_ifp;
+	way.gateway = (nh->nh_flags & NHF_GATEWAY) != 0;
+	way.is_default = (nh->nh_flags & NHF_DEFAULT) != 0;
+	return (way);
 }
 
-/* the result of a client: what the kernel tells about the path */
+/* the default route of an address family through an interface; its gateway as an endpoint of XNU (28 bytes) */
+static bool
+necp_default_of(struct ifnet *ifp, int family, uint8_t gw[28], bool *has_gw)
+{
+	union { struct sockaddr sa; struct sockaddr_in s4; struct sockaddr_in6 s6; } any;
+	struct nhop_object *nh;
+	uint32_t fib;
+
+	memset(&any, 0, sizeof(any));
+	any.sa.sa_family = family;
+	any.sa.sa_len = family == AF_INET ? sizeof(any.s4) : sizeof(any.s6);
+	nh = rib_lookup(RT_DEFAULT_FIB, &any.sa, NHR_NONE, 0);
+	if ((nh == NULL || nh->nh_ifp != ifp) && (fib = nxnu_scope_fib_of(ifp->if_index)) != 0)
+		nh = rib_lookup(fib, &any.sa, NHR_NONE, 0);
+	if (nh == NULL || nh->nh_ifp != ifp || (nh->nh_flags & (NHF_REJECT | NHF_BLACKHOLE)) != 0)
+		return (false);
+	*has_gw = false;
+	memset(gw, 0, 28);
+	if ((nh->nh_flags & NHF_GATEWAY) != 0 && nh->gw_sa.sa_family == AF_INET) {
+		gw[0] = 16; gw[1] = AF_INET;
+		memcpy(gw + 4, &nh->gw4_sa.sin_addr, 4);
+		*has_gw = true;
+	} else if ((nh->nh_flags & NHF_GATEWAY) != 0 && nh->gw_sa.sa_family == AF_INET6) {
+		struct in6_addr a = nh->gw6_sa.sin6_addr;
+		uint32_t zone = 0;
+
+		if (IN6_IS_ADDR_LINKLOCAL(&a)) {
+			zone = ifp->if_index;
+			a.s6_addr16[1] = 0;
+		}
+		gw[0] = 28; gw[1] = NXNU_AF_INET6;
+		memcpy(gw + 8, &a, 16);
+		memcpy(gw + 24, &zone, 4);
+		*has_gw = true;
+	}
+	return (true);
+}
+
+/* may an agent be named in the result of this client? (necp_netagent_applies_to_client) */
+static bool
+necp_agent_applies(const uint8_t *uuid, const struct necp_want *w, uint32_t *generation)
+{
+	struct necp_agent_type t;
+	uint32_t flags;
+	int i;
+
+	if (!necp_agent_lookup(uuid, &t, &flags, generation))
+		return (false);
+	for (i = 0; i < w->navoid; i++)
+		if (memcmp(w->avoid[i], uuid, 16) == 0)
+			return (false);
+	for (i = 0; i < w->navoid_type; i++)
+		if (strncmp(w->avoid_type[i].domain, t.domain, 32) == 0 && strncmp(w->avoid_type[i].type, t.type, 32) == 0)
+			return (false);
+	if ((flags & 0x20) == 0)			/* NETAGENT_FLAG_SPECIFIC_USE_ONLY */
+		return (true);
+	for (i = 0; i < w->nneed; i++)
+		if (memcmp(w->need[i], uuid, 16) == 0)
+			return (true);
+	for (i = 0; i < w->nprefer; i++)
+		if (memcmp(w->prefer[i], uuid, 16) == 0)
+			return (true);
+	return (false);
+}
+
+/* the interface that a required type asks for: the one of the default route first, then any; 0: none */
+static u_int
+necp_find_interface(const struct necp_want *w)
+{
+	union { struct sockaddr sa; struct sockaddr_in s4; } any = { .s4 = { .sin_len = sizeof(any.s4), .sin_family = AF_INET } };
+	struct nhop_object *nh;
+	struct ifnet *ifp;
+
+	nh = rib_lookup(RT_DEFAULT_FIB, &any.sa, NHR_NONE, 0);
+	if (nh != NULL && necp_if_up(nh->nh_ifp) && necp_if_type(nh->nh_ifp) == w->type)
+		return (nh->nh_ifp->if_index);
+	CK_STAILQ_FOREACH(ifp, &V_ifnet, if_link)
+		if (necp_if_up(ifp) && necp_if_type(ifp) == w->type)
+			return (ifp->if_index);
+	return (0);
+}
+
+/* what is known about a path besides the aggregate result */
+struct necp_path {
+	uint32_t	flags, mtu;
+	uint8_t		gw4[28], gw6[28];
+	bool		has_gw4, has_gw6, routed_by_table;
+	u_int		required;	/* the interface the client is tied to */
+	bool		no_interface;	/* a required interface does not exist */
+};
+
+/*
+ * The evaluation of XNU (necp_find_matching_interface_index, necp_application_find_policy_match_internal): which interface, which policies, which flags.  The current
+ * vnet is set.
+ */
+static void
+necp_evaluate(const struct necp_want *w, struct necp_info *info, struct necp_aggregate *a, struct necp_path *p)
+{
+	struct epoch_tracker et;
+	struct ifnet *ifp, *lo;
+	struct sockaddr_storage dst;
+	struct necp_way way = { NULL, false, false };
+	u_int output;
+	bool have_dst, listener = (w->flags & NECP_PARAM_FLAG_LISTENER) != 0;
+	int i;
+
+	memset(a, 0, sizeof(*a));
+	memset(p, 0, sizeof(*p));
+	NET_EPOCH_ENTER(et);
+	lo = necp_loopback();
+	if (w->bound[0] != '\0') {
+		CK_STAILQ_FOREACH(ifp, &V_ifnet, if_link)
+			if (strcmp(ifp->if_xname, w->bound) == 0)
+				p->required = ifp->if_index;
+	}
+	if (p->required == 0 && w->type != 0 && (p->required = necp_find_interface(w)) == 0) {
+		p->no_interface = true;
+		goto out;
+	}
+	info->tlv = info->tlvlen == 0 ? NULL : info->tlv;
+	info->local = w->local;
+	info->remote = w->dst;
+	info->bound = p->required;
+	info->protocol = w->protocol;
+	info->traffic_class = w->traffic_class;
+	info->client_flags = w->flags;
+	if (w->dst.ss_family != 0) {
+		CK_STAILQ_FOREACH(ifp, &V_ifnet, if_link)
+			if ((ifp->if_flags & IFF_LOOPBACK) == 0 && necp_on_link(ifp, (const struct sockaddr *)&w->dst, false))
+				info->on_link = true;
+	}
+	if (lo != NULL && (necp_is_loopback_addr(&w->local) || necp_is_loopback_addr(&w->dst) || p->required == lo->if_index)) {
+		a->result = NECP_RESULT_PASS;		/* net.necp.pass_loopback = 1: all loopback traffic */
+		a->routed = lo->if_index;
+		p->flags |= RF_IS_LOCAL | RF_IS_DIRECT;
+		goto out;
+	}
+	necp_policy_match(info, a);
+	output = p->required;
+	if (a->result == NECP_RESULT_SOCKET_SCOPED || a->result == NECP_RESULT_IP_TUNNEL)
+		output = a->param;
+	/* no remote address: is there a default route, IPv4 else IPv6? */
+	dst = w->dst;
+	have_dst = dst.ss_family != 0;
+	if (!have_dst) {
+		memset(&dst, 0, sizeof(dst));
+		dst.ss_family = AF_INET;
+		dst.ss_len = sizeof(struct sockaddr_in);
+	}
+	way = necp_route((const struct sockaddr *)&dst, output);
+	if (a->result == NECP_RESULT_SCOPED_DIRECT) {
+		a->result = way.ifp != NULL ? NECP_RESULT_SOCKET_SCOPED : NECP_RESULT_DROP;
+		a->param = way.ifp != NULL ? way.ifp->if_index : 0;
+	}
+	if (way.ifp == NULL && !have_dst) {
+		memset(&dst, 0, sizeof(dst));
+		dst.ss_family = AF_INET6;
+		dst.ss_len = sizeof(struct sockaddr_in6);
+		way = necp_route((const struct sockaddr *)&dst, output);
+	}
+	if (way.ifp != NULL && !necp_if_up(way.ifp))
+		way.ifp = NULL;
+	if (way.ifp == NULL)
+		goto out;
+	a->routed = way.ifp->if_index;
+	if (w->local.ss_family != 0 && (way.ifp->if_flags & IFF_LOOPBACK) == 0 && !necp_on_link(way.ifp, (const struct sockaddr *)&w->local, true)) {
+		a->routed = 0;				/* the local address is not on the routed interface */
+		goto out;
+	}
+	p->routed_by_table = true;
+	p->mtu = way.ifp->if_mtu;
+	if (!listener) {
+		bool local = have_dst && (necp_on_link(way.ifp, (const struct sockaddr *)&w->dst, true) ||
+		    (lo != NULL && necp_on_link(lo, (const struct sockaddr *)&w->dst, true)) || (way.ifp->if_flags & IFF_LOOPBACK) != 0);
+
+		if (local)
+			p->flags |= RF_IS_LOCAL | RF_IS_DIRECT;
+		else if (way.is_default)
+			p->flags |= RF_IS_GLOBAL;
+		else if (!way.gateway && (way.ifp->if_flags & IFF_POINTOPOINT) == 0)
+			p->flags |= RF_IS_DIRECT;
+	}
+	{
+		bool gw;
+		uint8_t b[28];
+
+		if (necp_default_of(way.ifp, AF_INET, b, &gw)) {
+			p->flags |= RF_HAS_IPV4;
+			if (gw) {
+				memcpy(p->gw4, b, 28);
+				p->has_gw4 = true;
+			}
+		}
+		if (necp_default_of(way.ifp, AF_INET6, b, &gw)) {
+			p->flags |= RF_HAS_IPV6;
+			if (gw && !(have_dst && w->dst.ss_family == AF_INET)) {
+				memcpy(p->gw6, b, 28);
+				p->has_gw6 = true;
+			}
+		}
+		if (have_dst && w->dst.ss_family == AF_INET6)
+			p->has_gw4 = false;
+	}
+out:
+	NET_EPOCH_EXIT(et);
+	/* required agents must be among those of the policies */
+	for (i = 0; i < w->nneed; i++) {
+		int k;
+
+		for (k = 0; k < NECP_MAX_NETAGENTS; k++)
+			if (memcmp(a->agents[k], w->need[i], 16) == 0 && (a->agent_flags[k] & NECP_AGENT_USE_REMOVE) == 0)
+				break;
+		if (k == NECP_MAX_NETAGENTS)
+			a->routed = 0;
+	}
+	for (i = 0; i < w->nneed_type; i++) {
+		int k;
+
+		for (k = 0; k < NECP_MAX_NETAGENTS; k++) {
+			struct necp_agent_type t;
+
+			if ((a->agent_flags[k] & NECP_AGENT_USE_REMOVE) == 0 && necp_agent_lookup(a->agents[k], &t, NULL, NULL) &&
+			    strncmp(t.domain, w->need_type[i].domain, 32) == 0 && strncmp(t.type, w->need_type[i].type, 32) == 0)
+				break;
+		}
+		if (k == NECP_MAX_NETAGENTS)
+			a->routed = 0;
+	}
+	/* a client tied to the interface that the route takes: scoped */
+	if ((a->result == NECP_RESULT_NONE || a->result == NECP_RESULT_PASS) && a->routed != 0 && p->required == a->routed) {
+		a->result = NECP_RESULT_SOCKET_SCOPED;
+		a->param = a->routed;
+	}
+}
+
 static uint32_t
-necp_build_result(const struct necp_client *c, uint8_t *b)
+necp_put_agent(uint8_t *b, uint32_t off, const uint8_t *uuid, const struct necp_want *w)
+{
+	uint8_t v[20];
+	uint32_t gen;
+
+	if (off + 5 + sizeof(v) > NECP_RESULT_MAX - 64 || !necp_agent_applies(uuid, w, &gen))
+		return (off);
+	memcpy(v, &gen, 4);
+	memcpy(v + 4, uuid, 16);
+	return (tlv_put(b, off, R_NETAGENT, v, sizeof(v)));
+}
+
+/* the result of a client: what the kernel tells about the path; *delta: where the seconds since the interface came up are (they are no news) */
+static uint32_t
+necp_build_result(const struct necp_client *c, uint8_t *b, uint32_t *delta)
 {
 	struct necp_want w;
+	struct necp_info info = { .tlv = c->params, .tlvlen = c->plen, .pid = c->pid, .uid = c->uid, .ruid = c->ruid, .has_client = true };
+	struct necp_aggregate *a = malloc(sizeof(*a), M_DARWIN_NECP, M_NOWAIT);
+	struct necp_path p;
 	struct epoch_tracker et;
-	struct ifnet *ifp = NULL;
-	struct ifaddr *ifa;
-	uint32_t off = 0, l, zero = 0, mtu = 0, idx = 0, flags = 0;
-	uint32_t ifr[2];
-	bool direct = false, v4 = false, v6 = false, local = false;
+	struct ifnet *ifp;
+	uint32_t off = 0, flags, v;
+	int k;
 
+	*delta = 0;
+	if (a == NULL)
+		return (0);
 	necp_parse(c->params, c->plen, &w);
-	NET_EPOCH_ENTER(et);
-	if (w.dst.ss_family != 0) {
-		if (w.dst.ss_family == AF_INET)
-			local = (ntohl(((struct sockaddr_in *)&w.dst)->sin_addr.s_addr) >> 24) == 127;
-		else
-			local = IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&w.dst)->sin6_addr);
-		ifp = necp_route((struct sockaddr *)&w.dst, &w, &direct);
-	} else {					/* no remote endpoint (a path monitor): is there a default route, IPv4 or IPv6? */
-		struct sockaddr_in any4 = { .sin_len = sizeof(any4), .sin_family = AF_INET };
-		struct sockaddr_in6 any6 = { .sin6_len = sizeof(any6), .sin6_family = AF_INET6 };
-
-		if ((ifp = necp_route((struct sockaddr *)&any4, &w, &direct)) == NULL)
-			ifp = necp_route((struct sockaddr *)&any6, &w, &direct);
-		direct = false;
-	}
-	if (ifp != NULL) {
-		idx = ifp->if_index;
-		mtu = ifp->if_mtu;
-		local = local || (ifp->if_flags & IFF_LOOPBACK) != 0;
-		CK_STAILQ_FOREACH(ifa, &ifp->if_addrhead, ifa_link) {
-			if (ifa->ifa_addr->sa_family == AF_INET)
-				v4 = true;
-			else if (ifa->ifa_addr->sa_family == AF_INET6 && !IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr))
-				v6 = true;
-		}
-		flags = RF_SATISFIED | RF_FLOW_ASSIGNED | RF_FLOW_VIABLE | RF_ALLOW_QOS | (v4 ? RF_HAS_IPV4 : 0) | (v6 ? RF_HAS_IPV6 : 0);
-		if (direct)
-			flags |= RF_IS_DIRECT;
-	}
-	NET_EPOCH_EXIT(et);
-	if (local)
-		flags |= RF_IS_LOCAL;
-	off = tlv_put(b, off, R_CLIENT_ID, c->id, 16);
-	l = 1;						/* NECP_KERNEL_POLICY_RESULT_PASS */
-	off = tlv_put(b, off, R_POLICY_RESULT, &l, 4);
-	off = tlv_put(b, off, R_POLICY_PARAM, &zero, 4);
-	off = tlv_put(b, off, R_FILTER_UNIT, &zero, 4);
+	necp_evaluate(&w, &info, a, &p);
+	flags = p.flags;
+	if (a->routed != 0 || ((w.flags & NECP_PARAM_FLAG_LISTENER) != 0 && a->result != NECP_RESULT_DROP && !p.no_interface))
+		flags |= RF_SATISFIED;
 	off = tlv_put(b, off, R_FLAGS, &flags, 4);
-	if (idx != 0) {
-		ifr[0] = 1; ifr[1] = idx;		/* generation, index */
-		off = tlv_put(b, off, R_INTERFACE, ifr, 8);
-		off = tlv_put(b, off, R_MTU, &mtu, 4);
+	off = tlv_put(b, off, R_CLIENT_ID, c->id, 16);
+	off = tlv_put(b, off, R_POLICY_RESULT, &a->result, 4);
+	if (a->param != 0)
+		off = tlv_put(b, off, R_POLICY_PARAM, &a->param, 4);
+	if (a->filter != 0)
+		off = tlv_put(b, off, R_FILTER_UNIT, &a->filter, 4);
+	if (a->routed != 0) {
+		v = a->routed;
+		off = tlv_put(b, off, R_INTERFACE_INDEX, &v, 4);
+		if (p.routed_by_table) {
+			uint8_t lqm = 100;
+
+			off = tlv_put(b, off, R_MTU, &p.mtu, 4);
+			off = tlv_put(b, off, R_LINK_QUALITY, &lqm, 1);
+		}
 	}
+	if (p.has_gw4)
+		off = tlv_put(b, off, R_GATEWAY, p.gw4, 28);
+	if (p.has_gw6)
+		off = tlv_put(b, off, R_GATEWAY, p.gw6, 28);
+	for (k = 0; k < NECP_MAX_NETAGENTS; k++)
+		if ((a->agent_flags[k] & NECP_AGENT_USE_REMOVE) == 0)
+			off = necp_put_agent(b, off, a->agents[k], &w);
+	if (a->routed != 0) {
+		uint32_t ifr[2] = { 1, a->routed };		/* generation, index */
+		uint8_t (*ids)[16] = malloc(16 * NECP_MAX_NETAGENTS, M_DARWIN_NECP, M_NOWAIT);
+		int n = 0;
+
+		off = tlv_put(b, off, R_INTERFACE, ifr, 8);
+		NET_EPOCH_ENTER(et);
+		if ((ifp = ifnet_byindex(a->routed)) != NULL) {
+			v = (uint32_t)(time_uptime - ifp->if_lastchange.tv_sec);
+			*delta = off + 5;
+			off = tlv_put(b, off, R_INTERFACE_DELTA, &v, 4);
+		}
+		NET_EPOCH_EXIT(et);
+		if (ids != NULL)
+			n = necp_agent_interface(a->routed, ids, NECP_MAX_NETAGENTS);
+		for (k = 0; k < n; k++)
+			off = necp_put_agent(b, off, ids[k], &w);
+		free(ids, M_DARWIN_NECP);
+	}
+	free(a, M_DARWIN_NECP);
 	return (off);
 }
 
@@ -379,15 +695,107 @@ necp_build_result(const struct necp_client *c, uint8_t *b)
 static bool
 necp_refresh(struct necp_client *c)
 {
-	uint8_t b[NECP_RESULT_MAX];
-	uint32_t len = necp_build_result(c, b);
+	uint8_t *b = malloc(NECP_RESULT_MAX, M_DARWIN_NECP, M_NOWAIT | M_ZERO);
+	uint32_t len, delta;
+	bool news;
 
-	if (len == c->rlen && memcmp(b, c->result, len) == 0)
+	if (b == NULL)
 		return (false);
+	len = necp_build_result(c, b, &delta);
+	news = len != c->rlen;
+	if (!news && delta != 0 && delta == c->delta)
+		news = memcmp(b, c->result, delta) != 0 || memcmp(b + delta + 4, c->result + delta + 4, len - delta - 4) != 0;
+	else if (!news)
+		news = memcmp(b, c->result, len) != 0;
 	memcpy(c->result, b, len);
 	c->rlen = len;
-	c->unread = true;
-	return (true);
+	c->delta = delta;
+	if (news)
+		c->unread = true;
+	free(b, M_DARWIN_NECP);
+	return (news);
+}
+
+/*
+ * necp_match_policy (460)(parameters, size, struct necp_aggregate_result *): what the policies would say to these parameters (NetworkExtension asks before it acts).
+ */
+static int
+darwin_necp_match_policy(struct thread *td, struct darwin_args *uap)
+{
+	struct necp_info info = { .pid = td->td_proc->p_pid, .uid = td->td_ucred->cr_uid, .ruid = td->td_ucred->cr_ruid };
+	struct necp_aggregate *a;
+	struct necp_want w;
+	struct necp_path p;
+	size_t len = (size_t)uap->a[1];
+	uint8_t *b;
+	int error;
+
+	if (uap->a[0] == 0 || len == 0 || len > NECP_MAX_PARAMS || uap->a[2] == 0)
+		return (EINVAL);
+	b = malloc(len, M_DARWIN_NECP, M_WAITOK);
+	if ((error = copyin((void *)(uintptr_t)uap->a[0], b, len)) != 0) {
+		free(b, M_DARWIN_NECP);
+		return (error);
+	}
+	a = malloc(sizeof(*a), M_DARWIN_NECP, M_WAITOK);
+	necp_parse(b, len, &w);
+	info.tlv = b;
+	info.tlvlen = len;
+	CURVNET_SET(TD_TO_VNET(td));
+	necp_evaluate(&w, &info, a, &p);
+	CURVNET_RESTORE();
+	error = copyout(a, (void *)(uintptr_t)uap->a[2], sizeof(*a));
+	free(a, M_DARWIN_NECP);
+	free(b, M_DARWIN_NECP);
+	return (error);
+}
+
+/*
+ * A Darwin program connects (or sends to an address): the applied policies may drop the traffic (EHOSTUNREACH, as XNU) or scope the socket to an interface.
+ * Loopback passes (net.necp.pass_loopback).
+ */
+int
+darwin_necp_socket_check(struct thread *td, int fd, const struct sockaddr *to)
+{
+	struct necp_info info = { .pid = td->td_proc->p_pid, .uid = td->td_ucred->cr_uid, .ruid = td->td_ucred->cr_ruid, .socket = true };
+	struct necp_aggregate *a;
+	struct epoch_tracker et;
+	struct ifnet *ifp;
+	cap_rights_t rights;
+	struct file *fp;
+	u_int bound = 0;
+	int error = 0;
+
+	if (darwin_necp_npolicies == 0 || (to->sa_family != AF_INET && to->sa_family != AF_INET6) || to->sa_len > sizeof(info.remote))
+		return (0);
+	if (fget(td, fd, cap_rights_init_one(&rights, CAP_READ), &fp) != 0)
+		return (0);
+	if (fp->f_type != DTYPE_SOCKET) {
+		fdrop(fp, td);
+		return (0);
+	}
+	info.protocol = ((struct socket *)fp->f_data)->so_proto->pr_protocol;
+	fdrop(fp, td);
+	memcpy(&info.remote, to, to->sa_len);
+	if (necp_is_loopback_addr(&info.remote))
+		return (0);
+	(void)nxnu_scope_bound(td, fd, &bound);
+	info.bound = bound;
+	a = malloc(sizeof(*a), M_DARWIN_NECP, M_WAITOK | M_ZERO);
+	CURVNET_SET(TD_TO_VNET(td));
+	NET_EPOCH_ENTER(et);
+	CK_STAILQ_FOREACH(ifp, &V_ifnet, if_link)
+		if ((ifp->if_flags & IFF_LOOPBACK) == 0 && necp_on_link(ifp, to, false))
+			info.on_link = true;
+	NET_EPOCH_EXIT(et);
+	necp_policy_match(&info, a);
+	CURVNET_RESTORE();
+	if (a->result == NECP_RESULT_DROP)
+		error = EHOSTUNREACH;
+	else if ((a->result == NECP_RESULT_SOCKET_SCOPED || a->result == NECP_RESULT_IP_TUNNEL) && a->param != 0)
+		error = nxnu_scope_bind(td, fd, a->param);
+	free(a, M_DARWIN_NECP);
+	return (error);
 }
 
 static void
@@ -485,6 +893,12 @@ necp_fo_kqfilter(struct file *fp, struct knote *kn)
 static void
 necp_client_free(struct necp_client *c)
 {
+	static const uint8_t none[16];
+	int i;
+
+	for (i = 0; i < (int)nitems(c->asserted); i++)		/* an agent hears that the client that asserted it is gone */
+		if (memcmp(c->asserted[i], none, 16) != 0)
+			(void)necp_agent_message(c->asserted[i], c->id, 15, 0, false);
 	free(c->params, M_DARWIN_NECP);
 	free(c, M_DARWIN_NECP);
 }
@@ -711,11 +1125,14 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 		return (error);
 	switch (action) {
 	case NECP_ACTION_ADD:
-		if (idlen < 16 || idaddr == 0 || bsize > NECP_MAX_PARAMS)
+		if (idlen < 16 || idaddr == 0 || baddr == 0 || bsize == 0 || bsize > NECP_MAX_PARAMS)
 			return (EINVAL);
 		if (necp_nclients >= NECP_MAX_CLIENTS)
 			return (ENOMEM);
 		c = malloc(sizeof(*c), M_DARWIN_NECP, M_WAITOK | M_ZERO);
+		c->pid = td->td_proc->p_pid;
+		c->uid = td->td_ucred->cr_uid;
+		c->ruid = td->td_ucred->cr_ruid;
 		if (bsize > 0) {
 			c->params = malloc(bsize, M_DARWIN_NECP, M_WAITOK);
 			if ((error = copyin((void *)(uintptr_t)baddr, c->params, bsize)) != 0) {
@@ -807,30 +1224,102 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 		uint8_t det[116];
 		uint32_t ix, v;
 		struct ifnet *ifp;
+		struct ifaddr *ifa;
 		struct epoch_tracker et;
-		bool found = false;
 
 		if (idlen < 4 || bsize < sizeof(det) || (error = copyin((void *)(uintptr_t)idaddr, &ix, 4)) != 0)
 			return (error != 0 ? error : EINVAL);
 		memset(det, 0, sizeof(det));
 		CURVNET_SET(TD_TO_VNET(td));
 		NET_EPOCH_ENTER(et);
-		if ((ifp = ifnet_byindex(ix)) != NULL) {
-			found = true;
+		if ((ifp = ifnet_byindex(ix)) != NULL) {	/* an unknown index is answered with zeros, as the Mac does */
+			uint32_t flags = (ifp->if_flags & IFF_MULTICAST) ? 0x200 : 0;
+
 			strlcpy((char *)det, ifp->if_xname, 24);
 			v = ifp->if_index; memcpy(det + 24, &v, 4);
 			v = 1; memcpy(det + 28, &v, 4);				/* generation */
-			v = (ifp->if_flags & IFF_LOOPBACK) ? 1 : 2; memcpy(det + 32, &v, 4);	/* functional type: loopback, wired */
-			v = (ifp->if_flags & IFF_MULTICAST) ? 0x200 : 0; memcpy(det + 40, &v, 4);
-			if ((ifp->if_flags & IFF_LOOPBACK) == 0) { v |= 0x3000; memcpy(det + 40, &v, 4); }	/* IPv4 and IPv6 routable */
+			v = necp_if_type(ifp); memcpy(det + 32, &v, 4);
+			CK_STAILQ_FOREACH(ifa, &ifp->if_addrhead, ifa_link)
+				if (ifa->ifa_addr->sa_family == AF_INET && ifa->ifa_netmask != NULL && (ifp->if_flags & IFF_LOOPBACK) == 0) {
+					memcpy(det + 92, &((struct sockaddr_in *)ifa->ifa_netmask)->sin_addr, 4);
+					flags |= 0x80 | 0x1000;			/* HAS_NETMASK, IPV4_ROUTABLE */
+					if ((ifp->if_flags & IFF_BROADCAST) != 0 && ifa->ifa_broadaddr != NULL) {
+						memcpy(det + 96, &((struct sockaddr_in *)ifa->ifa_broadaddr)->sin_addr, 4);
+						flags |= 0x100;			/* HAS_BROADCAST */
+					}
+					break;
+				} else if (ifa->ifa_addr->sa_family == AF_INET6 && (ifp->if_flags & IFF_LOOPBACK) == 0 &&
+				    !IN6_IS_ADDR_LINKLOCAL(&((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr))
+					flags |= 0x2000;			/* IPV6_ROUTABLE */
+			memcpy(det + 40, &flags, 4);
 			v = ifp->if_mtu; memcpy(det + 44, &v, 4);
 		}
 		NET_EPOCH_EXIT(et);
 		CURVNET_RESTORE();
-		if (!found)
-			return (ENOENT);
-		if ((error = copyout(det, (void *)(uintptr_t)baddr, sizeof(det))) == 0)
-			td->td_retval[0] = sizeof(det);
+		return (copyout(det, (void *)(uintptr_t)baddr, sizeof(det)));
+	}
+	case NECP_ACTION_AGENT: {		/* TLVs: trigger, assert, unassert, report an error */
+		uint32_t off = 0, l;
+
+		if (baddr == 0 || bsize == 0 || bsize > NECP_MAX_PARAMS)
+			return (EINVAL);
+		buf = malloc(bsize, M_DARWIN_NECP, M_WAITOK);
+		if ((error = copyin((void *)(uintptr_t)baddr, buf, bsize)) != 0) {
+			free(buf, M_DARWIN_NECP);
+			return (error);
+		}
+		mtx_lock(&necp_mtx);
+		if ((c = necp_find(d, id)) == NULL)
+			error = ENOENT;
+		while (error == 0 && off + 5 <= bsize) {
+			uint8_t type = buf[off], *v = buf + off + 5;
+			int i, slot;
+
+			memcpy(&l, buf + off + 1, 4);
+			if (l > bsize - off - 5)
+				break;
+			off += 5 + l;
+			if (l < 16)
+				continue;
+			if (type == NECP_PARAM_TRIGGER_AGENT)
+				error = necp_agent_message(v, c->id, 13, 0, false);
+			else if (type == NECP_PARAM_REPORT_AGENT_ERROR && l >= 20) {
+				int32_t code;
+
+				memcpy(&code, v + 16, 4);
+				error = necp_agent_message(v, c->id, 26, code, true);
+			} else if (type == NECP_PARAM_ASSERT_AGENT || type == NECP_PARAM_UNASSERT_AGENT) {
+				static const uint8_t none[16];
+
+				for (slot = -1, i = 0; i < (int)nitems(c->asserted); i++)
+					if (memcmp(c->asserted[i], v, 16) == 0 || (type == NECP_PARAM_ASSERT_AGENT && slot < 0 && memcmp(c->asserted[i], none, 16) == 0))
+						slot = i;
+				if ((error = necp_agent_message(v, c->id, type == NECP_PARAM_ASSERT_AGENT ? 14 : 15, 0, false)) == 0 && slot >= 0)
+					memcpy(c->asserted[slot], type == NECP_PARAM_ASSERT_AGENT ? v : none, 16);
+			}
+		}
+		mtx_unlock(&necp_mtx);
+		free(buf, M_DARWIN_NECP);
+		return (error);
+	}
+	case NECP_ACTION_COPY_AGENT: {		/* the "client id" is the agent's uuid */
+		uint32_t alen = 0;
+
+		if (idlen < 16 || baddr == 0 || bsize == 0)
+			return (EINVAL);
+		buf = malloc(216 + 4096, M_DARWIN_NECP, M_WAITOK);
+		if ((error = necp_agent_copy(id, buf, MIN(bsize, 216 + 4096), &alen)) == 0)
+			error = copyout(buf, (void *)(uintptr_t)baddr, alen);
+		free(buf, M_DARWIN_NECP);
+		return (error);
+	}
+	case NECP_ACTION_AGENT_USE: {		/* struct necp_agent_use_parameters { uuid; u64 out_use_count } */
+		struct { uint8_t uuid[16]; uint64_t count; } u;
+
+		if (bsize < sizeof(u) || (error = copyin((void *)(uintptr_t)baddr, &u, sizeof(u))) != 0)
+			return (error != 0 ? error : EINVAL);
+		if ((error = necp_agent_use(u.uuid, &u.count)) == 0)
+			error = copyout(&u, (void *)(uintptr_t)baddr, sizeof(u));
 		return (error);
 	}
 	case NECP_ACTION_ADD_FLOW:
@@ -843,7 +1332,6 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 	case NECP_ACTION_REMOVE_FLOW:
 		return (necp_remove_flow(td, id, idlen));	/* the "client id" is the registration id here */
 	case NECP_ACTION_CLAIM:
-	case NECP_ACTION_AGENT:
 	case NECP_ACTION_UPDATE_CACHE:
 		return (0);
 	case NECP_ACTION_MAP_SYSCTLS:
@@ -851,7 +1339,7 @@ necp_action(struct thread *td, struct darwin_args *uap, struct necp_fdata *d)
 	default:
 		if (darwin_necp_trace)
 			printf("darwinator: %s[%d]: necp_client_action %u is not implemented\n", td->td_proc->p_comm, td->td_proc->p_pid, action);
-		return (ENOTSUP);
+		return (action <= 27 ? ENOTSUP : EINVAL);
 	}
 }
 
@@ -892,23 +1380,21 @@ darwin_necp_exit(struct proc *p)
 	mtx_unlock(&necp_mtx);
 }
 
-static const struct { int num, nargs; sy_call_t *fn; const char *name; } darwin_necp_calls[] = {
-	{ 501, 1, (sy_call_t *)darwin_necp_open, "necp_open" },
-	{ 502, 6, (sy_call_t *)darwin_necp_client_action, "necp_client_action" },
-};
+/* one entry of the Darwin system call table, when nothing else has it */
+int
+necp_sysent(int num, int nargs, sy_call_t *fn, const char *name)
+{
+	if (darwin_sysent[num].sy_call != NULL)
+		return (EEXIST);
+	darwin_sysent[num] = (struct sysent){ .sy_narg = nargs, .sy_call = fn, .sy_auevent = AUE_NULL, .sy_thrcnt = SY_THR_STATIC };
+	darwin_syscallnames[num] = name;
+	return (0);
+}
 
 void
 darwin_necp_syscalls_init(void)
 {
-	u_int i;
-
-	for (i = 0; i < nitems(darwin_necp_calls); i++) {
-		int n = darwin_necp_calls[i].num;
-
-		if (darwin_sysent[n].sy_call != NULL)
-			continue;
-		darwin_sysent[n] = (struct sysent){ .sy_narg = darwin_necp_calls[i].nargs, .sy_call = darwin_necp_calls[i].fn,
-		    .sy_auevent = AUE_NULL, .sy_thrcnt = SY_THR_STATIC };
-		darwin_syscallnames[n] = darwin_necp_calls[i].name;
-	}
+	necp_sysent(460, 3, (sy_call_t *)darwin_necp_match_policy, "necp_match_policy");
+	necp_sysent(501, 1, (sy_call_t *)darwin_necp_open, "necp_open");
+	necp_sysent(502, 6, (sy_call_t *)darwin_necp_client_action, "necp_client_action");
 }

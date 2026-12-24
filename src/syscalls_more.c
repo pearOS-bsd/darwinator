@@ -1317,6 +1317,7 @@ darwin_more_syscalls_init(void)
 	darwin_sync_syscalls_init();		/* syscalls_sync.c */
 	darwin_compat_syscalls_init();		/* syscalls_compat.c */
 	darwin_necp_syscalls_init();		/* syscalls_necp.c */
+	necp_policy_syscalls_init();		/* syscalls_necp_policy.c */
 	darwin_spawn_syscalls_init();		/* syscalls_spawn.c */
 	darwin_sem_syscalls_init();		/* syscalls_sem.c */
 	darwin_misc_syscalls_init();		/* syscalls_misc.c */

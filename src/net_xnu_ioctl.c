@@ -646,6 +646,17 @@ nxnu_ioctl(struct thread *td, int fd, u_long com, void *uaddr, bool *handled)
 		return (0);
 	}
 	fdrop(fp, td);
+	{
+		bool agent;
+
+		CURVNET_SET(TD_TO_VNET(td));
+		error = nxnu_agent_ioctl(td, com, uaddr, &agent);
+		CURVNET_RESTORE();
+		if (agent) {
+			*handled = true;
+			return (error);
+		}
+	}
 	*handled = true;
 	if (op == NI_SIOCGIFXMEDIA && IOCPARM_LEN(com) != sizeof(struct nxnu_ifmediareq))	/* 72 is also SIOCGIFALTMTU, an ifreq: the table */
 		op = 1000;

@@ -162,6 +162,17 @@ bool	nxnu_is_kev(struct thread *td, int fd);
 void	nxnu_kev_unregister(void);
 int	nxnu_kev_recv(struct thread *td, int fd, void *buf, size_t len);
 int	nxnu_kev_recvmsg(struct thread *td, int fd, void *umsg);
+void	nxnu_kev_post(uint32_t cls, uint32_t sub, uint32_t code, const void *data, size_t datalen);
+/* net_xnu_agent.c: the network agents (kernel control com.apple.net.netagent) */
+int	nxnu_agent_socket(struct thread *td);
+bool	nxnu_is_agent(struct thread *td, int fd);
+int	nxnu_agent_connect(struct thread *td, int fd, const void *uaddr, uint32_t len);
+int	nxnu_agent_sockopt(struct thread *td, int fd, int level, int name, void *uval, uint32_t len, void *ulen, bool set);
+int	nxnu_agent_ioctl(struct thread *td, u_long com, void *uaddr, bool *handled);
+void	nxnu_agent_departed(u_int ifindex);
+void	nxnu_agent_fini(void);
+/* syscalls_necp_policy.c: a Darwin program connects or sends: the policies may drop it or scope it */
+int	darwin_necp_socket_check(struct thread *td, int fd, const struct sockaddr *to);
 /* net_xnu_scope.c: interface-scoped routes (RTF_IFSCOPE) */
 struct socket;
 void	nxnu_scope_init(void);

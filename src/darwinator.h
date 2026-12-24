@@ -144,6 +144,10 @@ int	darwin_sysctl_proc(struct thread *, int *, u_int, void *, void *, bool);
 int	darwin_sysctl_procargs2(struct thread *, int, void *, void *);
 void	darwin_compat_syscalls_init(void);		/* syscalls_compat.c */
 void	darwin_necp_syscalls_init(void);		/* syscalls_necp.c */
+void	necp_policy_syscalls_init(void);		/* syscalls_necp_policy.c */
+void	necp_policy_fini(void);
+extern u_int darwin_necp_npolicies;
+void	nxnu_agent_fini(void);
 void	darwin_necp_exit(struct proc *p);		/* its NECP clients go */
 void	darwin_sync_syscalls_init(void);		/* syscalls_sync.c: psynch, workq, the Mach traps */
 void	darwin_posix_syscalls_init(void);		/* syscalls_posix.c */

@@ -1229,10 +1229,16 @@ static int
 darwin_connect(struct thread *td, struct darwin_args *uap)
 {
 	struct sockaddr *sa;
-	int error = darwin_sockaddr_in(td, uap, &sa);
+	int error;
 
-	if (error != 0)
+	if (nxnu_is_agent(td, (int)uap->a[0]))
+		return (nxnu_agent_connect(td, (int)uap->a[0], (const void *)uap->a[1], (uint32_t)uap->a[2]));
+	if ((error = darwin_sockaddr_in(td, uap, &sa)) != 0)
 		return (error);
+	if ((error = darwin_necp_socket_check(td, (int)uap->a[0], sa)) != 0) {
+		free(sa, M_SONAME);
+		return (error);
+	}
 	error = kern_connectat(td, AT_FDCWD, (int)uap->a[0], sa);
 	free(sa, M_SONAME);
 	return (error);
@@ -1270,7 +1276,8 @@ darwin_connectx(struct thread *td, struct darwin_args *uap)
 		return (error);
 	if (sa->sa_family == DARWIN_AF_INET6)
 		sa->sa_family = AF_INET6;
-	error = kern_connectat(td, AT_FDCWD, fd, sa);
+	if ((error = darwin_necp_socket_check(td, fd, sa)) == 0)
+		error = kern_connectat(td, AT_FDCWD, fd, sa);
 	free(sa, M_SONAME);
 	if (error == EINPROGRESS) {
 		uint64_t zero = 0;
@@ -1357,7 +1364,7 @@ darwin_recvfrom(struct thread *td, struct darwin_args *uap)
 {
 	int error;
 
-	if (nxnu_is_kev(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) */
+	if (nxnu_is_kev(td, (int)uap->a[0]) || nxnu_is_agent(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) or the agent control */
 		return (nxnu_kev_recv(td, (int)uap->a[0], (void *)uap->a[1], (size_t)uap->a[2]));
 	error = sys_recvfrom(td, (struct recvfrom_args *)uap);
 
@@ -2214,6 +2221,14 @@ darwin_fgetattrlist(struct thread *td, struct darwin_args *uap)
 	a.a[0] = 0; a.a[1] = uap->a[1]; a.a[2] = uap->a[2]; a.a[3] = uap->a[3]; a.a[4] = uap->a[4];
 	return (error != 0 ? error : attr_fill(td, &a, &sb, fpath, NULL));
 }
+static int
+kern_write_fd(struct thread *td, int fd, const void *buf, size_t len)
+{
+	struct iovec iov = { .iov_base = __DECONST(void *, buf), .iov_len = len };
+	struct uio auio = { .uio_iov = &iov, .uio_iovcnt = 1, .uio_resid = len, .uio_segflg = UIO_USERSPACE, .uio_rw = UIO_WRITE, .uio_td = td };
+
+	return (kern_writev(td, fd, &auio));
+}
 /* sendto to an AF_INET6 address: the family byte of the program's sockaddr is 30; it is FreeBSD's 28 for the duration of the call (and put back) */
 static int
 darwin_sendto6(struct thread *td, struct darwin_args *uap)
@@ -2225,6 +2240,20 @@ darwin_sendto6(struct thread *td, struct darwin_args *uap)
 	int error;
 
 	a.a[3] = darwin_msgflags_pub((int)a.a[3]);
+	if (darwin_necp_npolicies != 0 && addr != NULL) {
+		struct sockaddr *sa;
+
+		if (getsockaddr(&sa, (const struct sockaddr *)addr, (size_t)uap->a[5]) == 0) {
+			if (sa->sa_family == DARWIN_AF_INET6)
+				sa->sa_family = AF_INET6;
+			error = darwin_necp_socket_check(td, (int)uap->a[0], sa);
+			free(sa, M_SONAME);
+			if (error != 0)
+				return (error);
+		}
+	}
+	if (nxnu_is_agent(td, (int)uap->a[0]))		/* a message to the network agent control */
+		return (kern_write_fd(td, (int)uap->a[0], (const void *)uap->a[1], (size_t)uap->a[2]));
 	if (addr != NULL && uap->a[5] >= 2 && copyin(addr + 1, &fam, 1) == 0 && fam == DARWIN_AF_INET6 && copyout(&fix, addr + 1, 1) == 0)
 		swapped = true;
 	error = sys_sendto(td, (struct sendto_args *)&a);
