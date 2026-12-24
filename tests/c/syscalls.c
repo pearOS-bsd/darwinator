@@ -576,6 +576,7 @@ int cmain(void)
 	  check("task_self_trap, host_self_trap, mach_reply_port, thread_self_trap give names", task == 0x203 && host == 0x1d03 && rp != 0 && th != 0 && rp != dmach(26, 0, 0, 0, 0, 0, 0), rp);
 	  { u64 addr = 0; i64 kr = dmach(10, (i64)task, (i64)&addr, 65536, 1, 0, 0);
 	    check("mach_vm_allocate (anywhere)", kr == 0 && addr != 0, kr);
+	    check("mach_vm_deallocate of nothing (address 0, size 0) succeeds", dmach(12, (i64)task, 0, 0, 0, 0, 0) == 0, 0);
 	    if (kr == 0) { *(volatile char *)addr = 5; check("  the memory is usable", *(volatile char *)addr == 5, 0);
 		    check("mach_vm_protect", dmach(14, (i64)task, (i64)addr, 65536, 0, 1, 0) == 0, 0);
 		    check("mach_vm_deallocate", dmach(12, (i64)task, (i64)addr, 65536, 0, 0, 0) == 0, 0); } }

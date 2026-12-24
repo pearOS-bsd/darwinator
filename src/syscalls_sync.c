@@ -393,7 +393,8 @@ darwin_mach_vm_deallocate(struct thread *td, struct darwin_args *uap)	/* (target
 {
 	struct munmap_args ma = { .addr = (void *)uap->a[1], .len = (size_t)uap->a[2] };
 
-	return (kr_of(td, sys_munmap(td, &ma)));
+	/* XNU: nothing to remove is success (libsecurityd frees the empty out of line data of an error reply); munmap(2) says EINVAL */
+	return (kr_of(td, ma.len == 0 ? 0 : sys_munmap(td, &ma)));
 }
 
 static int
