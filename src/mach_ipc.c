@@ -17,11 +17,13 @@
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/capsicum.h>
+#include <sys/ctype.h>
 #include <sys/eventhandler.h>
 #include <sys/sysctl.h>
 #include <sys/event.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/limits.h>
 #include <sys/lock.h>
@@ -58,6 +60,7 @@
 
 #include "darwinator.h"
 #include "iosurface.h"
+#include "ioreg.h"
 #include "net_xnu.h"
 
 /* the first two arguments of a call (amd64 rdi/rsi/rdx; abort_with_reason's reason and message are in rsi and rdx, x1 and x2 on arm64) */
@@ -149,6 +152,7 @@ struct kport {
 	int		count;			/* KP_SEM: the value */
 	struct kport	*dn_port;		/* a dead-name notification is sent here when this port dies (mach_port_request_notification) */
 	struct file	*fp;			/* KP_FILE: a fileport holds the open file */
+	void		*io;			/* KP_IOOBJ: the entry, iterator, connection or notification (struct ioobj) */
 	struct kport	*ns_port;		/* a no-more-senders notification (id 70) is sent here when no task has a send right to this port */
 	uint32_t	mscount;		/* the make-send count: send rights made from the receive right (MAKE_SEND), as XNU counts them */
 	uint32_t	ns_sync;		/* the no-more-senders request fires only once mscount >= this (XNU: ipc_port_nsrequest) */
@@ -367,6 +371,8 @@ kp_new(int kind)
 }
 
 static void kmsg_free(struct kmsg *m);
+struct ioobj;
+static void io_obj_free(struct ioobj *);
 static void mq_wake(struct kport *p);
 static void kmsg_discard(struct kmsg *m);
 static void kq_post(struct kport *p);
@@ -420,6 +426,12 @@ kp_unref(struct kport *p)
 	}
 	if (p->fp != NULL)
 		(void)fdrop(p->fp, curthread);
+	if (p->io != NULL) {
+		struct ioobj *o = p->io;
+
+		p->io = NULL;
+		io_obj_free(o);
+	}
 	if (p->intimers) {
 		mtx_lock(&timers_mtx);
 		if (p->intimers) { LIST_REMOVE(p, tlink); p->intimers = false; }
@@ -3105,174 +3117,508 @@ bootstrap_server(struct thread *td, struct ktask *t, struct kport *dest, struct 
 
 
 /*
- * The IOKit registry of this system: a table of nodes (the platform, the devices that programs ask for), the objects (an entry or an iterator) are ports of kind KP_IOOBJ.  The routines are the ones of
- * the kernel subsystem "iokit" (device.defs, 2800..2890, found with migcom): libIOKit of the Mac sends them to the port of host_get_io_main.  Enough for what the window server and the Dock look up;
- * a request that is not understood fails (and is logged at kern.darwinator.debug >= 1).
+ * The IOKit side of the kernel: the routines of the subsystem "iokit" (device.defs, 2800..2890) over the registry of ioreg.c, which libIOKit of the Mac sends to
+ * the port of host_get_io_main.  The kernel makes the platform, the power root domain, the network and the volumes of the system as darwinator presents it; the
+ * hardware of the machine (disks, USB, battery, display) is published by ioregd through sysctl kern.darwinator.ioreg.  A request that is not understood fails
+ * (and is logged at kern.darwinator.debug >= 1).
  */
-struct ionode { const char *name, *cls; int parent; const char *bsd; };
-static const struct ionode io_base_nodes[] = {
-	{ "Root", "IORegistryEntry", -1, NULL },
-	{ "VirtualMac", "IOPlatformExpertDevice", 0, NULL },
-	{ "IOHIDSystem", "IOHIDSystem", 1, NULL },
-	{ "IOResources", "IOResources", 0, NULL },
-	{ "IOSurfaceRoot", "IOSurfaceRoot", 1, NULL },
-	/* the disk of a Mac (what DiskArbitration and the Finder look for): the container disk3 with its volumes */
-	{ "APPLE SSD", "IOBlockStorageDevice", 1, NULL },
-	{ "AppleAPFSMedia", "IOMedia", 5, "disk3" },
-	{ "Macintosh HD", "IOMedia", 6, "disk3s4s1" },
-	{ "Data", "IOMedia", 6, "disk3s1" },
-	{ "Preboot", "IOMedia", 6, "disk3s2" },
-	{ "EFI System Partition", "IOMedia", 5, "efiesp" },
-	{ "Recovery", "IOMedia", 6, "disk3s3" },
-	{ "Untitled", "IOMedia", 6, "disk3s4" },
-	{ "Update", "IOMedia", 6, "disk3s5" },
-	{ "VM", "IOMedia", 6, "disk3s6" },
-	/* the GPU: Apple's Metal asks for IOAccelerator services, reads MetalPluginName / MetalPluginClassName and loads that driver bundle; ours is PearMetalDriver (github.com/pearOS-bsd/Metal) */
-	{ "pear-gpu", "IOAccelerator", 1, NULL },
-	/* the key store of the Mac (AppleKeyStore.kext): libaks / AppleKeyStore.framework opens it and calls its methods; src/applekeystore.c */
-	{ "AppleKeyStore", "AppleKeyStore", 3, NULL },
+#define	IO_KEY_KERNEL	(1ULL << 63)		/* keys of the kernel's own nodes; a publisher's keys are below */
+#define	IO_K(n)		(IO_KEY_KERNEL | (n))
+#define	IO_DEPTH	24
+
+enum { IO_ENTRY, IO_CONN, IO_ITER, IO_WALK, IO_NOTE, IO_INTEREST };
+struct io_frame { uint64_t *ids; int n, pos; };
+struct ioobj {
+	int			type;
+	uint64_t		node;			/* IO_ENTRY, IO_CONN, IO_INTEREST */
+	uint64_t		*ids;			/* IO_ITER, IO_NOTE: what is left to give */
+	int			n, pos, cap;
+	int			plane;			/* IO_WALK: IORegistryCreateIterator */
+	uint32_t		opts;
+	uint64_t		cur;
+	struct io_frame		frame[IO_DEPTH];
+	int			depth;
+	struct iotree		*match;			/* IO_NOTE */
+	uint32_t		ntype;			/* the type in the message: 100 publish, 101 matched, 102 terminated; 0 for an interest in general */
+	bool			armed, general;
+	struct kport		*wake, *self;
+	uint64_t		ref[8];
+	LIST_ENTRY(ioobj)	link;			/* IO_NOTE and IO_INTEREST: who is told */
 };
-#define	IO_NBASE	((int)nitems(io_base_nodes))
-#define	IO_MAXNODES	(IO_NBASE + 1 + 2 * 8)
-#define	IO_NNODES	io_nnodes
-/* the registry is the table above plus the network: IONetworkStack and, for each Ethernet interface, an IOEthernetController with its IOEthernetInterface (rebuilt at each request) */
-static struct ionode io_nodes[IO_MAXNODES];
-static int io_nnodes;
-static char io_dynname[2 * 8][16];
+static LIST_HEAD(, ioobj) io_watchers = LIST_HEAD_INITIALIZER(io_watchers);
+static bool io_ready;
 static struct nxnu_ioif io_netif[8];
 static int io_nnetif;
-#define	IO_ITER_BASE	0x1000
-#define	IO_ITER_N	128
-#define	IO_CONN_BASE	0x2000			/* a connection (a user client made by io_service_open_extended): the node is kpid - IO_CONN_BASE */
-static struct { int list[16]; int n, pos; } io_iters[IO_ITER_N];
-static int io_iter_next_slot;
 
 static void
-io_net_refresh(void)
+io_obj_free(struct ioobj *o)
 {
-	int i, n;
+	int i;
 
-	memcpy(io_nodes, io_base_nodes, sizeof(io_base_nodes));
-	io_nnodes = IO_NBASE;
-	io_nodes[io_nnodes++] = (struct ionode){ "IONetworkStack", "IONetworkStack", 3, NULL };		/* below IOResources */
-	io_nnetif = n = nxnu_io_ifaces(io_netif, 8);
-	for (i = 0; i < n; i++) {
-		strlcpy(io_dynname[2 * i], "Ethernet Controller", 16);
-		strlcpy(io_dynname[2 * i + 1], io_netif[i].name, 16);
-		int ctl = io_nnodes;
-
-		io_nodes[io_nnodes++] = (struct ionode){ io_dynname[2 * i], "IOEthernetController", 1, NULL };
-		io_nodes[io_nnodes++] = (struct ionode){ io_dynname[2 * i + 1], "IOEthernetInterface", ctl, NULL };
-	}
-}
-
-/* the interface of a node of class IOEthernetInterface */
-static const struct nxnu_ioif *
-io_netif_of(int node)
-{
-	int k = node - IO_NBASE - 1;
-
-	if (k < 0 || (k & 1) == 0 || k / 2 >= io_nnetif)
-		return (NULL);
-	return (&io_netif[k / 2]);
-}
-
-static bool
-io_node_matches(int i, const char *cls)
-{
-	return (strcmp(io_nodes[i].cls, cls) == 0 || strcmp(io_nodes[i].name, cls) == 0);
-}
-
-/* the text of the value of a key in a matching dictionary in XML: <key>K</key><string>V</string> */
-static bool
-io_xml_value(const char *xml, const char *key, char *val, size_t vsz)
-{
-	char pat[96];
-	const char *p, *q;
-
-	snprintf(pat, sizeof(pat), "<key>%s</key><string>", key);
-	if ((p = strstr(xml, pat)) == NULL)
-		return (false);
-	p += strlen(pat);
-	if ((q = strstr(p, "</string>")) == NULL || (size_t)(q - p) >= vsz)
-		return (false);
-	memcpy(val, p, q - p); val[q - p] = 0;
-	return (true);
-}
-
-/* a matching dictionary in the binary form of OSSerialize (the signature 0xd3, then words: the type in 0x7f000000, the length in the low bits, the end in 0x80000000; the strings are padded to 4): the value that follows the key */
-static bool
-io_bin_value(const uint8_t *b, uint32_t len, const char *key, char *val, size_t vsz)
-{
-	uint32_t pos = 4, w, l;
-	bool take = false;
-
-	if (len < 8 || rd32(b, 0) != 0xd3)
-		return (false);
-	while (pos + 4 <= len) {
-		uint32_t ty;
-
-		w = rd32(b, pos); pos += 4;
-		l = w & 0xffffff;
-		ty = (w >> 24) & 0x7f;
-		if (ty == 0x08 || ty == 0x09) {			/* a symbol or a string (the length includes the NUL) */
-			if (pos + l > len) return (false);
-			if (take) { if (l >= vsz) return (false); memcpy(val, b + pos, l); val[l] = 0; return (true); }
-			if (l == strlen(key) + 1 && memcmp(b + pos, key, l) == 0) take = true;
-			pos += (l + 3) & ~3u;
-		} else if (ty == 0x0a) {			/* data */
-			pos += (l + 3) & ~3u;
-		} else if (ty == 0x04) {			/* a number: 8 bytes of data */
-			pos += 8;
-		}						/* a dictionary (1), array (2), set (3): the count, the members follow; a boolean (0x0b) or an object (0x0c): nothing */
-		if (ty != 0x08 && ty != 0x09) take = false;
-	}
-	return (false);
-}
-
-
-/* the number that follows a key in a binary matching dictionary (IORegistryEntryIDMatching: { IORegistryEntryID = n }): the same walk as io_bin_value, the value is a number object (type 4: 8 bytes of data) */
-static bool
-io_bin_number(const uint8_t *b, uint32_t len, const char *key, uint64_t *val)
-{
-	uint32_t pos = 4, w, l;
-	bool take = false;
-
-	if (len < 8 || rd32(b, 0) != 0xd3)
-		return (false);
-	while (pos + 4 <= len) {
-		uint32_t ty;
-
-		w = rd32(b, pos); pos += 4;
-		l = w & 0xffffff;
-		ty = (w >> 24) & 0x7f;
-		if (ty == 0x08 || ty == 0x09) {
-			if (pos + l > len) return (false);
-			take = (l == strlen(key) + 1 && memcmp(b + pos, key, l) == 0);
-			pos += (l + 3) & ~3u;
-			continue;
-		} else if (ty == 0x0a) {
-			pos += (l + 3) & ~3u;
-		} else if (ty == 0x04) {
-			if (take && pos + 8 <= len) { *val = (uint64_t)rd32(b, pos) | ((uint64_t)rd32(b, pos + 4) << 32); return (true); }
-			pos += 8;
-		}
-		take = false;
-	}
-	return (false);
+	if (o == NULL)
+		return;
+	if (o->type == IO_NOTE || o->type == IO_INTEREST)
+		LIST_REMOVE(o, link);
+	if (o->wake != NULL)
+		kp_unref(o->wake);
+	for (i = 0; i < o->depth; i++)
+		free(o->frame[i].ids, M_DARWIN_IPC);
+	free(o->ids, M_DARWIN_IPC);
+	ior_tree_free(o->match);
+	free(o, M_DARWIN_IPC);
 }
 
 static struct kport *
-io_new_iter(int *list, int n)
+io_new_obj(int type, uint64_t node)
 {
-	struct kport *ip = kp_new(KP_IOOBJ);
-	int slot = io_iter_next_slot++ % IO_ITER_N, i;
+	struct kport *p = kp_new(KP_IOOBJ);
+	struct ioobj *o = malloc(sizeof(*o), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 
-	io_iters[slot].n = n > 16 ? 16 : n; io_iters[slot].pos = 0;
-	for (i = 0; i < io_iters[slot].n; i++) io_iters[slot].list[i] = list[i];
-	ip->kpid = IO_ITER_BASE + slot;
-	return (ip);
+	o->type = type; o->node = node; o->self = p;
+	p->io = o;
+	return (p);
 }
+
+static void
+io_obj_add(struct ioobj *o, uint64_t id)
+{
+	if (o->pos > 0 && o->pos == o->n)
+		o->pos = o->n = 0;
+	if (o->n == o->cap) {
+		int cap = o->cap ? o->cap * 2 : 8;
+
+		o->ids = realloc(o->ids, (size_t)cap * sizeof(*o->ids), M_DARWIN_IPC, M_WAITOK);
+		o->cap = cap;
+	}
+	o->ids[o->n++] = id;
+}
+
+/* ---- notifications (IOUserClient.cpp of xnu: IOServiceUserNotification, IOServiceMessageUserNotification) ---- */
+
+/* the message of kOSNotificationMessageID to the wake port; the local port is the notification itself (libIOKit reads it as the iterator) */
+static void
+io_ping(struct ioobj *o, struct kport *provider, uint32_t type, const void *content, size_t clen)
+{
+	struct kport *w = o->wake;
+	struct kmsg *r;
+	uint8_t *d;
+	size_t hdr, size;
+
+	if (darwin_debug >= 1)
+		printf("darwinator: IOKit: notification type %u to port %p (dead %d set %p)\n", type, w, w != NULL ? (int)w->dead : -1, w != NULL ? w->set : NULL);
+	if (w == NULL || w->dead)
+		return;
+	hdr = provider != NULL ? 40 : 24;		/* with a provider: body (count 1) and a port descriptor */
+	size = hdr + 8 + sizeof(o->ref) + clen;
+	r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->data = d = malloc(size, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->size = size;
+	wr32(d, 0, 19 /* COPY_SEND */ | (MM_MOVE_SEND << 8) | (provider != NULL ? MACH_MSGH_BITS_COMPLEX : 0));
+	wr32(d, 4, size);
+	wr32(d, 20, 53);				/* kOSNotificationMessageID */
+	if (provider != NULL) {
+		wr32(d, 24, 1);
+		d[28 + 10] = MM_MOVE_SEND; d[28 + 11] = 0;
+		r->carry[0].port = provider; provider->refs++; r->carry[0].disp = MM_MOVE_SEND; r->carry[0].nameoff = 28;
+		r->ncarry = 1;
+	}
+	wr32(d, hdr, provider != NULL ? 1096 : 0);	/* OSNotificationHeader64.size */
+	wr32(d, hdr + 4, type);
+	memcpy(d + hdr + 8, o->ref, sizeof(o->ref));
+	if (clen > 0)
+		memcpy(d + hdr + 8 + sizeof(o->ref), content, clen);
+	r->reply.port = o->self; o->self->refs++; r->reply.disp = MM_MOVE_SEND;
+	MQ_ENQ(&w->q, r);
+	w->qn++; kq_post(w);
+	mq_wake(w);
+}
+
+static void
+io_published(struct ior_node *node)
+{
+	struct ioobj *o;
+
+	LIST_FOREACH(o, &io_watchers, link) {
+		if (o->type != IO_NOTE || o->ntype == 102 || !ior_match(node, ior_tree_root(o->match)))
+			continue;
+		io_obj_add(o, node->id);
+		if (o->armed) { o->armed = false; io_ping(o, NULL, o->ntype, NULL, 0); }
+	}
+}
+
+/* an interest message: IOServiceInterestContent64 (the type, the argument) */
+static void
+io_interest(uint64_t id, uint32_t msg, uint64_t arg)
+{
+	struct ioobj *o;
+	uint8_t c[12];
+
+	memcpy(c, &msg, 4); memcpy(c + 4, &arg, 8);
+	LIST_FOREACH(o, &io_watchers, link) {
+		struct kport *prov;
+
+		if (o->type != IO_INTEREST || o->node != id || !o->general)
+			continue;
+		prov = io_new_obj(IO_ENTRY, id);
+		io_ping(o, prov, 160 /* kIOServiceMessageNotificationType */, c, sizeof(c));
+		kp_unref(prov);
+	}
+}
+
+static void
+io_terminate(uint64_t key)
+{
+	uint64_t *gone = malloc(IOR_MAXNODES * sizeof(*gone), M_DARWIN_IPC, M_WAITOK);
+	int i, n = ior_terminate(key, gone, IOR_MAXNODES);
+
+	for (i = 0; i < n; i++) {
+		struct ior_node *node = ior_by_id(gone[i]);
+		struct ioobj *o;
+
+		if (node == NULL)
+			continue;
+		io_interest(node->id, 0xe0000010u /* kIOMessageServiceIsTerminated */, 0);
+		LIST_FOREACH(o, &io_watchers, link) {
+			bool m;
+
+			if (o->type != IO_NOTE || o->ntype != 102)
+				continue;
+			node->terminated = false;			/* matched as it was */
+			m = ior_match(node, ior_tree_root(o->match));
+			node->terminated = true;
+			if (!m)
+				continue;
+			io_obj_add(o, node->id);
+			if (o->armed) { o->armed = false; io_ping(o, NULL, 102, NULL, 0); }
+		}
+	}
+	free(gone, M_DARWIN_IPC);
+}
+
+/* ---- the nodes of the kernel ---- */
+
+static void
+io_add(uint64_t key, uint64_t service, uint64_t power, uint64_t tree, const char *name, const char *cls, struct iob *b)
+{
+	uint64_t par[IOR_NPLANES] = { service, power, tree, 0 };
+	uint8_t empty[16];
+	struct iob e;
+	struct ior_node *n;
+	bool isnew;
+
+	if (b == NULL) { iob_init(&e, empty, sizeof(empty)); iob_dict(&e, 0, true); b = &e; }
+	n = ior_put(key, par, name, cls, NULL, b->b, b->n, &isnew);
+	if (n == NULL)
+		printf("darwinator: IOKit: node %s was not made\n", name);
+	else if (isnew)
+		io_published(n);
+}
+
+/* a value of the loader's environment (SMBIOS), "" when there is none */
+static void
+io_kenv(const char *name, char *out, size_t len)
+{
+	char *v = kern_getenv(name);
+
+	strlcpy(out, v != NULL ? v : "", len);
+	freeenv(v);
+}
+
+static void
+io_platform(uint8_t *buf, size_t len)
+{
+	char uuid[64], serial[64], product[64], maker[64];
+	struct iob b;
+
+	io_kenv("smbios.system.uuid", uuid, sizeof(uuid));
+	io_kenv("smbios.system.serial", serial, sizeof(serial));
+	io_kenv("smbios.system.product", product, sizeof(product));
+	io_kenv("smbios.system.maker", maker, sizeof(maker));
+	if (product[0] == 0) strlcpy(product, "VirtualMac", sizeof(product));
+	if (uuid[0] == 0)			/* no SMBIOS value: the host id of this installation */
+		strlcpy(uuid, prison0.pr_hostuuid, sizeof(uuid));
+	for (char *p = uuid; *p != 0; p++) *p = toupper(*p);
+	iob_init(&b, buf, len);
+	iob_dict(&b, serial[0] != 0 ? 5 : 4, true);
+	iob_key(&b, "IOPlatformUUID"); iob_str(&b, uuid, false);
+	if (serial[0] != 0) { iob_key(&b, "IOPlatformSerialNumber"); iob_str(&b, serial, false); }
+	iob_key(&b, "model"); iob_data(&b, product, strlen(product) + 1, false);
+	iob_key(&b, "manufacturer"); iob_data(&b, maker, strlen(maker) + 1, false);
+	iob_key(&b, "compatible"); iob_data(&b, product, strlen(product) + 1, true);
+	io_add(IO_K(IOR_KEY_PLATFORM), IO_K(IOR_KEY_ROOT), 0, IO_K(IOR_KEY_ROOT), product, "IOPlatformExpertDevice", &b);
+}
+
+/*
+ * The volumes of the system as darwinator's statfs presents them to Mac programs (syscalls_event.c): the APFS container disk3 with its volumes, the device
+ * numbers the ones that statfs gives for their mount points (16777231 = 1,15 for "/"), the content the GPT types of APFS and of an EFI system partition.  The
+ * disks of the machine itself (disk0 ...) are published by ioregd next to it.
+ */
+static const struct io_media { const char *bsd, *name; int parent, minor; const char *content; } io_media[] = {
+	{ "disk3", "AppleAPFSMedia", -1, 4, "EF57347C-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s4s1", "Macintosh HD", 0, 15, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s1", "Data", 0, 9, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s2", "Preboot", 0, 10, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s3", "Recovery", 0, 11, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s4", "Untitled", 0, 12, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s5", "Update", 0, 14, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "disk3s6", "VM", 0, 13, "41504653-0000-11AA-AA11-00306543ECAC" },
+	{ "efiesp", "EFI System Partition", -1, 2, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" },
+};
+
+static void
+io_protocol(struct iob *b, bool last)
+{
+	iob_key(b, "Protocol Characteristics"); iob_dict(b, 2, last);
+	iob_key(b, "Physical Interconnect"); iob_str(b, "Virtual Interface", false);
+	iob_key(b, "Physical Interconnect Location"); iob_str(b, "Internal", true);
+}
+
+static void
+io_system_volumes(uint8_t *buf, size_t len)
+{
+	struct mount *mp = rootvnode != NULL ? rootvnode->v_mount : NULL;
+	uint64_t size = mp != NULL ? (uint64_t)mp->mnt_stat.f_blocks * mp->mnt_stat.f_bsize : 0;	/* the volumes share the container */
+	struct iob b;
+	int i;
+
+	iob_init(&b, buf, len);
+	iob_dict(&b, 2, true);
+	io_protocol(&b, false);
+	iob_key(&b, "Device Characteristics"); iob_dict(&b, 1, true);
+	iob_key(&b, "Product Name"); iob_str(&b, "APPLE SSD", true);
+	io_add(IO_K(100), IO_K(IOR_KEY_PLATFORM), 0, 0, "APPLE SSD", "IOBlockStorageDevice", &b);
+	for (i = 0; i < (int)nitems(io_media); i++) {
+		const struct io_media *m = &io_media[i];
+		bool whole = m->parent < 0 && strcmp(m->bsd, "disk3") == 0;
+
+		iob_init(&b, buf, len);
+		iob_dict(&b, 16, true);
+		iob_key(&b, "BSD Name"); iob_str(&b, m->bsd, false);
+		iob_key(&b, "BSD Major"); iob_num(&b, 1, 32, false);
+		iob_key(&b, "BSD Minor"); iob_num(&b, m->minor, 32, false);
+		iob_key(&b, "BSD Unit"); iob_num(&b, 3, 32, false);
+		iob_key(&b, "Content"); iob_str(&b, m->content, false);
+		iob_key(&b, "Content Hint"); iob_str(&b, m->content, false);
+		iob_key(&b, "Preferred Block Size"); iob_num(&b, 4096, 64, false);
+		iob_key(&b, "Size"); iob_num(&b, size, 64, false);
+		iob_key(&b, "Removable"); iob_bool(&b, false, false);
+		iob_key(&b, "Ejectable"); iob_bool(&b, false, false);
+		iob_key(&b, "Writable"); iob_bool(&b, true, false);
+		iob_key(&b, "Leaf"); iob_bool(&b, !whole, false);
+		iob_key(&b, "Whole"); iob_bool(&b, whole, false);
+		iob_key(&b, "Open"); iob_bool(&b, false, false);
+		iob_key(&b, "IOMediaIcon"); iob_dict(&b, 2, false);
+		iob_key(&b, "CFBundleIdentifier"); iob_str(&b, "com.apple.iokit.IOStorageFamily", false);
+		iob_key(&b, "IOBundleResourceFile"); iob_str(&b, "Internal.icns", true);
+		io_protocol(&b, true);
+		io_add(IO_K(101 + i), m->parent < 0 ? IO_K(100) : IO_K(101 + m->parent), 0, 0, m->name, "IOMedia", &b);
+	}
+}
+
+/* the interfaces that are there now: one IOEthernetController with its IOEthernetInterface each, with the properties configd reads */
+static void
+io_net_sync(void)
+{
+	struct nxnu_ioif now[8];
+	int i, j, n;
+	uint8_t buf[768];
+	struct iob b;
+
+	n = nxnu_io_ifaces(now, 8);
+	for (i = 0; i < io_nnetif; i++) {
+		for (j = 0; j < n && strcmp(now[j].name, io_netif[i].name) != 0; j++)
+			;
+		if (j == n)
+			io_terminate(IO_K(0x1000 + 2 * (uint64_t)io_netif[i].index));
+	}
+	for (i = 0; i < n; i++) {
+		struct nxnu_ioif *f = &now[i];
+		uint64_t ctl = IO_K(0x1000 + 2 * (uint64_t)f->index);
+
+		for (j = 0; j < io_nnetif && memcmp(&io_netif[j], f, sizeof(*f)) != 0; j++)
+			;
+		if (j < io_nnetif)
+			continue;
+		iob_init(&b, buf, sizeof(buf));
+		iob_dict(&b, 3, true);
+		iob_key(&b, "IOBuiltin"); iob_bool(&b, true, false);
+		iob_key(&b, "IOModel"); iob_str(&b, "Ethernet", false);
+		iob_key(&b, "IOLocation"); iob_str(&b, "", true);
+		io_add(ctl, IO_K(IOR_KEY_PLATFORM), 0, 0, "Ethernet Controller", "IOEthernetController", &b);
+		iob_init(&b, buf, sizeof(buf));
+		iob_dict(&b, 15, true);
+		iob_key(&b, "BSD Name"); iob_str(&b, f->name, false);
+		iob_key(&b, "IOInterfaceNamePrefix"); iob_str(&b, f->prefix, false);
+		iob_key(&b, "IOInterfaceType"); iob_num(&b, 6, 8, false);
+		iob_key(&b, "IOInterfaceUnit"); iob_num(&b, f->unit, 64, false);
+		iob_key(&b, "IOPrimaryInterface"); iob_bool(&b, f->primary, false);
+		iob_key(&b, "IOBuiltin"); iob_bool(&b, true, false);
+		iob_key(&b, "IOMACAddress"); iob_data(&b, f->mac, 6, false);
+		iob_key(&b, "IOLocation"); iob_str(&b, "", false);
+		iob_key(&b, "IOMaxTransferUnit"); iob_num(&b, f->mtu, 32, false);
+		iob_key(&b, "IOInterfaceFlags"); iob_num(&b, f->flags, 16, false);
+		iob_key(&b, "IOInterfaceState"); iob_num(&b, 3, 32, false);
+		iob_key(&b, "IOControllerEnabled"); iob_bool(&b, true, false);
+		iob_key(&b, "IOLinkActiveCount"); iob_num(&b, 0, 32, false);
+		iob_key(&b, "IOMediaAddressLength"); iob_num(&b, 6, 8, false);
+		iob_key(&b, "IOMediaHeaderLength"); iob_num(&b, 14, 8, true);
+		io_add(IO_K(0x1001 + 2 * (uint64_t)f->index), ctl, 0, 0, f->name, "IOEthernetInterface", &b);
+	}
+	memcpy(io_netif, now, sizeof(now[0]) * n);
+	io_nnetif = n;
+}
+
+/* the registry is made at the first use (the root file system is there) */
+static void
+io_init(void)
+{
+	uint8_t *buf;
+	struct iob b;
+
+	if (io_ready) {
+		io_net_sync();
+		return;
+	}
+	io_ready = true;
+	buf = malloc(2048, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	io_add(IO_K(IOR_KEY_ROOT), 0, 0, 0, "Root", "IORegistryEntry", NULL);
+	io_platform(buf, 2048);
+	io_add(IO_K(IOR_KEY_RESOURCES), IO_K(IOR_KEY_PLATFORM), 0, 0, "IOResources", "IOResources", NULL);
+	io_add(IO_K(10), IO_K(IOR_KEY_RESOURCES), 0, 0, "IOHIDSystem", "IOHIDSystem", NULL);
+	io_add(IO_K(11), IO_K(IOR_KEY_RESOURCES), 0, 0, "IOSurfaceRoot", "IOSurfaceRoot", NULL);
+	/* the key store of the Mac (AppleKeyStore.kext): libaks / AppleKeyStore.framework opens it and calls its methods; src/applekeystore.c */
+	io_add(IO_K(12), IO_K(IOR_KEY_RESOURCES), 0, 0, "AppleKeyStore", "AppleKeyStore", NULL);
+	io_add(IO_K(13), IO_K(IOR_KEY_RESOURCES), 0, 0, "IONetworkStack", "IONetworkStack", NULL);
+	/* the GPU: Apple's Metal asks for IOAccelerator services, reads MetalPluginName / MetalPluginClassName and loads that driver bundle (github.com/pearOS-bsd/Metal) */
+	iob_init(&b, buf, 2048);
+	iob_dict(&b, 2, true);
+	iob_key(&b, "MetalPluginName"); iob_str(&b, "PearMetalDriver", false);
+	iob_key(&b, "MetalPluginClassName"); iob_str(&b, "PearMTLDevice", true);
+	io_add(IO_K(IOR_KEY_GPU), IO_K(IOR_KEY_PLATFORM), 0, 0, "pear-gpu", "IOAccelerator", &b);
+	/* the power planes of a Mac: IORootParent, IOPowerConnection, IOPMrootDomain (IOKit/POWER.md) */
+	iob_init(&b, buf, 2048);
+	iob_dict(&b, 6, true);
+	iob_key(&b, "IOUserClientClass"); iob_str(&b, "RootDomainUserClient", false);
+	iob_key(&b, "IOSleepSupported"); iob_bool(&b, true, false);
+	iob_key(&b, "System Capabilities"); iob_num(&b, 15, 32, false);
+	iob_key(&b, "IOPMUserIsActive"); iob_bool(&b, true, false);
+	iob_key(&b, "SleepDisabled"); iob_bool(&b, false, false);
+	iob_key(&b, "IOPowerManagement"); iob_dict(&b, 3, true);
+	iob_key(&b, "CurrentPowerState"); iob_num(&b, 4, 32, false);
+	iob_key(&b, "MaxPowerState"); iob_num(&b, 4, 32, false);
+	iob_key(&b, "CapabilityFlags"); iob_num(&b, 2, 32, true);
+	io_add(IO_K(20), IO_K(IOR_KEY_PLATFORM), 0, 0, "IOPMrootDomain", "IOPMrootDomain", &b);
+	io_add(IO_K(21), IO_K(20), IO_K(IOR_KEY_ROOT), 0, "IORootParent", "IORootParent", NULL);
+	io_add(IO_K(22), 0, IO_K(21), 0, "IOPowerConnection", "IOPowerConnection", NULL);
+	{						/* the root domain below the connection in the IOPower plane */
+		struct ior_node *rd = ior_by_key(IO_K(20));
+
+		if (rd != NULL) rd->parent[1] = ior_by_key(IO_K(22))->id;
+	}
+	io_system_volumes(buf, 2048);
+	free(buf, M_DARWIN_IPC);
+	io_net_sync();
+}
+
+/* a record of ioregd (sysctl kern.darwinator.ioreg): the lock is held */
+static int
+io_record(const struct ior_record *r, const uint8_t *props)
+{
+	static uint64_t mine[IOR_MAXNODES];
+	static int nmine;
+	uint64_t par[IOR_NPLANES];
+	struct ior_node *n;
+	uint8_t *p;
+	size_t plen = r->plen;
+	bool isnew;
+	int i;
+
+	io_init();
+	if (r->magic != IOR_MAGIC || (r->key & IO_KEY_KERNEL) != 0 || (r->key != 0 && r->key < IOR_KEY_PUBLISHER))
+		return (EINVAL);
+	switch (r->op) {
+	case IOR_OP_RESET:
+		for (i = 0; i < nmine; i++)
+			io_terminate(mine[i]);
+		nmine = 0;
+		return (0);
+	case IOR_OP_TERMINATE:
+		io_terminate(r->key);
+		for (i = 0; i < nmine; i++)
+			if (mine[i] == r->key) mine[i--] = mine[--nmine];
+		return (0);
+	case IOR_OP_MESSAGE:
+		if (r->key == 0)
+			return (0);
+		if ((n = ior_by_key(r->key)) == NULL)
+			return (ENOENT);
+		io_interest(n->id, (uint32_t)r->rdev, 0);
+		return (0);
+	case IOR_OP_PUBLISH:
+		break;
+	default:
+		return (EINVAL);
+	}
+	if (r->key == 0)
+		return (EINVAL);
+	for (i = 0; i < IOR_NPLANES; i++)		/* 1, 2, 3 are the kernel's Root, platform and resources */
+		par[i] = r->parent[i] != 0 && r->parent[i] < IOR_KEY_PUBLISHER ? IO_K(r->parent[i]) : r->parent[i];
+	p = malloc(plen + 64, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	memcpy(p, props, plen);
+	if (r->rdev != 0 && plen >= 8 && (rd32(p, 4) & 0x7f000000u) == IOS_DICT && (rd32(p, 4) & 0xffffff) > 0) {
+		/* a medium: its device numbers as a Darwin program sees them in st_rdev, put in front of the dictionary */
+		uint32_t dn = (uint32_t)darwin_from_dev((dev_t)r->rdev);
+		uint8_t add[64];
+		struct iob b;
+
+		iob_init(&b, add, sizeof(add));
+		iob_key(&b, "BSD Major"); iob_num(&b, dn >> 24, 32, false);
+		iob_key(&b, "BSD Minor"); iob_num(&b, dn & 0xffffff, 32, false);
+		memmove(p + 8 + b.n - 4, p + 8, plen - 8);
+		memcpy(p + 8, add + 4, b.n - 4);
+		plen += b.n - 4;
+		wr32(p, 4, rd32(p, 4) + 2);
+	}
+	n = ior_put(r->key, par, r->name, r->cls, r->location, p, plen, &isnew);
+	free(p, M_DARWIN_IPC);
+	if (n == NULL)
+		return (EINVAL);
+	if (isnew) {
+		if (nmine < IOR_MAXNODES) mine[nmine++] = r->key;
+		io_published(n);
+	}
+	return (0);
+}
+
+static int
+sysctl_darwin_ioreg(SYSCTL_HANDLER_ARGS)
+{
+	struct ior_record *r;
+	uint8_t *buf;
+	size_t len = req->newlen;
+	int error;
+
+	if (req->newptr == NULL)
+		return (0);
+	if (len < sizeof(*r) || len > sizeof(*r) + 65536)
+		return (EINVAL);
+	buf = malloc(len + 1, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	if ((error = SYSCTL_IN(req, buf, len)) == 0) {
+		r = (struct ior_record *)buf;
+		r->name[sizeof(r->name) - 1] = r->cls[sizeof(r->cls) - 1] = r->location[sizeof(r->location) - 1] = 0;
+		if (r->plen != len - sizeof(*r))
+			error = EINVAL;
+		else {
+			sx_xlock(&km_sx);
+			error = io_record(r, buf + sizeof(*r));
+			sx_xunlock(&km_sx);
+		}
+	}
+	free(buf, M_DARWIN_IPC);
+	return (error);
+}
+SYSCTL_DECL(_kern_darwinator);
+SYSCTL_PROC(_kern_darwinator, OID_AUTO, ioreg, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_MPSAFE, NULL, 0, sysctl_darwin_ioreg, "", "I/O Kit registry: records of ioregd (ioreg.h)");
 
 /* a reply with the one out parameter of the type io_name_t / io_string_t: the offset (0), the count and the bytes */
 static void
@@ -3306,199 +3652,6 @@ io_reply_null_port(struct kmsg *m, int id)
 	rp->qn++; kq_post(rp);
 	mq_wake(rp);
 }
-
-/* the request has the form NDR(8) + offset(4) + count(4) + the string at 40: the string of an inband parameter */
-static const char *
-io_req_string(struct kmsg *m, uint32_t at)
-{
-	static char tmp[512];
-	uint32_t cnt;
-
-	if (m->size < at + 8)
-		return ("");
-	cnt = rd32(m->data, at + 4);
-	if (cnt > 511 || at + 8 + cnt > m->size)
-		return ("");
-	memcpy(tmp, m->data + at + 8, cnt); tmp[cnt] = 0;
-	return (tmp);
-}
-
-
-/*
- * io_registry_entry_get_property_bin_buf (2889): the value of a property of a node in OSSerialize's binary form (IOKit's kOSSerializeBinarySignature 0xd3 and one word for each object:
- * type | length, the last object of a collection has 0x80000000; symbols and strings are NUL terminated and padded to 4).  Only what a Mac program asks the disks for is known.
- */
-struct ioser { uint8_t *b; size_t n; };
-static void ios_w32(struct ioser *s, uint32_t v) { memcpy(s->b + s->n, &v, 4); s->n += 4; }
-static void
-ios_str(struct ioser *s, uint32_t type, const char *str, bool last)
-{
-	size_t l = strlen(str) + (type == 0x08000000u ? 1 : 0);	/* the length counts the NUL of a symbol (a key), not of a string (IOCFUnserializeBinary) */
-
-	ios_w32(s, type | (uint32_t)l | (last ? 0x80000000u : 0));
-	memset(s->b + s->n, 0, roundup2(l + 1, 4)); memcpy(s->b + s->n, str, strlen(str)); s->n += roundup2(l, 4);
-}
-static void ios_data(struct ioser *s, const void *d, uint32_t len, bool last) { ios_w32(s, 0x0a000000u | len | (last ? 0x80000000u : 0)); memset(s->b + s->n, 0, roundup2(len, 4)); memcpy(s->b + s->n, d, len); s->n += roundup2(len, 4); }
-static void ios_bool(struct ioser *s, bool v, bool last) { ios_w32(s, 0x0b000000u | (v ? 1 : 0) | (last ? 0x80000000u : 0)); }
-static void ios_num(struct ioser *s, uint64_t v, bool last) { ios_w32(s, 0x04000000u | 64 | (last ? 0x80000000u : 0)); memcpy(s->b + s->n, &v, 8); s->n += 8; }
-static void ios_dict(struct ioser *s, uint32_t count, bool last) { ios_w32(s, 0x01000000u | count | (last ? 0x80000000u : 0)); }
-
-/*
- * The media of the disk of the table above: the device numbers are the ones that statfs gives for their mount points (16777231 = 1,15 for "/", see syscalls_event.c), the content GUIDs the ones of
- * the GPT partition types (APFS container, APFS volume, EFI system partition).  DiskArbitration needs every one of these properties to make a disk of an IOMedia.
- */
-static const struct io_media { const char *bsd; int minor; const char *content; } io_media_of[] = {
-	{ "disk3", 4, "EF57347C-0000-11AA-AA11-00306543ECAC" },
-	{ "disk3s4s1", 15, "41504653-0000-11AA-AA11-00306543ECAC" },
-	{ "disk3s1", 9, "41504653-0000-11AA-AA11-00306543ECAC" },
-	{ "disk3s2", 10, "41504653-0000-11AA-AA11-00306543ECAC" },
-	{ "efiesp", 2, "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" },
-	{ "disk3s3", 11, "41504653-0000-11AA-AA11-00306543ECAC" },
-	{ "disk3s4", 12, "41504653-0000-11AA-AA11-00306543ECAC" },
-	{ "disk3s5", 14, "41504653-0000-11AA-AA11-00306543ECAC" },
-	{ "disk3s6", 13, "41504653-0000-11AA-AA11-00306543ECAC" },
-};
-
-/* the size of every volume is the one of the root file system (the volumes of a Mac share their container) */
-static uint64_t
-io_media_size(void)
-{
-	struct mount *mp = rootvnode != NULL ? rootvnode->v_mount : NULL;
-
-	return (mp != NULL ? (uint64_t)mp->mnt_stat.f_blocks * mp->mnt_stat.f_bsize : 0);
-}
-
-/* the value of one property of a node into s; false when the node has no such property */
-static bool
-io_property_value(struct ioser *s, int node, const char *key, bool last)
-{
-	const struct io_media *md = NULL;
-	bool whole;
-	int i;
-
-	if (strcmp(io_nodes[node].cls, "IOEthernetInterface") == 0) {
-		const struct nxnu_ioif *f = io_netif_of(node);
-
-		if (f == NULL) return (false);
-		if (strcmp(key, "BSD Name") == 0) ios_str(s, 0x09000000u, f->name, last);
-		else if (strcmp(key, "IOInterfaceNamePrefix") == 0) ios_str(s, 0x09000000u, f->prefix, last);
-		else if (strcmp(key, "IOInterfaceType") == 0) ios_num(s, 6, last);
-		else if (strcmp(key, "IOInterfaceUnit") == 0) ios_num(s, f->unit, last);
-		else if (strcmp(key, "IOPrimaryInterface") == 0) ios_bool(s, f->primary, last);
-		else if (strcmp(key, "IOBuiltin") == 0) ios_bool(s, true, last);
-		else if (strcmp(key, "IOMACAddress") == 0) ios_data(s, f->mac, 6, last);
-		else if (strcmp(key, "IOLocation") == 0) ios_str(s, 0x09000000u, "", last);
-		else if (strcmp(key, "IOMaxTransferUnit") == 0) ios_num(s, f->mtu, last);
-		else if (strcmp(key, "IOInterfaceFlags") == 0) ios_num(s, f->flags, last);
-		else if (strcmp(key, "IOInterfaceState") == 0) ios_num(s, 3, last);
-		else if (strcmp(key, "IOControllerEnabled") == 0) ios_bool(s, true, last);
-		else if (strcmp(key, "IOLinkActiveCount") == 0) ios_num(s, 0, last);
-		else if (strcmp(key, "IOMediaAddressLength") == 0) ios_num(s, 6, last);
-		else if (strcmp(key, "IOMediaHeaderLength") == 0) ios_num(s, 14, last);
-		else return (false);
-		return (true);
-	}
-	if (strcmp(io_nodes[node].cls, "IOEthernetController") == 0) {
-		if (strcmp(key, "IOBuiltin") == 0) ios_bool(s, true, last);
-		else if (strcmp(key, "IOModel") == 0) ios_str(s, 0x09000000u, "Virtual Ethernet", last);
-		else if (strcmp(key, "IOLocation") == 0) ios_str(s, 0x09000000u, "", last);
-		else return (false);
-		return (true);
-	}
-	for (i = 0; io_nodes[node].bsd != NULL && i < (int)nitems(io_media_of); i++)
-		if (strcmp(io_media_of[i].bsd, io_nodes[node].bsd) == 0) md = &io_media_of[i];
-	whole = md != NULL && strcmp(md->bsd, "disk3") == 0;
-	if (strcmp(io_nodes[node].cls, "IOAccelerator") == 0) {
-		if (strcmp(key, "MetalPluginName") == 0) ios_str(s, 0x09000000u, "PearMetalDriver", last);
-		else if (strcmp(key, "MetalPluginClassName") == 0) ios_str(s, 0x09000000u, "PearMTLDevice", last);
-		else return (false);
-	} else if (strcmp(key, "Removable") == 0 || strcmp(key, "Ejectable") == 0 || strcmp(key, "Open") == 0 || strcmp(key, "Removable-Media") == 0) {
-		if (md == NULL) return (false);
-		ios_bool(s, false, last);
-	} else if (strcmp(key, "Writable") == 0) {
-		if (md == NULL) return (false);
-		ios_bool(s, true, last);
-	} else if (strcmp(key, "Leaf") == 0) {
-		if (md == NULL) return (false);
-		ios_bool(s, !whole, last);
-	} else if (strcmp(key, "Whole") == 0) {
-		if (md == NULL) return (false);
-		ios_bool(s, whole, last);
-	} else if (strcmp(key, "BSD Name") == 0) {
-		if (md == NULL) return (false);
-		ios_str(s, 0x09000000u, md->bsd, last);
-	} else if (strcmp(key, "BSD Major") == 0) {
-		if (md == NULL) return (false);
-		ios_num(s, 1, last);
-	} else if (strcmp(key, "BSD Minor") == 0) {
-		if (md == NULL) return (false);
-		ios_num(s, md->minor, last);
-	} else if (strcmp(key, "BSD Unit") == 0) {
-		if (md == NULL) return (false);
-		ios_num(s, 3, last);
-	} else if (strcmp(key, "Content") == 0) {
-		if (md == NULL) return (false);
-		ios_str(s, 0x09000000u, md->content, last);
-	} else if (strcmp(key, "Preferred Block Size") == 0) {
-		if (md == NULL) return (false);
-		ios_num(s, 4096, last);
-	} else if (strcmp(key, "Size") == 0) {
-		if (md == NULL) return (false);
-		ios_num(s, io_media_size(), last);
-	} else if (strcmp(key, "Protocol Characteristics") == 0) {
-		ios_dict(s, 2, last);
-		ios_str(s, 0x08000000u, "Physical Interconnect", false); ios_str(s, 0x09000000u, "Virtual Interface", false);
-		ios_str(s, 0x08000000u, "Physical Interconnect Location", false); ios_str(s, 0x09000000u, "Internal", true);
-	} else if (strcmp(key, "Device Characteristics") == 0) {
-		if (strcmp(io_nodes[node].cls, "IOBlockStorageDevice") != 0) return (false);
-		ios_dict(s, 1, last);
-		ios_str(s, 0x08000000u, "Product Name", false); ios_str(s, 0x09000000u, io_nodes[node].name, true);
-	} else if (strcmp(key, "IOMediaIcon") == 0) {
-		ios_dict(s, 2, last);
-		ios_str(s, 0x08000000u, "CFBundleIdentifier", false); ios_str(s, 0x09000000u, "com.apple.iokit.IOStorageFamily", false);
-		ios_str(s, 0x08000000u, "IOBundleResourceFile", false); ios_str(s, 0x09000000u, "Internal.icns", true);
-	} else
-		return (false);
-	return (true);
-}
-
-static size_t
-io_property_bin(int node, const char *key, uint8_t *out)
-{
-	struct ioser s = { out, 0 };
-
-	ios_w32(&s, 0xd3);
-	return (io_property_value(&s, node, key, true) ? s.n : 0);
-}
-
-/* all the properties of a node as one dictionary (io_registry_entry_get_properties); out has room for 2048 bytes */
-static size_t
-io_properties_bin(int node, uint8_t *out)
-{
-	static const char *const media_keys[] = { "BSD Name", "BSD Major", "BSD Minor", "BSD Unit", "Content", "Preferred Block Size", "Size", "Removable", "Ejectable", "Writable", "Leaf", "Whole", "Open" };
-	static const char *const device_keys[] = { "Protocol Characteristics", "Device Characteristics" };
-	static const char *const gpu_keys[] = { "MetalPluginName", "MetalPluginClassName" };
-	const char *const *keys = NULL;
-	struct ioser s = { out, 0 };
-	int i, n = 0;
-
-	static const char *const eth_keys[] = { "BSD Name", "IOInterfaceNamePrefix", "IOInterfaceType", "IOInterfaceUnit", "IOPrimaryInterface", "IOBuiltin", "IOMACAddress", "IOLocation", "IOMaxTransferUnit", "IOInterfaceFlags", "IOInterfaceState", "IOControllerEnabled", "IOLinkActiveCount", "IOMediaAddressLength", "IOMediaHeaderLength" };
-	static const char *const ctl_keys[] = { "IOBuiltin", "IOModel", "IOLocation" };
-	if (strcmp(io_nodes[node].cls, "IOEthernetInterface") == 0) { keys = eth_keys; n = nitems(eth_keys); }
-	else if (strcmp(io_nodes[node].cls, "IOEthernetController") == 0) { keys = ctl_keys; n = nitems(ctl_keys); }
-	else if (io_nodes[node].bsd != NULL) { keys = media_keys; n = nitems(media_keys); }
-	else if (strcmp(io_nodes[node].cls, "IOBlockStorageDevice") == 0) { keys = device_keys; n = nitems(device_keys); }
-	else if (strcmp(io_nodes[node].cls, "IOAccelerator") == 0) { keys = gpu_keys; n = nitems(gpu_keys); }
-	ios_w32(&s, 0xd3);
-	ios_dict(&s, n, true);
-	for (i = 0; i < n; i++) {
-		ios_str(&s, 0x08000000u, keys[i], false);
-		(void)io_property_value(&s, node, keys[i], i == n - 1);
-	}
-	return (s.n);
-}
-
-
 
 /* the reply of the _bin_buf routines (2888, 2889): the value goes into the buffer of the caller, the message has an out-of-line descriptor of no bytes and the length */
 static void
@@ -3673,16 +3826,234 @@ iosurf_method(struct thread *td, struct kmsg *m, int id)
 	mig_reply(NULL, m, id, (int)0xe00002f0 /* kIOReturnNotFound */, NULL, NULL, 0, NULL, 0);
 }
 
+/* an io_name_t / io_string_t argument at `at' (offset, count, characters): copied out; returns the place after it */
+static uint32_t
+io_req_name(struct kmsg *m, uint32_t at, char *out, size_t outsz)
+{
+	uint32_t cnt;
+
+	out[0] = 0;
+	if (at + 8 > m->size)
+		return (m->size);
+	cnt = rd32(m->data, at + 4);
+	if (cnt > m->size - at - 8)
+		return (m->size);
+	strlcpy(out, (const char *)m->data + at + 8, MIN(outsz, (size_t)cnt + 1));
+	return (at + 8 + roundup2(cnt, 4));
+}
+
+/* the matching dictionary of a request: inline bytes (the _bin routines: count, bytes) or XML (a string: offset, count, characters) */
+static struct iotree *
+io_req_matching(struct kmsg *m, uint32_t at, bool binary, uint32_t *after)
+{
+	uint32_t cnt;
+
+	if (!binary)
+		at += 4;
+	if (at + 4 > m->size)
+		return (NULL);
+	cnt = rd32(m->data, at); at += 4;
+	if (cnt == 0 || cnt > m->size - at)
+		return (NULL);
+	if (after != NULL)
+		*after = at + roundup2(cnt, 4);
+	if (binary)
+		return (ior_parse(m->data + at, cnt));
+	{
+		char *x = malloc(cnt + 1, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+		struct iotree *t;
+
+		memcpy(x, m->data + at, cnt);
+		t = ior_parse_xml(x, cnt);
+		free(x, M_DARWIN_IPC);
+		return (t);
+	}
+}
+
+/* the async reference of a notification request (io_async_ref64_t: the count of words, the words): the callback and its context that libIOKit wants back */
+static void
+io_req_ref(struct kmsg *m, uint32_t at, uint64_t ref[8])
+{
+	uint32_t cnt;
+
+	if (at + 4 > m->size)
+		return;
+	cnt = rd32(m->data, at);
+	if (cnt <= 8 && (size_t)cnt * 8 <= m->size - at - 4)
+		memcpy(ref, m->data + at + 4, (size_t)cnt * 8);
+}
+
+static void
+io_matches(struct ioobj *o, const struct iov *d)
+{
+	struct ior_node *n;
+	int cursor = 0;
+	uint64_t last = 0;
+
+	for (;;) {					/* in the order of the ids */
+		struct ior_node *best = NULL;
+
+		cursor = 0;
+		while ((n = ior_next(&cursor)) != NULL)
+			if (n->id > last && (best == NULL || n->id < best->id))
+				best = n;
+		if (best == NULL)
+			return;
+		last = best->id;
+		if (ior_match(best, d))
+			io_obj_add(o, best->id);
+	}
+}
+
+static void
+io_reply_port(struct ktask *t, struct kmsg *m, int id, struct kport *np)
+{
+	mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
+	kp_unref(np);
+}
+
+static void
+io_reply_u32(struct kmsg *m, int id, uint32_t v)
+{
+	mig_reply_data(m, id, 0, &v, 4);
+}
+
+/* a property of a node, or (kIORegistryIterateRecursively 1) of the entries below it, (with kIORegistryIterateParents 2) of those above it, in the plane */
+static const struct iov *
+io_search(struct ior_node *n, int plane, const char *key, uint32_t opts)
+{
+	const struct iov *v = ior_dict_get(ior_tree_root(n->tree), key);
+	uint64_t kids[64], id;
+	int i, nk, depth;
+
+	if (v != NULL || (opts & 1) == 0 || plane < 0)
+		return (v);
+	if (opts & 2) {
+		for (depth = 0, id = n->parent[plane]; id != 0 && depth < 32 && v == NULL; depth++) {
+			struct ior_node *p = ior_by_id(id);
+
+			if (p == NULL) break;
+			v = ior_dict_get(ior_tree_root(p->tree), key);
+			id = p->parent[plane];
+		}
+		return (v);
+	}
+	nk = ior_children(n->id, plane, kids, 64);
+	for (i = 0; i < nk && v == NULL; i++)
+		v = io_search(ior_by_id(kids[i]), plane, key, opts);
+	return (v);
+}
+
+/* a serialized value into the buffer of the caller, or out of line when it does not fit (as xnu does) */
+static void
+io_reply_value(struct ktask *t, struct kmsg *m, int id, const uint8_t *val, size_t len, uint64_t ubuf, uint64_t usize)
+{
+	struct kmsg *r;
+	uint8_t *rd;
+
+	if (len <= usize && ubuf != 0) {
+		io_reply_in_buffer(t, m, id, val, len, ubuf);
+		return;
+	}
+	if (m->reply.port == NULL || m->reply.port->dead)
+		return;
+	r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->data = rd = malloc(64, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->size = 64;
+	wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+	wr32(rd, 4, 64); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+	r->ool[0].type = 1; r->ool[0].off = 28; r->ool[0].size = (uint32_t)len;
+	r->ool[0].data = malloc(len, M_DARWIN_IPC, M_WAITOK); memcpy(r->ool[0].data, val, len);
+	r->nool = 1;
+	rd[28 + 11] = 1;
+	wr32(rd, 40, (uint32_t)len);
+	MQ_ENQ(&m->reply.port->q, r);
+	m->reply.port->qn++; kq_post(m->reply.port);
+	mq_wake(m->reply.port);
+}
+
+/* io_registry_entry_get_path_ool: the path in line, an empty out of line part */
+static void
+io_reply_path_ool(struct kmsg *m, int id, const char *path)
+{
+	uint32_t len = (uint32_t)strlen(path) + 1;
+	size_t size = 64 + roundup2(len, 4) + 4;
+	struct kmsg *r;
+	uint8_t *rd;
+
+	if (m->reply.port == NULL || m->reply.port->dead)
+		return;
+	r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->data = rd = malloc(size, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->size = size;
+	wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+	wr32(rd, 4, size); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+	r->ool[0].type = 1; r->ool[0].off = 28; r->nool = 1;
+	rd[28 + 11] = 1;
+	wr32(rd, 60, len);
+	memcpy(rd + 64, path, len);
+	MQ_ENQ(&m->reply.port->q, r);
+	m->reply.port->qn++; kq_post(m->reply.port);
+	mq_wake(m->reply.port);
+}
+
+static void
+io_walk_push(struct ioobj *o, uint64_t id)
+{
+	struct io_frame *f;
+
+	if (o->depth >= IO_DEPTH)
+		return;
+	f = &o->frame[o->depth++];
+	f->ids = malloc(256 * sizeof(*f->ids), M_DARWIN_IPC, M_WAITOK);
+	f->n = ior_children(id, o->plane, f->ids, 256);
+	f->pos = 0;
+}
+
+/* the next entry of an iterator; 0 at the end */
+static uint64_t
+io_iter_next(struct ioobj *o)
+{
+	if (o->type == IO_WALK) {
+		if ((o->opts & 1) != 0 && o->cur != 0)		/* kIORegistryIterateRecursively: into the one given last */
+			io_walk_push(o, o->cur);
+		o->cur = 0;
+		while (o->depth > 0) {
+			struct io_frame *f = &o->frame[o->depth - 1];
+
+			if (f->pos < f->n)
+				return (o->cur = f->ids[f->pos++]);
+			if ((o->opts & 1) == 0 || o->depth == 1)
+				break;
+			free(f->ids, M_DARWIN_IPC);
+			o->depth--;
+		}
+		return (0);
+	}
+	while (o->pos < o->n) {
+		uint64_t id = o->ids[o->pos++];
+
+		if (ior_by_id(id) != NULL)
+			return (id);
+	}
+	o->armed = true;				/* a notification: the next arrival wakes (IOServiceUserNotification::copyNextObject) */
+	return (0);
+}
+
 static void
 io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 {
-	int node = dest->kind == KP_IOOBJ && dest->kpid < IO_ITER_BASE ? (int)dest->kpid : dest->kind == KP_IOOBJ && dest->kpid >= IO_CONN_BASE ? (int)(dest->kpid - IO_CONN_BASE) : -1;
-	int slot = dest->kind == KP_IOOBJ && dest->kpid >= IO_ITER_BASE && dest->kpid < IO_CONN_BASE ? (int)(dest->kpid - IO_ITER_BASE) : -1;
-	bool conn = dest->kind == KP_IOOBJ && dest->kpid >= IO_CONN_BASE;
+	struct ioobj *o = dest->kind == KP_IOOBJ ? dest->io : NULL;
+	struct ior_node *node = NULL;
 	struct kport *np;
-	int list[16], n, i;
+	char plane_name[32], str[512], path[512];
+	uint64_t kids[256];
+	uint32_t at;
+	int plane, i, n;
 
-	io_net_refresh();
+	io_init();
+	if (o != NULL && (o->type == IO_ENTRY || o->type == IO_CONN))
+		node = ior_by_id(o->node);
 	switch (id) {
 	case 2877: {					/* io_server_version(master, *version): the version of the IOKit server (the one of macOS 12: 20190423) */
 		uint64_t v = 20190423;
@@ -3691,306 +4062,284 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		return;
 	}
 	case 2827:					/* io_registry_get_root_entry(master, *root) */
-		np = kp_new(KP_IOOBJ); np->kpid = 0;
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
+		io_reply_port(t, m, id, io_new_obj(IO_ENTRY, IOR_ROOT_ID));
 		return;
-	case 2809: {					/* io_registry_entry_from_path(master, path, *entry): "IOService:/" and the names of the nodes below it */
-		const char *path = io_req_string(m, 32);
-		const char *nm;
-
-		nm = strchr(path, ':') != NULL ? strchr(path, ':') + 1 : path;
-		n = -1;
-		if (strcmp(nm, "/") == 0 || *nm == 0) n = 0;
-		else for (i = 0; i < IO_NNODES; i++) {
-			size_t l = strlen(io_nodes[i].name);
-
-			if (strncmp(nm, "/", 1) == 0 && strlen(nm) >= l && strcmp(nm + strlen(nm) - l, io_nodes[i].name) == 0) { n = i; break; }
-		}
-		if (n < 0) { mig_reply(t, m, id, (int)0xe00002c0 /* kIOReturnNoDevice */, NULL, NULL, 0, NULL, 0); return; }
-		np = kp_new(KP_IOOBJ); np->kpid = n;
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
+	case 2809:					/* io_registry_entry_from_path(master, path, *entry) */
+		(void)io_req_name(m, 32, str, sizeof(str));
+		node = ior_from_path(str);
+		if (node == NULL) { io_reply_null_port(m, id); return; }
+		io_reply_port(t, m, id, io_new_obj(IO_ENTRY, node->id));
 		return;
-	}
-	case 2833: {					/* io_registry_entry_create_iterator(entry, plane, options, *iterator): the entries below (kIORegistryIterateRecursively 1: all of them) or above (kIORegistryIterateParents 2) */
-		uint32_t at, cnt, opts;
-		int stack[IO_NNODES], sp = 0, k;
+	case 2806: case 2833: {				/* io_registry_create_iterator(master, plane, options) / io_registry_entry_create_iterator(entry, plane, options) */
+		if (id == 2833 && node == NULL) break;
+		at = io_req_name(m, 32, plane_name, sizeof(plane_name));
+		if ((plane = ior_plane(plane_name)) < 0 || at + 4 > m->size) break;
+		np = io_new_obj(IO_WALK, 0);
+		((struct ioobj *)np->io)->plane = plane;
+		((struct ioobj *)np->io)->opts = rd32(m->data, at);
+		if (rd32(m->data, at) & 2) {		/* kIORegistryIterateParents */
+			struct ioobj *w = np->io;
+			uint64_t p = node != NULL ? node->parent[plane] : 0;
 
-		if (node < 0 || m->size < 52) break;
-		at = 32; cnt = rd32(m->data, at + 4); at += 8 + roundup2(cnt, 4);
-		opts = at + 4 <= m->size ? rd32(m->data, at) : 0;
-		n = 0;
-		if (opts & 2) {
-			for (k = io_nodes[node].parent; k >= 0 && n < 16; k = io_nodes[k].parent) list[n++] = k;
-		} else {
-			stack[sp++] = node;
-			while (sp > 0 && n < 16) {
-				int cur = stack[--sp];
+			w->type = IO_ITER;
+			while (p != 0 && w->n < 32) {
+				struct ior_node *pn = ior_by_id(p);
 
-				for (k = IO_NNODES - 1; k >= 0; k--)
-					if (io_nodes[k].parent == cur && k != cur) {
-						if (cur == node || (opts & 1)) { stack[sp++] = k; }
-					}
-				if (cur != node) list[n++] = cur;
+				io_obj_add(w, p);
+				p = (w->opts & 1) && pn != NULL ? pn->parent[plane] : 0;
 			}
-		}
-		np = io_new_iter(list, n);
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
-		return;
-	}
-	case 2888: {					/* io_registry_entry_get_properties_bin_buf(entry, buf, *bufsize, *properties): all the properties as one dictionary, like 2889 */
-		uint8_t *all;
-		size_t len;
-		uint64_t ubuf, usize;
-
-		if (node < 0 || m->size < 48) break;
-		ubuf = rd64(m->data, 32); usize = rd64(m->data, 40);
-		all = malloc(2048, M_DARWIN_IPC, M_WAITOK | M_ZERO);
-		len = io_properties_bin(node, all);
-		if (len > usize || ubuf == 0)
-			mig_reply(t, m, id, (int)0xe00002bc /* kIOReturnNoSpace */, NULL, NULL, 0, NULL, 0);
-		else
-			io_reply_in_buffer(t, m, id, all, len, ubuf);
-		free(all, M_DARWIN_IPC);
-		return;
-	}
-	case 2889: {					/* io_registry_entry_get_property_bin_buf(entry, plane, name, options, buf, *bufsize, *properties): the serialized value is written to buf (or the reply says it does not fit) */
-		uint8_t val[512];
-		char key[128];
-		size_t len;
-		uint32_t at, cnt, bsz_off;
-		uint64_t ubuf, usize;
-
-		if (node < 0 || m->size < 56) break;
-		at = 32; cnt = rd32(m->data, at + 4); at += 8 + roundup2(cnt, 4);		/* the plane */
-		if (at + 8 > m->size) break;
-		cnt = rd32(m->data, at + 4);
-		if (cnt == 0 || cnt > sizeof(key) || at + 8 + cnt > m->size) break;
-		memcpy(key, m->data + at + 8, cnt); key[cnt - 1] = 0;
-		at += 8 + roundup2(cnt, 4) + 4;			/* the options */
-		bsz_off = at + 8;
-		if (bsz_off + 8 > m->size) break;
-		ubuf = rd64(m->data, at); usize = rd64(m->data, bsz_off);
-		len = io_property_bin(node, key, val);
-		if (darwin_debug >= 1)
-			printf("darwinator: IOKit: property \"%s\" of %s: %s (%zu bytes, buffer %lu)\n", key, io_nodes[node].name, len ? "known" : "not found", len, (u_long)usize);
-		if (len == 0) { mig_reply(t, m, id, (int)0xe00002f0 /* kIOReturnNotFound */, NULL, NULL, 0, NULL, 0); return; }
-		if (len > usize || ubuf == 0) { mig_reply(t, m, id, (int)0xe00002bc /* kIOReturnNoSpace */, NULL, NULL, 0, NULL, 0); return; }
-		io_reply_in_buffer(t, m, id, val, len, ubuf);
-		return;
-	}
-	case 2832: case 2890:				/* io_service_wait_quiet(service, wait_time): nothing is busy */
-		mig_reply_data(m, id, 0, NULL, 0);
-		return;
-	case 2804: case 2873: case 2880: case 2881: {	/* io_service_get_matching_services / _service (XML) and the _bin forms (binary): the nodes of the class that the dictionary names */
-		char cls[96], bsdname[48];
-		const char *xml = io_req_string(m, 32);
-		bool found;
-
-		n = 0;
-		bsdname[0] = 0;
-		if (id == 2880 || id == 2881)
-			(void)(m->size >= 36 && io_bin_value(m->data + 36, MIN(rd32(m->data, 32), m->size - 36), "BSD Name", bsdname, sizeof(bsdname)));
-		if (id == 2880 || id == 2881)
-			found = m->size >= 36 && (io_bin_value(m->data + 36, MIN(rd32(m->data, 32), m->size - 36), "IOProviderClass", cls, sizeof(cls)) ||
-			    io_bin_value(m->data + 36, MIN(rd32(m->data, 32), m->size - 36), "IOClass", cls, sizeof(cls)) ||
-			    io_bin_value(m->data + 36, MIN(rd32(m->data, 32), m->size - 36), "IONameMatch", cls, sizeof(cls)));
-		else
-			found = io_xml_value(xml, "IOProviderClass", cls, sizeof(cls)) || io_xml_value(xml, "IOClass", cls, sizeof(cls)) || io_xml_value(xml, "IONameMatch", cls, sizeof(cls));
-		if (!found && bsdname[0] == 0) {		/* IORegistryEntryIDMatching(id): the node whose registry entry id (the one io_registry_entry_get_registry_entry_id gives: 0x100000100 + node) it is: Metal's MTLDevice.registryID, looked up again by RenderBox */
-			uint64_t rid = 0;
-			bool have = false;
-
-			if (id == 2880 || id == 2881)
-				have = m->size >= 36 && io_bin_number(m->data + 36, MIN(rd32(m->data, 32), m->size - 36), "IORegistryEntryID", &rid);
-			else {
-				const char *p = strstr(xml, "<key>IORegistryEntryID</key>"), *q = p ? strstr(p, "<integer") : NULL, *r = q ? strchr(q, '>') : NULL;
-
-				if (r != NULL) { rid = (uint64_t)strtouq(r + 1, NULL, 0); have = true; }
-			}
-			if (have && rid >= 0x100000100ULL && rid - 0x100000100ULL < IO_NNODES)
-				list[n++] = (int)(rid - 0x100000100ULL);
-			if (darwin_debug >= 1)
-				printf("darwinator: IOKit: matching by registry entry id %s%llx: %d node(s)\n", have ? "0x" : "(none) ", (unsigned long long)rid, n);
-			if (have) { found = true; strlcpy(cls, "(registry entry id)", sizeof(cls)); }
-		}
-		if (bsdname[0] != 0) {		/* a medium by its BSD name */
-			for (i = 0; i < IO_NNODES && n < 16; i++)
-				if (((io_nodes[i].bsd != NULL && strcmp(io_nodes[i].bsd, bsdname) == 0) || (strcmp(io_nodes[i].cls, "IOEthernetInterface") == 0 && strcmp(io_nodes[i].name, bsdname) == 0)) && (!found || io_node_matches(i, cls))) list[n++] = i;
-			found = true; strlcpy(cls, bsdname, sizeof(cls));
-		} else if (found)
-			for (i = 0; i < IO_NNODES && n < 16; i++)
-				if (io_node_matches(i, cls)) list[n++] = i;
-		if (darwin_debug >= 1)
-			printf("darwinator: IOKit: matching %s: %d node(s)\n", found ? cls : "(no class)", n);
-		if (darwin_debug >= 1 && !found) {
-			uint32_t w;
-
-			for (w = 24; w + 4 <= m->size && w < 80; w += 4)
-				printf("darwinator:   [%u] %08x\n", w, rd32(m->data, w));
-		}
-		if (id == 2873 || id == 2880) {			/* a single service: the first, or none */
-			if (n == 0) { io_reply_null_port(m, id); return; }
-			np = kp_new(KP_IOOBJ); np->kpid = list[0];
 		} else
-			np = io_new_iter(list, n);
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
+			io_walk_push(np->io, node != NULL ? node->id : IOR_ROOT_ID);
+		io_reply_port(t, m, id, np);
 		return;
 	}
-	case 2884: {					/* io_service_add_notification_bin_64 (as seen from Metal: type "IOServicePublish", matching IOProviderClass IOAccelerator, a wake port): the notification object is an iterator over the nodes that match now (libIOKit and the caller read it at once: Metal makes its devices from them); later publications never come, the registry is fixed */
-		char cls[96];
-		uint32_t k;
-		bool found = false;
-
-		n = 0;
-		for (k = 32; k + 8 <= m->size && !found; k += 4)
-			if (rd32(m->data, k) == 0xd3)
-				found = io_bin_value(m->data + k, m->size - k, "IOProviderClass", cls, sizeof(cls)) || io_bin_value(m->data + k, m->size - k, "IOClass", cls, sizeof(cls));
-		if (found)
-			for (i = 0; i < IO_NNODES && n < 16; i++)
-				if (io_node_matches(i, cls)) list[n++] = i;
-		if (darwin_debug >= 1)
-			printf("darwinator: IOKit: notification for %s: %d node(s)\n", found ? cls : "(no class)", n);
-		np = io_new_iter(list, n);
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
-		return;
-	}
-	case 2871: {					/* io_registry_entry_get_registry_entry_id(entry, *id): Metal asks it of its accelerator for MTLDevice.registryID; every node has a fixed one */
-		uint64_t rid;
-
-		if (node < 0) break;
-		rid = 0x100000100ULL + (uint64_t)node;
-		mig_reply_data(m, id, 0, &rid, 8);
-		return;
-	}
-	case 2869:					/* io_service_add_interest_notification_64(entry, type "IOGeneralInterest", wake port, ...): an object that never fires (nothing in this registry changes) */
-		np = io_new_iter(list, 0);
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
-		return;
-	case 2802:					/* io_iterator_next(iterator, *object): the next entry or the null port at the end */
-		if (slot < 0) break;
-		if (io_iters[slot].pos >= io_iters[slot].n) { io_reply_null_port(m, id); return; }
-		np = kp_new(KP_IOOBJ); np->kpid = io_iters[slot].list[io_iters[slot].pos++];
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
-		return;
-	case 2803:					/* io_iterator_reset */
-		if (slot >= 0) io_iters[slot].pos = 0;
+	case 2807:					/* io_registry_iterator_enter_entry */
+		if (o == NULL || o->type != IO_WALK) break;
+		if (o->cur != 0) { io_walk_push(o, o->cur); o->cur = 0; }
 		mig_reply_data(m, id, 0, NULL, 0);
 		return;
-	case 2834: {					/* io_iterator_is_valid(iterator, *is_valid) */
-		uint32_t one = 1;
-
-		mig_reply_data(m, id, 0, &one, 4);
+	case 2808:					/* io_registry_iterator_exit_entry */
+		if (o == NULL || o->type != IO_WALK) break;
+		if (o->depth <= 1) { mig_reply_data(m, id, (int)0xe00002f0 /* kIOReturnNoDevice */, NULL, 0); return; }
+		free(o->frame[--o->depth].ids, M_DARWIN_IPC);
+		o->cur = 0;
+		mig_reply_data(m, id, 0, NULL, 0);
+		return;
+	case 2888: case 2878: {				/* io_registry_entry_get_properties_bin_buf(entry, buf, *bufsize, *properties) */
+		if (node == NULL || id == 2878 || m->size < 48) break;
+		io_reply_value(t, m, id, node->props, node->plen, rd64(m->data, 32), rd64(m->data, 40));
 		return;
 	}
-	case 2810: case 2800:				/* io_registry_entry_get_name(entry, *name) / io_object_get_class(object, *class) */
-		if (node < 0) break;
-		io_reply_string(m, id, id == 2810 ? io_nodes[node].name : io_nodes[node].cls);
-		return;
-	case 2826: {					/* io_registry_entry_get_path(entry, plane, *path) */
-		char path[256] = "";
-		int chain[8], c = 0, k;
+	case 2889: {					/* io_registry_entry_get_property_bin_buf(entry, plane, name, options, buf, *bufsize, *properties) */
+		const struct iov *v;
+		uint32_t opts;
+		uint8_t *val;
+		size_t len;
 
-		if (node < 0) break;
-		for (k = node; k > 0 && c < 8; k = io_nodes[k].parent) chain[c++] = k;
-		snprintf(path, sizeof(path), "IOService:/");
-		for (k = c - 1; k >= 0; k--) { strlcat(path, io_nodes[chain[k]].name, sizeof(path)); if (k > 0) strlcat(path, "/", sizeof(path)); }
-		io_reply_string(m, id, path);
+		if (node == NULL || m->size < 56) break;
+		at = io_req_name(m, 32, plane_name, sizeof(plane_name));
+		at = io_req_name(m, at, str, sizeof(str));
+		if (at + 20 > m->size) break;
+		opts = rd32(m->data, at); at += 4;
+		v = io_search(node, ior_plane(plane_name), str, opts);
+		if (darwin_debug >= 1)
+			printf("darwinator: IOKit: property \"%s\" of %s: %s\n", str, node->name, v != NULL ? "known" : "not found");
+		if (v == NULL) { mig_reply(t, m, id, (int)0xe00002f0 /* kIOReturnNotFound */, NULL, NULL, 0, NULL, 0); return; }
+		len = 4 + (size_t)(v->end - v->start);
+		val = malloc(len, M_DARWIN_IPC, M_WAITOK);
+		wr32(val, 0, IOS_SIGNATURE);
+		memcpy(val + 4, v->start, len - 4);
+		wr32(val, 4, rd32(val, 4) | IOS_END);
+		io_reply_value(t, m, id, val, len, rd64(m->data, at), rd64(m->data, at + 8));
+		free(val, M_DARWIN_IPC);
 		return;
 	}
-	case 2813: case 2814:				/* io_registry_entry_get_child_iterator / _parent_iterator(entry, plane, *iterator) */
-		if (node < 0) break;
-		n = 0;
-		if (id == 2813) { for (i = 0; i < IO_NNODES && n < 16; i++) if (io_nodes[i].parent == node) list[n++] = i; }
-		else if (io_nodes[node].parent >= 0) list[n++] = io_nodes[node].parent;
-		np = io_new_iter(list, n);
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
+	case 2832: case 2890:				/* io_service_wait_quiet: nothing is busy */
+		mig_reply_data(m, id, 0, NULL, 0);
 		return;
-	case 2801: {					/* io_object_conforms_to(object, class, *conforms) */
-		uint32_t yes = 0;
+	case 2831:					/* io_service_get_busy_state */
+		io_reply_u32(m, id, 0);
+		return;
+	case 2804: case 2873: case 2880: case 2881: {	/* io_service_get_matching_services / _service (XML) and the _bin forms */
+		struct iotree *match = io_req_matching(m, 32, id >= 2880, NULL);
 
-		if (node >= 0) { const char *cn = io_req_string(m, 32); yes = io_node_matches(node, cn) ? 1 : 0; }
-		mig_reply_data(m, id, 0, &yes, 4);
+		np = io_new_obj(IO_ITER, 0);
+		if (match != NULL)
+			io_matches(np->io, ior_tree_root(match));
+		ior_tree_free(match);
+		n = ((struct ioobj *)np->io)->n;
+		if (darwin_debug >= 1)
+			printf("darwinator: IOKit: matching: %d node(s)\n", n);
+		if (id == 2873 || id == 2880) {		/* a single service: the first, or none */
+			uint64_t first = n > 0 ? ((struct ioobj *)np->io)->ids[0] : 0;
+
+			kp_unref(np);
+			if (first == 0) { io_reply_null_port(m, id); return; }
+			np = io_new_obj(IO_ENTRY, first);
+		}
+		io_reply_port(t, m, id, np);
 		return;
 	}
-	case 2817:					/* io_connect_get_service(connection, *service): the node that the connection is to */
-		if (!conn) break;
-		np = kp_new(KP_IOOBJ); np->kpid = node;
-		mig_reply(t, m, id, 0, np, NULL, 0, NULL, 0);
-		kp_unref(np);
-		return;
-	case 2828: case 2821:				/* io_registry_entry_set_properties / io_connect_set_properties(entry, properties, *result): taken, nothing is kept */
-	{
-		uint32_t zero = 0;
+	case 2844: case 2882: {				/* io_service_match_property_table(service, matching, *matches) */
+		struct iotree *match;
 
-		mig_reply_data(m, id, 0, &zero, 4);
+		if (node == NULL) break;
+		match = io_req_matching(m, 32, id == 2882, NULL);
+		io_reply_u32(m, id, match != NULL && ior_match(node, ior_tree_root(match)));
+		ior_tree_free(match);
 		return;
 	}
-	case 2856: {					/* io_service_get_state(service, *state, *busy_state, *accumulated_busy_time): registered, matched, active; not busy */
+	case 2884: {					/* io_service_add_notification_bin(master, type, matching, wake port, reference, *notification) */
+		struct ioobj *w;
+
+		if (m->size < 64 || m->ncarry < 1) break;
+		at = io_req_name(m, 48, str, sizeof(str));
+		np = io_new_obj(IO_NOTE, 0);
+		w = np->io;
+		LIST_INSERT_HEAD(&io_watchers, w, link);
+		w->ntype = strcmp(str, "IOServiceTerminate") == 0 ? 102 : strstr(str, "Publish") != NULL ? 100 : 101;
+		w->match = io_req_matching(m, at, true, &at);
+		io_req_ref(m, at, w->ref);
+		w->wake = m->carry[0].port; w->wake->refs++;
+		if (w->ntype != 102 && w->match != NULL)
+			io_matches(w, ior_tree_root(w->match));
+		if (darwin_debug >= 1)
+			printf("darwinator: IOKit: notification %s: %d node(s) now\n", str, w->n);
+		io_reply_port(t, m, id, np);
+		return;
+	}
+	case 2869: {					/* io_service_add_interest_notification(service, type, wake port, reference, *notification) */
+		struct ioobj *w;
+
+		if (node == NULL || m->size < 64 || m->ncarry < 1) break;
+		at = io_req_name(m, 48, str, sizeof(str));
+		np = io_new_obj(IO_INTEREST, node->id);
+		w = np->io;
+		LIST_INSERT_HEAD(&io_watchers, w, link);
+		w->general = strcmp(str, "IOGeneralInterest") == 0;
+		io_req_ref(m, at, w->ref);
+		w->wake = m->carry[0].port; w->wake->refs++;
+		io_reply_port(t, m, id, np);
+		return;
+	}
+	case 2871:					/* io_registry_entry_get_registry_entry_id: Metal asks it of its accelerator for MTLDevice.registryID */
+		if (node == NULL) break;
+		mig_reply_data(m, id, 0, &node->id, 8);
+		return;
+	case 2802: {					/* io_iterator_next(iterator, *object) */
+		uint64_t next;
+
+		if (o == NULL || (o->type != IO_ITER && o->type != IO_WALK && o->type != IO_NOTE)) break;
+		if ((next = io_iter_next(o)) == 0) { io_reply_null_port(m, id); return; }
+		io_reply_port(t, m, id, io_new_obj(IO_ENTRY, next));
+		return;
+	}
+	case 2803:					/* io_iterator_reset */
+		if (o != NULL && o->type == IO_ITER)
+			o->pos = 0;
+		else if (o != NULL && o->type == IO_WALK && o->depth > 0) {
+			while (o->depth > 1) free(o->frame[--o->depth].ids, M_DARWIN_IPC);
+			o->frame[0].pos = 0;
+			o->cur = 0;
+		}
+		mig_reply_data(m, id, 0, NULL, 0);
+		return;
+	case 2834:					/* io_iterator_is_valid */
+		io_reply_u32(m, id, 1);
+		return;
+	case 2810: case 2800:				/* io_registry_entry_get_name / io_object_get_class */
+		if (node == NULL) break;
+		io_reply_string(m, id, id == 2810 ? node->name : node->cls);
+		return;
+	case 2843: case 2854:				/* io_registry_entry_get_name_in_plane / _location_in_plane(entry, plane) */
+		if (node == NULL) break;
+		(void)io_req_name(m, 32, plane_name, sizeof(plane_name));
+		if (!ior_in_plane(node, ior_plane(plane_name)) || (id == 2854 && node->location[0] == 0)) {
+			mig_reply(t, m, id, (int)0xe00002f0 /* kIOReturnNotFound */, NULL, NULL, 0, NULL, 0);
+			return;
+		}
+		io_reply_string(m, id, id == 2843 ? node->name : node->location);
+		return;
+	case 2826: case 2885:				/* io_registry_entry_get_path(entry, plane) / _ool */
+		if (node == NULL) break;
+		(void)io_req_name(m, 32, plane_name, sizeof(plane_name));
+		if (ior_path(node, ior_plane(plane_name), path, sizeof(path)) == 0) {
+			mig_reply(t, m, id, (int)0xe00002f0 /* kIOReturnNotFound */, NULL, NULL, 0, NULL, 0);
+			return;
+		}
+		if (id == 2826) io_reply_string(m, id, path); else io_reply_path_ool(m, id, path);
+		return;
+	case 2829:					/* io_registry_entry_in_plane */
+		if (node == NULL) break;
+		(void)io_req_name(m, 32, plane_name, sizeof(plane_name));
+		io_reply_u32(m, id, ior_in_plane(node, ior_plane(plane_name)));
+		return;
+	case 2813: case 2814:				/* io_registry_entry_get_child_iterator / _parent_iterator(entry, plane) */
+		if (node == NULL) break;
+		(void)io_req_name(m, 32, plane_name, sizeof(plane_name));
+		if ((plane = ior_plane(plane_name)) < 0) break;
+		np = io_new_obj(IO_ITER, 0);
+		if (id == 2813) {
+			n = ior_children(node->id, plane, kids, 256);
+			for (i = 0; i < n; i++) io_obj_add(np->io, kids[i]);
+		} else if (node->parent[plane] != 0)
+			io_obj_add(np->io, node->parent[plane]);
+		io_reply_port(t, m, id, np);
+		return;
+	case 2801:					/* io_object_conforms_to(object, class) */
+		if (node == NULL) { io_reply_u32(m, id, 0); return; }
+		(void)io_req_name(m, 32, str, sizeof(str));
+		io_reply_u32(m, id, ior_conforms(node->cls, str));
+		return;
+	case 2860: {					/* io_object_get_superclass(master, class, *superclass) */
+		const char *s;
+
+		(void)io_req_name(m, 32, str, sizeof(str));
+		if ((s = ior_superclass(str)) == NULL) { mig_reply(t, m, id, (int)0xe00002f0, NULL, NULL, 0, NULL, 0); return; }
+		io_reply_string(m, id, s);
+		return;
+	}
+	case 2817:					/* io_connect_get_service */
+		if (o == NULL || o->type != IO_CONN) break;
+		io_reply_port(t, m, id, io_new_obj(IO_ENTRY, o->node));
+		return;
+	case 2828: case 2821:				/* io_registry_entry_set_properties / io_connect_set_properties: taken, nothing is kept */
+		io_reply_u32(m, id, 0);
+		return;
+	case 2856: {					/* io_service_get_state: registered, matched, active; not busy */
 		uint8_t st[20];
 
 		memset(st, 0, sizeof(st));
-		st[0] = 7;
+		st[0] = 6;			/* kIOServiceRegisteredState | kIOServiceMatchedState (1 would be inactive) */
 		mig_reply_data(m, id, 0, st, sizeof(st));
 		return;
 	}
-	case 2862: {					/* io_service_open_extended(service, task, type, ndr, properties, *connection, *result): a connection port, kept as an object of the node */
-		struct kport *cp = kp_new(KP_IOOBJ);
+	case 2862: {					/* io_service_open_extended: a connection port, kept as an object of the node */
 		struct kmsg *r;
 		uint8_t *rd;
 
-		if (node < 0 || m->reply.port == NULL || m->reply.port->dead) { kp_unref(cp); break; }
-		cp->kpid = IO_CONN_BASE + node;
+		if (node == NULL || m->reply.port == NULL || m->reply.port->dead) break;
+		np = io_new_obj(IO_CONN, node->id);
 		r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 		r->data = rd = malloc(52, M_DARWIN_IPC, M_WAITOK | M_ZERO);
 		r->size = 52;
 		wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
 		wr32(rd, 4, 52); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
-		r->carry[0].port = cp; cp->refs++; r->carry[0].disp = MM_MOVE_SEND; r->carry[0].nameoff = 28;
+		r->carry[0].port = np; np->refs++; r->carry[0].disp = MM_MOVE_SEND; r->carry[0].nameoff = 28;
 		r->ncarry = 1;
 		rd[28 + 10] = MM_MOVE_SEND; rd[28 + 11] = 0;
-		TAILQ_INSERT_TAIL(&m->reply.port->q, r, link);
+		MQ_ENQ(&m->reply.port->q, r);
 		m->reply.port->qn++; kq_post(m->reply.port);
 		mq_wake(m->reply.port);
-		kp_unref(cp);
+		kp_unref(np);
 		if (darwin_debug >= 1)
-			printf("darwinator: IOKit: a connection to %s\n", io_nodes[node].name);
+			printf("darwinator: IOKit: a connection to %s\n", node->name);
 		return;
 	}
-	case 2865: {					/* io_connect_method(connection, selector, scalars, inband, ool, ...): every method of a user client works and gives nothing back */
+	case 2865: {					/* io_connect_method: every method of a user client works and gives nothing back */
 		uint8_t z[16];
 
-		if (!conn) break;
-		if (strcmp(io_nodes[node].cls, "IOSurfaceRoot") == 0) {
+		if (o == NULL || o->type != IO_CONN || node == NULL) break;
+		if (strcmp(node->cls, "IOSurfaceRoot") == 0) {
 			iosurf_method(curthread, m, id);
 			return;
 		}
-		if (strcmp(io_nodes[node].cls, "AppleKeyStore") == 0) {
+		if (strcmp(node->cls, "AppleKeyStore") == 0) {
 			aks_glue(curthread, m, id);
 			return;
 		}
 		memset(z, 0, sizeof(z));
 		if (darwin_debug >= 1)
-			printf("darwinator: IOKit: method %u of the connection to %s\n", m->size >= 36 ? rd32(m->data, 32) : 0, io_nodes[node].name);
+			printf("darwinator: IOKit: method %u of the connection to %s\n", m->size >= 36 ? rd32(m->data, 32) : 0, node->name);
 		mig_reply_data(m, id, 0, z, sizeof(z));
 		return;
 	}
 	case 2867: case 2816:				/* io_connect_set_notification_port / io_service_close */
 		mig_reply_data(m, id, 0, NULL, 0);
 		return;
-	case 2830: {					/* io_object_get_retain_count */
-		uint32_t one = 1;
-
-		mig_reply_data(m, id, 0, &one, 4);
+	case 2830:					/* io_object_get_retain_count */
+		io_reply_u32(m, id, 1);
 		return;
-	}
 	default:
 		break;
 	}
@@ -4011,8 +4360,12 @@ darwin_iokit_user_client_trap(struct thread *td, struct darwin_args *uap)
 	bool surf = false;
 
 	sx_xlock(&km_sx);
-	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[0])) != NULL && e->port->kind == KP_IOOBJ && e->port->kpid >= IO_CONN_BASE)
-		surf = strcmp(io_nodes[e->port->kpid - IO_CONN_BASE].cls, "IOSurfaceRoot") == 0;
+	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[0])) != NULL && e->port->kind == KP_IOOBJ && e->port->io != NULL &&
+	    ((struct ioobj *)e->port->io)->type == IO_CONN) {
+		struct ior_node *n = ior_by_id(((struct ioobj *)e->port->io)->node);
+
+		surf = n != NULL && strcmp(n->cls, "IOSurfaceRoot") == 0;
+	}
 	sx_xunlock(&km_sx);
 	if (!surf)
 		return (kr_ret(td, (int)0xe00002c7 /* kIOReturnUnsupported */));
@@ -4825,6 +5178,7 @@ darwin_mach_fini(void)
 	}
 	for (i = 0; i < KT_N; i++)
 		if (kt_tab[i] != NULL) { free(kt_tab[i], M_DARWIN_IPC); kt_tab[i] = NULL; }
+	ior_reset();				/* the I/O Kit registry */
 }
 
 /* _kernelrpc_mach_port_request_notification_trap (77): (task, name, variant, sync, notify, notifyPoly, *previous): the same as the MIG routine 3213 (the dead-name and no-senders variants), with the notify port given by name */

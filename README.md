@@ -165,3 +165,17 @@ first lookups and does not (open: why, the first thing to look at).  Not in the 
 (even root cannot change protected files), with `csrutil`, `mkrootless` and `rootless.conf`.  It is off by
 default.  Build: `cd rootless && make && make -C tools`.  Test (only on a machine you can throw away):
 `sh tests/run.sh`.  Design and limits: `docs/development/SIP.md`.
+
+## I/O Kit registry
+
+`src/ioreg.c` holds the registry (nodes, the IOService / IOPower / IODeviceTree / IOUSB planes, matching as xnu's `passiveMatch`, OSSerialize's binary
+and XML forms); `src/mach_ipc.c` serves the `iokit` MIG subsystem over it, with matching, arrival, removal and interest notifications in xnu's message
+format.  The kernel makes the platform, the power root domain, the network interfaces and the system volumes; `ioregd` (FreeBSD program, `ioregd/`)
+publishes the hardware through the root-only sysctl `kern.darwinator.ioreg`: disks and partitions (GEOM), USB devices and interfaces (libusb),
+`AppleSmartBattery` (ACPI), displays with their EDID (DRM), and keeps them current on devd events.  Checked with Apple's `ioreg`, a client built on a
+Mac (`tests/mac/iokit_notify.c`) and DiskArbitration.
+
+    cc -Isrc tests/ioreg_test.c src/ioreg.c && ./a.out        # the registry core, any system
+    make -C ioregd && ./ioregd -1nv                           # what would be published (FreeBSD)
+
+Not done yet: user clients of the devices (IOUSBLib, IOHID), system sleep messages, `IOPowerConnection` children per driver, the PCI and ACPI tree.
