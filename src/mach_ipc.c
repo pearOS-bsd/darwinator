@@ -993,6 +993,14 @@ sonce_destroyed(struct kport *p, int n)
 		notify_id(p, 71, 0);
 }
 
+/* MACH_PORT_NULL and MACH_PORT_DEAD are no names at all: XNU answers success for dropping a send or send-once right of them (measured on macOS
+ * 26.7.2, tests/c/nullport.c).  securityd's ServerChild deallocates a port it never got and throws on any error. */
+static bool
+name_is_nobody(uint32_t name)
+{
+	return (name == 0 || name == ~0u);
+}
+
 static int
 darwin_port_deallocate(struct thread *td, struct darwin_args *uap)	/* (target, name): one send or send-once right, or the dead name */
 {
@@ -1000,6 +1008,8 @@ darwin_port_deallocate(struct thread *td, struct darwin_args *uap)	/* (target, n
 	struct kent *e;
 	int kr = KERN_INVALID_NAME;
 
+	if (name_is_nobody((uint32_t)uap->a[1]))
+		return (kr_ret(td, KERN_SUCCESS));
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[1])) != NULL) {
 		if (e->send > 0) { e_send(e, -1); kr = KERN_SUCCESS; }
@@ -1019,6 +1029,8 @@ darwin_port_mod_refs(struct thread *td, struct darwin_args *uap)	/* (target, nam
 	struct kent *e;
 	int kr = KERN_INVALID_NAME, right = (int)uap->a[2], delta = (int)uap->a[3];
 
+	if (name_is_nobody((uint32_t)uap->a[1]) && (right == MACH_PORT_RIGHT_SEND || right == MACH_PORT_RIGHT_SEND_ONCE))
+		return (kr_ret(td, KERN_SUCCESS));
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[1])) != NULL) {
 		kr = KERN_INVALID_RIGHT;
@@ -2859,7 +2871,11 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			struct kent *e = m->size >= 36 ? ent_by_name(t, rd32(d, 32)) : NULL;
 			int right = m->size >= 40 ? (int)rd32(d, 36) : 0, delta = m->size >= 44 ? (int)rd32(d, 40) : 0, kr = KERN_SUCCESS;
 
-			if (e == NULL) { mig_reply_data(m, id, KERN_INVALID_NAME, NULL, 0); return (true); }
+			if (e == NULL) {
+				bool nobody = m->size >= 36 && name_is_nobody(rd32(d, 32)) && (id == 3206 ||
+				    (id == 3208 && (right == MACH_PORT_RIGHT_SEND || right == MACH_PORT_RIGHT_SEND_ONCE)));
+				mig_reply_data(m, id, nobody ? KERN_SUCCESS : KERN_INVALID_NAME, NULL, 0); return (true);
+			}
 			if (id == 3205 || id == 3232) {
 				if (e->recv) { e->recv = false; port_die(e->port); }
 				if (e->sonce > 0) sonce_destroyed(e->port, e->sonce);
