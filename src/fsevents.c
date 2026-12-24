@@ -177,7 +177,7 @@ release_event_ref(struct kfs_event *k)
 }
 
 static struct kfs_event *
-kfse_new(int type, uint64_t now, pid_t pid, const char *str, const struct fse_finfo *fi)
+kfse_new(int type, uint64_t now, pid_t pid, const char *str, const struct fse_finfo *fi, uint32_t dev)
 {
 	struct kfs_event *k = malloc(sizeof(*k), M_FSEVENT, M_NOWAIT | M_ZERO);
 
@@ -191,7 +191,8 @@ kfse_new(int type, uint64_t now, pid_t pid, const char *str, const struct fse_fi
 		char vp[MAXPATHLEN + 32];
 		size_t n;
 
-		if (darwin_volume_path(str, vp, sizeof(vp)) != 0)
+		/* only the data volume is shown under /System/Volumes/Data; another mounted volume keeps its path (a Mac says /Volumes/NAME/...) */
+		if ((dev == 0 || dev == 16777225) && darwin_volume_path(str, vp, sizeof(vp)) != 0)
 			str = vp;
 		n = strlen(str) + 1;
 
@@ -447,9 +448,9 @@ fse_post(struct thread *td, int type, const char *s1, const struct fse_finfo *i1
 	atomic_add_int(&num_events_outstanding, s2 != NULL ? 2 : 1);
 	mtx_unlock(&fse_mtx);
 
-	k = kfse_new(type, now, pid, s1, i1);
+	k = kfse_new(type, now, pid, s1, i1, dev);
 	if (s2 != NULL && k != NULL) {
-		kd = kfse_new(type, now, pid, s2, i2);
+		kd = kfse_new(type, now, pid, s2, i2, i2 != NULL && i2->dev != 0 ? i2->dev : dev);
 		if (kd == NULL) {
 			free(k->str, M_FSEVENT);
 			free(k, M_FSEVENT);

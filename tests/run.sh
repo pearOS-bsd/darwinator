@@ -216,12 +216,16 @@ for v in "" -x -c; do
 	else echo "FAIL building $name"; fail=1; fi
 done
 rm -rf /private/tmp/fskd
+# a second volume for the path check of fsevents-api
+mkdir -p /private/tmp/fsvol
+fsmd="$(mdconfig -s 16m)" && newfs -U /dev/$fsmd >/dev/null && mount /dev/$fsmd /private/tmp/fsvol && touch /private/tmp/fsvol/.mounted
 if sh tests/build-c.sh $T/fsevents-api "" tests/c/fsevents-api.c; then
 	out="$($T/fsevents-api 2>&1)"; st=$?
 	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
 	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
 	[ $st -eq 0 ] && echo "ok   fsevents-api (event list, device filter, watchers, poll, drops)" || { echo "FAIL fsevents-api: $st failure(s)"; fail=1; }
 else echo "FAIL building fsevents-api"; fail=1; fi
+umount /private/tmp/fsvol 2>/dev/null; [ -n "$fsmd" ] && mdconfig -d -u $fsmd
 
 kldunload darwinator && echo "ok   kldunload" || { echo "FAIL kldunload"; fail=1; }
 rm -rf "$T"

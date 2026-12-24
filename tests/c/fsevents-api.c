@@ -262,6 +262,19 @@ int cmain(void)
 	S(SYS_unlink, b, 0, 0, 0, 0, 0); S(SYS_unlink, a, 0, 0, 0, 0, 0); S(SYS_rmdir, D, 0, 0, 0, 0, 0);
 	out(fails ? "FAILED: " : "all passed: "); num(fails); out(" failure(s)\n");
 	S(SYS_exit, fails > 100 ? 100 : fails, 0, 0, 0, 0, 0);
+	/* a volume of its own (tests/run.sh mounts a UFS memory disk there): the path is not moved under /System/Volumes/Data, as for /Volumes/NAME on a Mac */
+	if (S(SYS_open, "/private/tmp/fsvol/.mounted", 0, 0, 0, 0, 0) >= 0) {
+		const char *want = "/private/tmp/fsvol/f";
+		w1 = clone_with(0, 0, FSE_MAX);
+		f = S(SYS_open, want, 0x0201 /* O_CREAT | O_WRONLY */, 0644, 0, 0, 0);
+		S(SYS_close, f, 0, 0, 0, 0, 0);
+		n = get(w1, buf, sizeof(buf), 2000);
+		for (i = 0; n > 12 && want[i] != 0 && buf[12 + i] == want[i]; i++)	/* int32 type, int32 pid, u16 STRING, u16 length, the path */
+			;
+		check("a file of another volume is named by its own path", n > 12 && want[i] == 0, n);
+		S(SYS_close, w1, 0, 0, 0, 0, 0);
+		S(SYS_unlink, want, 0, 0, 0, 0, 0);
+	}
 	return fails;
 }
 
