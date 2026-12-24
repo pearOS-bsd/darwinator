@@ -1,0 +1,273 @@
+necp_open ok
+en0 index 5 lo0 index 1
+copy interface 0 656e30000000000000000000000000000000000000000000050000000b000000020000000000000082130000dc05000041b3b58d2712dc7a27dfff644f58c66236c38d1f140000000000000000000000000000000000000000000000ffffff000a0002ff00000000000000000000000000000000000000001d5b4397a5470000
+copy interface unknown 0
+bad action -1 errno 22
+client empty
+  add -1 errno 22
+client gateway
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client loopback
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client internet
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client bound en0
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 0c000000
+    tlv 3 len 4 05000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 06000000603a1f77df6409c22db67ba9284f9a03
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client bound lo0
+  result ok
+    tlv 7 len 4 23000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 0c000000
+    tlv 3 len 4 01000000
+    tlv 5 len 4 01000000
+    tlv 8 len 8 0900000001000000
+    tlv 17 len 4 b7330100
+client no wired
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client prohibit en0
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client require wifi
+  result ok
+    tlv 7 len 4 00000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+client require wired
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 0c000000
+    tlv 3 len 4 05000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 06000000603a1f77df6409c22db67ba9284f9a03
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client remote address 13
+  result ok
+    tlv 7 len 4 26000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client loopback 13
+  result ok
+    tlv 7 len 4 23000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 01000000
+    tlv 5 len 4 01000000
+    tlv 8 len 8 0900000001000000
+    tlv 17 len 4 b7330100
+client internet 13
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client own address 13
+  result ok
+    tlv 7 len 4 27000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client bound en0 13
+  result ok
+    tlv 7 len 4 26000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 0c000000
+    tlv 3 len 4 05000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 06000000603a1f77df6409c22db67ba9284f9a03
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client loopback bound en0 13
+  result ok
+    tlv 7 len 4 23000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 01000000
+    tlv 5 len 4 01000000
+    tlv 8 len 8 0900000001000000
+    tlv 17 len 4 b7330100
+client listener
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client own address
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+client path monitor bound lo0
+  result ok
+    tlv 7 len 4 23000000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 0c000000
+    tlv 3 len 4 01000000
+    tlv 5 len 4 01000000
+    tlv 8 len 8 0900000001000000
+    tlv 17 len 4 b7330100
+session open -1 errno 13
+netagent socket ok
+  ctl info 0
+  connect 0
+  register 0
+  register again -1 errno 22
+  necp copy agent 0 706561726f732e7465737400000000000000000000000000000000000000000070726f6265000000000000000000000000000000000000000000000000000000 0b000000080000000102030405060708
+client require the agent
+  result ok
+    tlv 7 len 4 04001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+client prohibit the agent type
+  result ok
+    tlv 7 len 4 24001000
+    tlv 1 len 16 <uuid>
+    tlv 2 len 4 00000000
+    tlv 5 len 4 05000000
+    tlv 10 len 4 dc050000
+    tlv 218 len 1 64
+    tlv 212 len 28 100200000a0002020000000000000000000000000000000000000000
+    tlv 6 len 20 1b000000298bb4fed2d042dca21b05b99253f55e
+    tlv 6 len 20 04000000d3c308cf22511a46fbd7253db2b2d892
+    tlv 8 len 8 0b00000005000000
+    tlv 17 len 4 b0330100
+    tlv 6 len 20 02000000b6db44b57d7346f0a0d55da94d052a0d
+    tlv 9 len 24 050000000b000000b6db44b57d7346f0a0d55da94d052a0d
+  necp trigger 0
+  message type 13 flags 0 len 32
+  unregister 0
+  necp copy agent after -1 errno 2
