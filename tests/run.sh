@@ -231,6 +231,18 @@ if sh tests/build-c.sh $T/fsevents-api "" tests/c/fsevents-api.c; then
 else echo "FAIL building fsevents-api"; fail=1; fi
 umount /private/tmp/fsvol 2>/dev/null; [ -n "$fsmd" ] && mdconfig -d -u $fsmd
 
+# the dataless-file resolver upcall (src/nspace.c): needs nobody else to be the resolver (no filecoordinationd running)
+if sh tests/build-c.sh $T/nspace "" tests/c/nspace.c; then
+	mkdir -p /private/tmp/nsp/dir /private/tmp/nsp/other && echo "0123456789abcdef" > /private/tmp/nsp/f && : > /private/tmp/nsp/dir/child
+	sysctl kern.darwinator.dataless=+/private/tmp/nsp/f >/dev/null && sysctl kern.darwinator.dataless=+/private/tmp/nsp/dir >/dev/null
+	out="$($T/nspace 2>&1)"; st=$?
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+	[ $st -eq 0 ] && echo "ok   nspace (resolver upcall: port 30, vfs.nspace.*, dataless objects)" || { echo "FAIL nspace: $st failure(s)"; fail=1; }
+	sysctl kern.darwinator.dataless= >/dev/null
+	rm -rf /private/tmp/nsp
+else echo "FAIL building nspace"; fail=1; fi
+
 kldunload darwinator && echo "ok   kldunload" || { echo "FAIL kldunload"; fail=1; }
 rm -rf "$T"
 exit $fail

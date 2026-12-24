@@ -1020,6 +1020,7 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 }
 
 #define	DARWIN_CTL_NAMED	110	/* a first level that neither system uses: the entries of the table that have no number of their own */
+#define	DARWIN_CTL_NSPACE	111	/* vfs.nspace.* */
 
 static int
 darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
@@ -1034,6 +1035,16 @@ darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
 	if ((error = copyin((void *)uap->a[4], name, len)) != 0 || (error = copyin((void *)uap->a[3], &room, sizeof(room))) != 0)
 		return (error);
 	name[len] = '\0';
+	if (darwin_nspace_sysctl_index(name) >= 0) {	/* vfs.nspace.* (nspace.c): numbers of their own */
+		oid[0] = DARWIN_CTL_NSPACE;
+		oid[1] = darwin_nspace_sysctl_index(name);
+		if (room < sizeof(oid))
+			return (ENOMEM);
+		room = sizeof(oid);
+		if ((error = copyout(oid, (void *)uap->a[2], sizeof(oid))) != 0)
+			return (error);
+		return (copyout(&room, (void *)uap->a[3], sizeof(room)));
+	}
 	for (i = 0; i < nitems(darwin_sysctls); i++)
 		if (strcmp(darwin_sysctls[i].name, name) == 0)
 			break;
@@ -1094,6 +1105,8 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 			return (error);
 		return (kernel_sysctl(td, hmib, 2, NULL, NULL, hostname, uap->a[5], NULL, 0));
 	}
+	if (mib[0] == DARWIN_CTL_NSPACE && namelen == 2)
+		return (darwin_nspace_sysctl(td, mib[1], (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (uap->a[4] != 0 && uap->a[5] != 0)
 		return (EPERM);			/* read-only */
 	if (mib[0] == DARWIN_CTL_NAMED && namelen == 2 && mib[1] >= 0 && (u_int)mib[1] < nitems(darwin_sysctls))
@@ -1126,6 +1139,8 @@ darwin_sysctlbyname(struct thread *td, struct darwin_args *uap)
 		if (handled)
 			return (error);
 	}
+	if (darwin_nspace_sysctl_index(name) >= 0)
+		return (darwin_nspace_sysctl(td, darwin_nspace_sysctl_index(name), (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (uap->a[4] != 0 && uap->a[5] != 0) {
 		if (strncmp(name, "kern.wq_", 8) == 0)	/* the limits of the workqueue (libdispatch sets kern.wq_limit_cooperative_threads at its start): accepted, there is no workqueue to limit */
 			return (0);

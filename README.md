@@ -116,6 +116,12 @@ The user-space daemons that run on top of this module (`launchd`, `notifyd`, `ws
 ## Where the rest went
 `dyld` (machrun, the cache and framework tools, notes on the real dyld) · `macdeps` (takes Apple's files from your own Mac; scripts and lists only) · `IOKit` (user-space IOKit: hid-stub) · `tests` (real Mac applications on pearOS) · `d` (the daemons and the stack scripts) · `QuartzCore/tools/ca` (the CA stream tools) · `AppKit/tools` (nib tools).  This repository keeps the kernel module (`src/`; `src/iosurface.c` is the IOSurfaceRoot user client: create, lookup, the memory as POSIX shared memory, the fast traps lock/unlock (with the seed), release, and the use counts 0/1 in a state page shared by every client of a surface), its tests (`tests/c`, `tests/macho-toolchain`, `tests/run.sh`, `tests/mac`: built on a Mac, e.g. `usecount.c`) and `tools/mkmacho.py`, `tools/elf2macho.py`, `tools/vm-test.sh`.
 
+## File coordination: dataless files and the nspace resolver
+
+`src/nspace.c` is the kernel side of XNU's namespace upcall (`bsd/vfs/vfs_syscalls.c`, `osfmk/mach/vfs_nspace.defs`), the part `filecoordinationd` serves on host special port 30 (`com.apple.FileCoordination.kernel.ipc`): the sysctls `vfs.nspace.{resolver,complete,prevent_materialization,thread_prevent_materialization}`, `SF_DATALESS` in `st_flags` and `getattrlist`, `getiopolicy_np` type `IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES`, `host_get_special_port` / `host_set_special_port` (412, 413; ports 8-37, root only). A system call that needs a dataless file sends the resolver the same message XNU sends and waits for `vfs.nspace.complete`. Test: `tests/c/nspace.c`.
+
+Differences from XNU: the message is sent without a reply port (XNU makes a synchronous MIG call); a look-up asks only for the immediate parent directory; the list of system calls that ask is ours (APFS is closed). No file system here makes a file dataless (that needs a File Provider), so the only way to mark one is the root-only `kern.darwinator.dataless` (`+/path`, `-/path`, empty clears), kept in memory, for tests.
+
 ## dyld policy (AMFI) and csops
 
 **dyld's question to AMFI.**  dyld 1387 asks the kernel what a process may do: `__mac_syscall("AMFI", 90, {u64 input, u64 *output})` (`amfi_check_dyld_policy_self`; input bit 1 = dyld thinks the

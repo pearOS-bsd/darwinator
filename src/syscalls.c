@@ -155,7 +155,7 @@ darwin_stat_out(struct thread *td, const struct stat *sb, void *ubuf)
 	d.st_size = sb->st_size;
 	d.st_blocks = sb->st_blocks;
 	d.st_blksize = sb->st_blksize;
-	d.st_flags = sb->st_flags;
+	d.st_flags = sb->st_flags | darwin_nspace_flags(sb);
 	d.st_gen = (uint32_t)sb->st_gen;
 	return (copyout(&d, ubuf, sizeof(d)));
 }
@@ -338,4 +338,5 @@ darwin_syscalls_init(void)
 		} else if (darwin_syscallnames[i] == NULL)
 			darwin_syscallnames[i] = "#unnamed";
 	}
+	darwin_nspace_init();		/* last: it wraps what is in the table */
 }
