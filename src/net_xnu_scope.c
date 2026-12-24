@@ -799,10 +799,16 @@ nxnu_scope_fini(void)
 
 	if (!scope_ready)
 		return;
-	if (sub4 != NULL)
-		rib_unsubscribe(sub4);
-	if (sub6 != NULL)
-		rib_unsubscribe(sub6);
+	{
+		struct epoch_tracker et;
+
+		NET_EPOCH_ENTER(et);	/* rib_unsubscribe() asserts the epoch (a kernel with INVARIANTS panics at kldunload) */
+		if (sub4 != NULL)
+			rib_unsubscribe(sub4);
+		if (sub6 != NULL)
+			rib_unsubscribe(sub6);
+		NET_EPOCH_EXIT(et);
+	}
 	NET_EPOCH_WAIT();
 	EVENTHANDLER_DEREGISTER(ifnet_link_event, eh_link);
 	EVENTHANDLER_DEREGISTER(ifnet_event, eh_if);
