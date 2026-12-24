@@ -43,6 +43,7 @@ static i64 dmach7(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g)
 #define	SYS_wait4	7
 #define	SYS_kill	37
 #define	SYS_rename	128
+#define	SYS_sysctl	202
 #define	SYS_sysctlbyname 274
 #define	SYS_iopolicysys	322
 #define	SYS_getdirentries64 344
@@ -65,6 +66,14 @@ static i64 sysget(const char *name, int *v)
 	return S(SYS_sysctlbyname, name, slen(name), v, &len, 0, 0);
 }
 static i64 sysset(const char *name, void *v, int size) { return S(SYS_sysctlbyname, name, slen(name), 0, 0, v, size); }
+/* what libSystem's sysctlbyname does: ask name2oid {0,3} for the number, then sysctl with it */
+static i64 sysoid(const char *name, int *v)
+{
+	int q[2] = { 0, 3 }, oid[4];
+	u64 len = sizeof(oid), vlen = 4;
+	i64 r = S(SYS_sysctl, q, 2, oid, &len, name, slen(name));
+	return r != 0 ? r : S(SYS_sysctl, oid, len / 4, v, &vlen, 0, 0);
+}
 static void complete(unsigned id, int err) { unsigned a[2] = { id, (unsigned)err }; check("vfs.nspace.complete", sysset("vfs.nspace.complete", a, 8) == 0, id); }
 
 #define	DIR_	"/private/tmp/nsp/"
@@ -143,6 +152,8 @@ int main_(void)
 	check("set resolver", sysset("vfs.nspace.resolver", &one, 4) == 0, 0);
 	v = -1;
 	check("resolver is 1", sysget("vfs.nspace.resolver", &v) == 0 && v == 1, v);
+	v = -1;
+	check("resolver is 1 by number (name2oid, as libSystem asks)", sysoid("vfs.nspace.resolver", &v) == 0 && v == 1, v);
 	v = -1;
 	check("the resolver does not materialize", sysget("vfs.nspace.prevent_materialization", &v) == 0 && v == 1, v);
 	fd = S(SYS_open, DIR_ "f", 0, 0, 0, 0, 0);
