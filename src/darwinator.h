@@ -103,6 +103,21 @@ void	darwin_stack_init(struct sysentvec *);	/* where the stack of a Darwin proce
 dev_t	darwin_to_dev(int32_t);				/* Darwin dev_t (major << 24 | minor) <-> FreeBSD's */
 int32_t	darwin_from_dev(dev_t);
 struct stat;
+struct proc;
+/* nspace.c: the dataless-file resolver upcall */
+void	darwin_nspace_init(void);
+void	darwin_nspace_exit(struct proc *);
+uint32_t darwin_nspace_flags(const struct stat *);	/* SF_DATALESS for a marked object */
+int	darwin_nspace_sysctl_index(const char *);
+int	darwin_nspace_sysctl(struct thread *, int, void *, size_t *, const void *, size_t);
+/* mach_ipc.c: a kernel message to host special port 30 (filecoordinationd) */
+int	darwin_mach_nspace_send(const void *, uint32_t);
+/* syscalls_compat.c: setiopolicy_np values (scope 0 process, 1 thread) */
+int	darwin_iopolicy_thread(struct thread *, int);
+int	darwin_iopolicy_process(struct thread *, int);
+void	darwin_iopolicy_set(struct thread *, int, int, int);
+void	darwin_iopolicy_fork(struct proc *, struct proc *);
+void	darwin_iopolicy_exit(struct proc *);
 int	darwin_has_entitlement(struct thread *, const char *);	/* syscalls_posix.c: the executable's code signature has the entitlement set to true */
 size_t	darwin_volume_path(const char *, char *, size_t);	/* syscalls_event.c: the path of a file of the data volume as xnu reports it (/System/Volumes/Data/...) */
 uint64_t	darwin_file_id(const struct stat *);	/* syscalls_event.c: st_ino, made unique per tmpfs mount (every tmpfs shows as the data volume) */

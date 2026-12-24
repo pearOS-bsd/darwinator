@@ -82,7 +82,7 @@ stat32_out(const struct stat *sb, void *ubuf)
 	d.st_mtimespec.tv_sec = sb->st_mtim.tv_sec; d.st_mtimespec.tv_nsec = sb->st_mtim.tv_nsec;
 	d.st_ctimespec.tv_sec = sb->st_ctim.tv_sec; d.st_ctimespec.tv_nsec = sb->st_ctim.tv_nsec;
 	d.st_size = sb->st_size; d.st_blocks = sb->st_blocks; d.st_blksize = sb->st_blksize;
-	d.st_flags = sb->st_flags; d.st_gen = (uint32_t)sb->st_gen;
+	d.st_flags = sb->st_flags | darwin_nspace_flags(sb); d.st_gen = (uint32_t)sb->st_gen;
 	return (copyout(&d, ubuf, sizeof(d)));
 }
 
@@ -624,7 +624,7 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
  * Foundation's NSFileCoordinator sets IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES (3) for the thread to OFF (1) around every coordinated access, reads it back and asserts that it got what it set
  * (__NSSetThreadSpecificMaterializationState: "materializationOffState == IOPOL_MATERIALIZE_DATALESS_FILES_OFF", NSFileCoordinator.m:1002): the call was a no-op, a get returned the caller's
  * own uninitialised struct, and every coordinated read (Quick Look reads its item that way) killed the Finder with SIGILL.  A small table keeps what was set, per thread (scope 1) or per process
- * (scope 0), for every iotype; a get returns the thread's value, else the process's, else 0 (IOPOL_DEFAULT), as xnu does for a thread that never set one. */
+ * (scope 0), for every iotype; a get returns the value of the scope asked for, as xnu does. */
 #define IOP_SLOTS 256
 static struct iop_slot { int pid; int tid; int scope; int iotype; int policy; } iop_tab[IOP_SLOTS];
 static struct mtx iop_mtx;
@@ -649,28 +649,82 @@ iop_find(int pid, int tid, int scope, int iotype, int create)
 	return (free_);
 }
 
+/* what a get of a scope that nobody set answers: the process materializes dataless files by default (IOPOL_MATERIALIZE_DATALESS_FILES_ON, measured on macOS 26.7), everything else 0 */
+static int
+iop_get(int pid, int tid, int scope, int iotype)
+{
+	struct iop_slot *e;
+	int v;
+
+	mtx_lock(&iop_mtx);
+	e = iop_find(pid, tid, scope, iotype, 0);
+	v = e != NULL ? e->policy : 0;
+	mtx_unlock(&iop_mtx);
+	return (v == 0 && scope == 0 && iotype == 3 ? 2 : v);
+}
+
+int
+darwin_iopolicy_thread(struct thread *td, int iotype)
+{
+	return (iop_get(td->td_proc->p_pid, td->td_tid, 1, iotype));
+}
+
+int
+darwin_iopolicy_process(struct thread *td, int iotype)
+{
+	return (iop_get(td->td_proc->p_pid, 0, 0, iotype));
+}
+
+void
+darwin_iopolicy_set(struct thread *td, int scope, int iotype, int policy)
+{
+	mtx_lock(&iop_mtx);
+	iop_find(td->td_proc->p_pid, td->td_tid, scope, iotype, 1)->policy = policy;
+	mtx_unlock(&iop_mtx);
+}
+
+/* XNU keeps the process's materialization policy across fork and exec */
+void
+darwin_iopolicy_fork(struct proc *parent, struct proc *child)
+{
+	struct iop_slot *e;
+
+	mtx_lock(&iop_mtx);
+	e = iop_find(parent->p_pid, 0, 0, 3, 0);
+	if (e != NULL)
+		iop_find(child->p_pid, 0, 0, 3, 1)->policy = e->policy;
+	mtx_unlock(&iop_mtx);
+}
+
+/* a pid that is used again must not get the old process's policy (the slot stays in the probe chain) */
+void
+darwin_iopolicy_exit(struct proc *p)
+{
+	u_int i;
+
+	mtx_lock(&iop_mtx);
+	for (i = 0; i < IOP_SLOTS; i++)
+		if (iop_tab[i].pid == p->p_pid)
+			iop_tab[i].policy = 0;
+	mtx_unlock(&iop_mtx);
+}
+
 static int
 darwin_iopolicysys(struct thread *td, struct darwin_args *uap)
 {
 	struct { int scope; int iotype; int policy; } p;
-	struct iop_slot *e;
-	int error, pid = td->td_proc->p_pid, tid = td->td_tid;
+	int error, scope;
 
 	td->td_retval[0] = 0;
 	if ((error = copyin((void *)uap->a[1], &p, sizeof(p))) != 0) return (error);
-	if (darwin_debug >= 1) printf("darwinator: %s[%d] tid %d: iopolicysys(cmd %ld, scope %d, iotype %d, policy %d)\n", td->td_proc->p_comm, pid, tid, (long)uap->a[0], p.scope, p.iotype, p.policy);
-	mtx_lock(&iop_mtx);
+	if (darwin_debug >= 1) printf("darwinator: %s[%d] tid %d: iopolicysys(cmd %ld, scope %d, iotype %d, policy %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, td->td_tid, (long)uap->a[0], p.scope, p.iotype, p.policy);
+	scope = p.scope == 1 ? 1 : 0;
 	if ((int)uap->a[0] == 2) {		/* IOPOL_CMD_SET */
-		e = iop_find(pid, tid, p.scope == 1 ? 1 : 0, p.iotype, 1);
-		e->policy = p.policy;
-		mtx_unlock(&iop_mtx);
+		darwin_iopolicy_set(td, scope, p.iotype, p.policy);
 		return (0);
 	}
-	if ((int)uap->a[0] != 1) { mtx_unlock(&iop_mtx); return (0); }
-	e = iop_find(pid, tid, 1, p.iotype, 0);			/* IOPOL_CMD_GET */
-	if (e == NULL) e = iop_find(pid, tid, 0, p.iotype, 0);
-	p.policy = e != NULL ? e->policy : 0;
-	mtx_unlock(&iop_mtx);
+	if ((int)uap->a[0] != 1) return (0);
+	p.policy = scope == 1 ? darwin_iopolicy_thread(td, p.iotype) : darwin_iopolicy_process(td, p.iotype);	/* IOPOL_CMD_GET */
 	return (copyout(&p, (void *)uap->a[1], sizeof(p)));
 }
 

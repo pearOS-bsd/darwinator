@@ -2191,6 +2191,8 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 		tr[3] = m->suid; tr[4] = m->sgid;				/* the security token */
 		tr[5] = darwin_auid_of_asid(m->sasid); tr[6] = m->suid; tr[7] = m->sgid; tr[8] = m->suid; tr[9] = m->sgid;	/* auid euid egid ruid rgid, as TASK_AUDIT_TOKEN gives them */
 		tr[10] = m->spid; tr[11] = m->sasid; tr[12] = 1;		/* pid asid pidversion (the exec count: 1, as in the token of the task); the asid is the session of getaudit_addr (it was the pid: launchservicesd stand-ins handed it out as LSSessionID and the window server got a wrong session in CreateApplication) */
+		if (m->spid == 0)			/* the kernel's audit token is all zeros (KERNEL_AUDIT_TOKEN): filecoordinationd refuses an upcall with any other */
+			memset(&tr[5], 0, 8 * sizeof(tr[0]));
 		tr[13] = (uint32_t)ctxv; tr[14] = (uint32_t)(ctxv >> 32);	/* the context of the port (the trailer of 60 bytes) */
 		if (darwin_debug >= 2)
 			printf("darwinator: %s[%d]: received id %#x, size %u, option %#x, buffer %u: trailer %u bytes (sender pid %d)%s\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), m->size, option, rsize, tsize, m->spid, at + tsize <= rsize ? "" : " DOES NOT FIT");
@@ -2367,6 +2369,85 @@ mig_reply(struct ktask *t, struct kmsg *req, int id, int kr, struct kport *give,
 	(void)t;
 }
 
+
+/*
+ * The host special ports (osfmk/mach/host_special_ports.h): the ones a daemon registers through launchd's HostSpecialPort key.  The kernel's own (below
+ * HOST_MAX_SPECIAL_KERNEL_PORT = 7) are not set this way.  Root only, as the host privilege port of XNU.  The table holds a reference on each port.
+ */
+#define	HOST_SPECIAL_MIN	8
+#define	HOST_SPECIAL_MAX	38
+#define	HOST_FILECOORDINATIOND	30
+static struct kport *host_ports[HOST_SPECIAL_MAX];
+
+static void
+host_special(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m, int id)
+{
+	const uint8_t *d = m->data;
+	bool set = id == 413;
+	int which = set ? (m->size >= 52 ? (int)rd32(d, 48) : -1) : (m->size >= 40 ? (int)rd32(d, 36) : -1);
+
+	if (td->td_ucred->cr_uid != 0 || which < HOST_SPECIAL_MIN || which >= HOST_SPECIAL_MAX) {
+		mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
+		return;
+	}
+	if (set) {
+		struct kport *np = m->ncarry ? m->carry[0].port : NULL;
+
+		if (np != NULL)
+			np->refs++;
+		kp_unref(host_ports[which]);
+		host_ports[which] = np;
+		mig_reply(t, m, id, 0, NULL, NULL, 0, NULL, 0);
+		return;
+	}
+	if (host_ports[which] == NULL || host_ports[which]->dead) {	/* a null port: the descriptor with no right */
+		struct kport *to = m->reply.port;
+		struct kmsg *r;
+		uint8_t *rd;
+
+		if (to == NULL || to->dead)
+			return;
+		r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+		r->data = rd = malloc(40, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+		r->size = 40;
+		wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+		wr32(rd, 4, 40); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+		rd[28 + 10] = MM_MOVE_SEND;
+		MQ_ENQ(&to->q, r);
+		to->qn++; kq_post(to);
+		mq_wake(to);
+		return;
+	}
+	mig_reply(t, m, id, 0, host_ports[which], NULL, 0, NULL, 0);
+}
+
+/* a message of the kernel (sender pid 0, a zero audit token) to the resolver's port.  0, or ENXIO when nobody holds the port. */
+int
+darwin_mach_nspace_send(const void *data, uint32_t size)
+{
+	struct kport *to;
+	struct kmsg *r;
+	int error = ENXIO;
+
+	r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->data = malloc(size, M_DARWIN_IPC, M_WAITOK);
+	memcpy(r->data, data, size);
+	r->size = size;
+	sx_xlock(&km_sx);
+	to = host_ports[HOST_FILECOORDINATIOND];
+	if (to != NULL && !to->dead) {
+		MQ_ENQ(&to->q, r);
+		to->qn++; kq_post(to);
+		mq_wake(to);
+		error = 0;
+	}
+	sx_xunlock(&km_sx);
+	if (error != 0) {
+		free(r->data, M_DARWIN_IPC);
+		free(r, M_DARWIN_IPC);
+	}
+	return (error);
+}
 
 /* MACH_NOTIFY_DEAD_NAME (72): header, NDR, the name (mach_dead_name_notification_t) */
 static void
@@ -4398,6 +4479,10 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 
 	if (mig_info(td, t, dest, m, id))
 		return;
+	if (dest->kind == KP_HOST && (id == 412 || id == 413)) {	/* host_get_special_port / host_set_special_port (host_priv.defs) */
+		host_special(td, t, dest, m, id);
+		return;
+	}
 	if (dest->kind == KP_HOST && id == 205) {			/* host_get_io_main(host, *io_main): the port of IOKit (the programs that look for a display, a HID device or a GPU ask for it first) */
 		struct kport *ip = kp_new(KP_IOKIT);
 
@@ -4894,6 +4979,7 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 	struct ktask *t1, *t2;
 	int i;
 
+	darwin_iopolicy_fork(p1, p2);
 	sx_xlock(&km_sx);
 	t1 = kt_get(p1, false);
 	/* a parent that is not a Mach-O program (sh, chroot, daemon: what a launchd job is started through) keeps its task: the special ports go on to its children as to those of a
@@ -4924,6 +5010,8 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 	struct ktask *t;
 	int i;
 
+	darwin_nspace_exit(p);		/* the resolver: what waits for it gets ETIMEDOUT */
+	darwin_iopolicy_exit(p);
 	iosurface_proc_exit(p);		/* its uses of IOSurfaces go (the memory of a surface that nobody uses any more is freed) */
 	if (darwin_debug >= 1 && p->p_sysent == &darwin_sysvec && p->p_xsig == 0)
 		printf("darwinator: %s[%d] exited with status %d\n", p->p_comm, p->p_pid, (int)p->p_xexit);
@@ -5181,6 +5269,12 @@ darwin_mach_fini(void)
 	(void)kqueue_del_filteropts(EVFILT_MACHPORT_SLOT);
 	EVENTHANDLER_DEREGISTER(process_fork, fork_tag);
 	EVENTHANDLER_DEREGISTER(process_exit, exit_tag);
+	sx_xlock(&km_sx);
+	for (i = 0; i < HOST_SPECIAL_MAX; i++) {	/* the host special ports still hold their references */
+		kp_unref(host_ports[i]);
+		host_ports[i] = NULL;
+	}
+	sx_xunlock(&km_sx);
 	for (;;) {		/* the timers that are armed still: their callouts would fire into code that is gone */
 		struct kport *tp;
 
