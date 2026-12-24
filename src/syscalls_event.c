@@ -306,7 +306,7 @@ struct dkev_arg {
 	int	nout;			/* the events that were really given in that mode */
 	struct { uint64_t ident, udata; int16_t filter; uint16_t flags; } chg[64];	/* the changes of this call as they were given: an error comes back with the flags of its change (libdispatch looks for EV_DELETE in it before it touches the udata of a note that it has freed already) */
 	int nchg;
-	struct { uint64_t fake, ident, udata; uint16_t flags; } est[16];	/* thread requests of workloops refused as stale (XNU: ESTALE): the placeholder change and the change it stands for */
+	struct { uint64_t fake, ident, udata, eaddr, emask, state; uint32_t qos, fflags; uint16_t flags; } est[16];	/* thread requests of workloops refused as stale (XNU: ESTALE): the placeholder change and the change it stands for; state is what the queue holds now (XNU writes it into ext[3]) */
 	int nest;
 	uint64_t dout, davail;		/* kevent_qos: the buffer in which the events of Mach ports bring their messages, and what is left of it */
 };
@@ -473,6 +473,7 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 
 	for (i = 0; i < count; i++) {
 		uint64_t wl_estale = 0;		/* this change is a stale thread request that gets ESTALE back */
+		uint32_t qos = 0;
 
 		memset(&d, 0, sizeof(d));
 		if (a->size == 72) {			/* kevent_qos_s: ident 0, filter 8, flags 10, qos 12, udata 16, fflags 24, xflags 28, data 32, ext[4] 40 */
@@ -482,6 +483,7 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 				return (error);
 			memcpy(&d.ident, raw, 8); memcpy(&d.filter, raw + 8, 2); memcpy(&d.flags, raw + 10, 2); memcpy(&d.udata, raw + 16, 8);
 			memcpy(&d.fflags, raw + 24, 4); memcpy(&d.data, raw + 32, 8); memcpy(d.ext, raw + 40, 32);
+			memcpy(&qos, raw + 12, 4);
 		} else if ((error = copyin(a->in, &d, a->size)) != 0)
 			return (error);
 		a->in += a->size;
@@ -548,6 +550,8 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 			else if ((d.fflags & 0x100 /* NOTE_WL_IGNORE_ESTALE */) == 0 && a->nest < (int)nitems(a->est)) {	/* the error comes back: a delete of a placeholder that is not there, turned into ESTALE on the way out */
 				wl_estale = 0x57fffffd00000000ULL | (uint64_t)a->nest;
 				a->est[a->nest].fake = wl_estale; a->est[a->nest].ident = d.ident; a->est[a->nest].udata = d.udata; a->est[a->nest].flags = d.flags;
+				a->est[a->nest].fflags = d.fflags; a->est[a->nest].qos = qos;
+				a->est[a->nest].eaddr = d.ext[1]; a->est[a->nest].emask = d.ext[2]; a->est[a->nest].state = qs;
 				a->nest++;
 			}
 			sx_xunlock(&wl_tr_sx);
@@ -627,6 +631,9 @@ darwin_kev_copyout(void *argp, struct kevent *kevp, int count)
 			printf("darwinator: %s[%d]: kevent error event: ident %#lx filter %d flags %#x fflags %#x data %ld udata %p\n", curthread->td_proc->p_comm, curthread->td_proc->p_pid, (u_long)kevp[i].ident, kevp[i].filter, kevp[i].flags, kevp[i].fflags, (long)kevp[i].data, kevp[i].udata);
 		if (darwin_debug >= 1 && (kevp[i].flags & EV_ONESHOT) != 0 && kevp[i].filter != EVFILT_EMPTY)
 			printf("darwinator: %s[%d]: one-shot event out: ident %#lx filter %d flags %#x fflags %#x data %ld udata %p\n", curthread->td_proc->p_comm, curthread->td_proc->p_pid, (u_long)kevp[i].ident, filter_to_darwin(kevp[i].filter), kevp[i].flags, kevp[i].fflags, (long)kevp[i].data, kevp[i].udata);
+		uint32_t qos = 0;
+		size_t extlen = 16;			/* ext[2] and ext[3] are given back for an ESTALE only */
+
 		memset(&d, 0, sizeof(d));
 		d.ident = kevp[i].ident;
 		d.filter = filter_to_darwin(kevp[i].filter);
@@ -644,7 +651,12 @@ darwin_kev_copyout(void *argp, struct kevent *kevp, int count)
 
 			for (q = 0; q < a->nest; q++)
 				if (a->est[q].fake == kevp[i].ident) {
+					/* XNU gives the change back as it was, with the state that it found in ext[3]: libdispatch's handler of the error (_dispatch_kevent_workloop_drain_error)
+					 * takes an ESTALE only with NOTE_WL_THREAD_REQUEST in fflags and the address and mask in ext[1] and ext[2] (else: "Unexpected error from kevent"), and decides from ext[3] what to do */
 					d.ident = a->est[q].ident; d.filter = -17; d.flags = a->est[q].flags | EV_ERROR; d.data = 70 /* ESTALE */; d.udata = a->est[q].udata;
+					d.fflags = a->est[q].fflags; qos = a->est[q].qos;
+					d.ext[0] = 0; d.ext[1] = a->est[q].eaddr; d.ext[2] = a->est[q].emask; d.ext[3] = a->est[q].state;
+					extlen = 32;
 					break;
 				}
 		} else
@@ -696,7 +708,8 @@ darwin_kev_copyout(void *argp, struct kevent *kevp, int count)
 
 			memset(raw, 0, sizeof(raw));
 			memcpy(raw, &d.ident, 8); memcpy(raw + 8, &d.filter, 2); memcpy(raw + 10, &d.flags, 2); memcpy(raw + 16, &d.udata, 8);
-			memcpy(raw + 24, &d.fflags, 4); memcpy(raw + 32, &d.data, 8); memcpy(raw + 40, d.ext, 16);
+			memcpy(raw + 12, &qos, 4);
+			memcpy(raw + 24, &d.fflags, 4); memcpy(raw + 32, &d.data, 8); memcpy(raw + 40, d.ext, extlen);
 			error = copyout(raw, a->out, 72);
 		} else
 			error = copyout(&d, a->out, a->size);
@@ -968,8 +981,8 @@ darwin_wq_kevent(struct thread *td, int64_t kqid, uint64_t in, int nin, uint64_t
 	}
 	error = kern_kevent(td, ke->fd, nin, nout, &ops, &zero);
 	kq_done(ke);
-	if (error == 0 && !a.errors_only)
-		*count = td->td_retval[0];		/* (in the receipt mode that is the number of receipts, not of events) */
+	if (error == 0)
+		*count = a.errors_only ? a.nout : td->td_retval[0];	/* (in the receipt mode td_retval is the number of receipts, not of events: a.nout is the errors that were written over the changes) */
 	*davail = a.davail;
 	return (error);
 }

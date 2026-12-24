@@ -97,6 +97,13 @@ if sh tests/build-c.sh $T/wqreq "" tests/c/wqreq.c; then
 	[ $st -eq 0 ] && echo "ok   wqreq (updated thread requests of workloops are served)" || { echo "FAIL wqreq: $st failure(s)"; fail=1; }
 else echo "FAIL building wqreq"; fail=1; fi
 
+# a stale take-back of a workloop's thread request: ESTALE as XNU gives it, also to the thread that returns with it
+if sh tests/build-c.sh $T/wqestale "" tests/c/wqestale.c; then
+	out="$($T/wqestale 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   wqestale (ESTALE of a thread request comes back)" || { echo "FAIL wqestale: $st failure(s)"; fail=1; }
+else echo "FAIL building wqestale"; fail=1; fi
+
 # the kqueues of workloops (kevent_id): one process with more than 1024 of them, the same new workloop used by four threads at once, and the events of the 200th workloop reaching a thread of the pool (x86-64 only)
 if sh tests/build-c.sh $T/kqid "" tests/c/kqid.c; then
 	out="$($T/kqid 2>&1)"; st=$?

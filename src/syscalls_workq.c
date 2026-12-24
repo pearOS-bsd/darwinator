@@ -159,7 +159,7 @@ wq_get(struct proc *p, bool create)
 }
 
 /* debugging: the last thread-request operations on workloops (kern.darwinator.wl_dump prints them): A add, a add found stale (ignored), D delete, d delete found stale (ESTALE),
- * S served to a thread, X dropped as stale when about to be served, E events of a workloop handed out without a request */
+ * S served to a thread, X dropped as stale when about to be served, E events of a workloop handed out without a request, R errors of the changes given back to the thread */
 static struct { pid_t pid; lwpid_t tid; char op; int64_t id; uint64_t qs, mask, val; int ticks; } trlog[512];
 static volatile u_int trlog_n;
 void darwin_trlog(struct thread *td, char op, int64_t id, uint64_t qs, uint64_t mask, uint64_t val);
@@ -470,6 +470,33 @@ wq_park_loop(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, i
 		error = darwin_wq_kevent(td, first_kq, item, nevents, kevent_list, 0, data_buf, &davail, &count);
 		if (darwin_debug >= 2)
 			printf("darwinator: %s[%d]: the changes of the thread (%d) for the kqueue %ld: error %d\n", td->td_proc->p_comm, td->td_proc->p_pid, nevents, (long)first_kq, error);
+		/* A change of a workloop's thread that fails comes back to the SAME thread, which stays bound to the workloop (XNU: workq_handle_stack_events starts it again with the error events
+		 * instead of parking it).  libdispatch needs this for the thread request that it takes back with its last drain (EV_DELETE in the deferred list): ESTALE says that the queue has work
+		 * again, and the thread drains it.  The error was dropped, and the thread parked with libdispatch believing the request gone.  Errors of the other filters are left out as before. */
+		if (error == 0 && count > 0 && t->bound != 0) {
+			uint8_t errs[WQ_KEVENT_LIST_LEN * WQ_KEVENT_SIZE];
+			int j, m = 0;
+
+			for (j = 0; j < MIN(count, WQ_KEVENT_LIST_LEN); j++) {
+				uint8_t *e = errs + m * WQ_KEVENT_SIZE;
+				int16_t filter;
+				uint16_t fl;
+
+				if (copyin((void *)(uintptr_t)(item + (uint64_t)j * WQ_KEVENT_SIZE), e, WQ_KEVENT_SIZE) != 0)
+					break;
+				memcpy(&filter, e + 8, 2); memcpy(&fl, e + 10, 2);
+				if (filter == -17 && (fl & 0x4000 /* EV_ERROR */) != 0)
+					m++;
+			}
+			if (m > 0 && copyout(errs, (void *)(uintptr_t)kevent_list, (size_t)m * WQ_KEVENT_SIZE) == 0) {
+				uint64_t kqid = (uint64_t)t->bound;
+
+				(void)copyout(&kqid, (void *)(uintptr_t)(kevent_list - 8), sizeof(kqid));
+				darwin_trlog(td, 'R', t->bound, 0, 0, (uint64_t)m);
+				wq_set_regs(td, t, wqstart, kevent_list, base_flags | WQ_FLAG_THREAD_WORKLOOP, (uint32_t)m, data_buf & ~0xfULL);
+				return (EJUSTRETURN);
+			}
+		}
 		if (darwin_debug >= 2 && error != 0 && nevents > 0) {
 			uint8_t c[72];
 
