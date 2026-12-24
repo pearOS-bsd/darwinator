@@ -579,6 +579,9 @@ nxnu_conv_dump(struct thread *td, const char *in, size_t inlen, bool two, int ms
 		h.rtm_type = msgtype != 0 ? rtm->rtm_type : two ? NXNU_RTM_GET2 : RTM_GET;
 		h.rtm_index = rtm->rtm_index;
 		h.rtm_flags = nxnu_route_flags(rtm->rtm_flags, is_default) | (rtm->rtm_flags & NXNU_RTF_IFSCOPE);	/* the bit is free in FreeBSD: net_xnu_scope.c marks with it */
+		if (msgtype == 0 && (rtm->rtm_flags & RTF_GATEWAY) == 0 && ((const struct sockaddr *)tmp)->sa_family == NXNU_AF_INET6 &&
+		    IN6_IS_ADDR_LINKLOCAL(&((const struct sockaddr_in6 *)tmp)->sin6_addr) && (rtm->rtm_flags & RTF_HOST) == 0)
+			h.rtm_flags |= NXNU_RTF_IFSCOPE;	/* fe80::%if/64 is a scoped route of its interface in XNU ("UCI") */
 		h.rtm_addrs = newaddrs;
 		h.rtm_pid = rtm->rtm_pid;
 		h.rtm_seq = rtm->rtm_seq;
