@@ -214,8 +214,8 @@ if sh tests/build-c.sh $T/voltime "" tests/c/voltime.c; then
 else echo "FAIL building voltime"; fail=1; fi
 umount /private/tmp/vtnull 2>/dev/null; umount /private/tmp/vtvol 2>/dev/null; [ -n "$vtmd" ] && mdconfig -d -u $vtmd
 
-# getattrlist packs the volume attributes in XNU's order
-for t in volattr; do
+# getattrlist packs the volume attributes in XNU's order; fsgetpath follows renamed and removed files and returns (a kernel path walk must not spin: time limit)
+for t in volattr fsgetpath; do
 	if sh tests/build-c.sh $T/$t "" tests/c/$t.c; then
 		out="$(timeout -s KILL 60 $T/$t 2>&1)"; st=$?
 		echo "$out" | sed 's/^/     | /'
