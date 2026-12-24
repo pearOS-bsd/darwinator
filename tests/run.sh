@@ -167,6 +167,14 @@ if [ $ARCH = x86_64 ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; t
 	else echo "FAIL portmany: $out"; fail=1; fi
 else echo "skip portmany (no ld64.lld)"; fi
 
+# dropping a send right of MACH_PORT_NULL or MACH_PORT_DEAD succeeds (securityd does); the Mac's answers
+if [ $ARCH = x86_64 ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
+	if cc --target=x86_64-apple-macosx12.0 -O1 -ffreestanding -fno-builtin -fno-stack-protector -c tests/c/nullport.c -o $T/nullport.o 2>/dev/null &&
+	   /usr/local/llvm21/bin/ld64.lld -arch x86_64 -platform_version macos 12.0 12.0 -e _main -o $T/nullport $T/nullport.o -Ltests/c/mqfull-tbd -lSystem 2>/dev/null &&
+	   out="$($T/nullport 2>&1)"; then echo "ok   nullport (null and dead port names)"
+	else echo "FAIL nullport: $out"; fail=1; fi
+else echo "skip nullport (no ld64.lld)"; fi
+
 # a Mach-O file of the other architecture is refused, ELF programs and scripts still run
 OTHER=arm64; [ $ARCH = arm64 ] && OTHER=x86_64
 python3 tools/mkmacho.py --arch $OTHER -o $T/other
