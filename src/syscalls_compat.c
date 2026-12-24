@@ -557,7 +557,7 @@ int darwin_sbx_consume(struct thread *td, const uint64_t a[3]);
  * 0x20 a failed DYLD_INSERT_LIBRARIES library is no error, 0x40 interposing, 0x80 variables of LC_DYLD_ENVIRONMENT, 0x100 pseudo dylibs (_dyld_pseudodylib_*),
  * 0x200 AMFI_DYLD_OUTPUT_ALLOW_LIBSYSTEM_OVERRIDE (a file may replace a "protected" cache dylib: libSystem.B, libsystem_secinit, libsystem_sandbox, libxpc; ProcessConfig::DyldCache::isProtectedLibSystemPath).
  * The kernel of the Mac VM (macOS 26.7.2, SIP off, amfi_get_out_of_my_way=1) answers 0x3df for input 0 (every bit but 0x20) and 0x340 for input 2 (dyld says: restricted), for any program (unsigned,
- * ad-hoc, hardened runtime, get-task-allow, __RESTRICT segment: measured with amfiprobe).  kern.darwinator.amfi_dyld_flags is the answer for a process that System Integrity Protection does not restrict. */
+ * ad-hoc, hardened runtime, get-task-allow, __RESTRICT segment: measured with amfiprobe).  Input bit 2 is what dyld says of a program with a __RESTRICT segment.  kern.darwinator.amfi_dyld_flags is the answer for a process that System Integrity Protection does not restrict. */
 #define	DARWIN_AMFI_DYLD_FLAGS	0x3df
 SYSCTL_DECL(_kern_darwinator);
 static int darwin_amfi_dyld_flags = DARWIN_AMFI_DYLD_FLAGS;
@@ -581,7 +581,9 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 
 		memset(pol, 0, sizeof(pol));
 		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "AMFI") == 0 && copyin((void *)uap->a[2], &a, sizeof(a)) == 0 && a.out != 0) {
-			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : (uint64_t)(uint32_t)darwin_amfi_dyld_flags;	/* restricted by System Integrity Protection: @-paths only */
+			/* restricted by System Integrity Protection: @-paths only.  dyld says in input bit 1 (PROC_HAS_RESTRICT_SEG) that the program has a __RESTRICT segment: the Mac's
+			 * kernel then answers 0x340 (no @-paths, path variables or fallback paths) */
+			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : (a.in & 0x2) != 0 ? 0x340 & (uint64_t)(uint32_t)darwin_amfi_dyld_flags : (uint64_t)(uint32_t)darwin_amfi_dyld_flags;
 
 			(void)copyout(&all, (void *)(uintptr_t)a.out, sizeof(all));
 		}
