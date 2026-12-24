@@ -1796,11 +1796,14 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			int vi = da_vol_of_path(path);
 			bool sysv = vi == 1;
 
+			/* XNU's packing order (getvolattrlist, vfs_attrlist.c), not the order of the bits: SPACEUSED comes after SPACEAVAIL, QUOTA_SIZE, RESERVED_SIZE and ATTRIBUTES
+			 * before FSTYPENAME.  TimeMachine reads the record in that order and crashed on a string reference that was not where it looked. */
 			if (al.volattr & DA_VOL_FSTYPE)		PUT32(fs != NULL ? fs->f_type : 0x1a);			/* APFS */
 			if (al.volattr & DA_VOL_SIGNATURE)	PUT32(0x4244);
 			if (al.volattr & DA_VOL_SIZE)		PUT64((uint64_t)500 << 30);
 			if (al.volattr & DA_VOL_SPACEFREE)	PUT64((uint64_t)100 << 30);
 			if (al.volattr & DA_VOL_SPACEAVAIL)	PUT64((uint64_t)100 << 30);
+			if (al.volattr & DA_VOL_SPACEUSED)	PUT64(((uint64_t)500 << 30) - ((uint64_t)100 << 30));
 			if (al.volattr & DA_VOL_MINALLOC)	PUT64(4096);
 			if (al.volattr & DA_VOL_ALLOCCLUMP)	PUT64(4096);
 			if (al.volattr & DA_VOL_IOBLOCKSIZE)	PUT32(4096);
@@ -1820,10 +1823,6 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			}
 			if (al.volattr & DA_VOL_UUID)		{ if (fs != NULL) memset(p, 0, 16); else memcpy(p, da_vols[vi].uuid, 16); p += 16; }
 			if (al.volattr & DA_VOL_80000)		PUT32(vi == 2 ? 1 : 0);
-			if (al.volattr & DA_VOL_FSTYPENAME)	{ fnref = p; p += 8; }
-			if (al.volattr & DA_VOL_FSSUBTYPE)	PUT32(1);
-			if (al.volattr & DA_VOL_400000)		PUT32(0);
-			if (al.volattr & DA_VOL_SPACEUSED)	PUT64(((uint64_t)500 << 30) - ((uint64_t)100 << 30));
 			if (al.volattr & DA_VOL_QUOTA)		PUT64(0);
 			if (al.volattr & DA_VOL_RESERVED)	PUT64(0);
 			if (al.volattr & DA_VOL_ATTRIBUTES) {		/* vol_attributes_attr_t: the valid and the native attributes (attribute_set_t each) */
@@ -1831,6 +1830,9 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 
 				memcpy(p, va, 40); p += 40;
 			}
+			if (al.volattr & DA_VOL_FSTYPENAME)	{ fnref = p; p += 8; }
+			if (al.volattr & DA_VOL_FSSUBTYPE)	PUT32(1);
+			if (al.volattr & DA_VOL_400000)		PUT32(0);
 			vmpref = mpref; vnmref = nmref; vmdref = mdref; vfnref = fnref; vidx = vi;
 		}
 		bool mntroot = da_mntpoint(path) || (fs != NULL && strcmp(path, fs->f_mntonname) == 0);

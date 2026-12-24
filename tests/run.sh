@@ -214,6 +214,15 @@ if sh tests/build-c.sh $T/voltime "" tests/c/voltime.c; then
 else echo "FAIL building voltime"; fail=1; fi
 umount /private/tmp/vtnull 2>/dev/null; umount /private/tmp/vtvol 2>/dev/null; [ -n "$vtmd" ] && mdconfig -d -u $vtmd
 
+# getattrlist packs the volume attributes in XNU's order
+for t in volattr; do
+	if sh tests/build-c.sh $T/$t "" tests/c/$t.c; then
+		out="$(timeout -s KILL 60 $T/$t 2>&1)"; st=$?
+		echo "$out" | sed 's/^/     | /'
+		[ $st -eq 0 ] && echo "ok   $t" || { echo "FAIL $t: status $st"; fail=1; }
+	else echo "FAIL building $t"; fail=1; fi
+done
+
 # /dev/fsevents: the records of the file calls are what a Mac's xnu sends for the same calls (tests/data/fsevents-mac*.txt were made on macOS 26.7.2 with tests/mac/fsevents-dump.c: the
 # freestanding build of the same source must print the same bytes), then the parts of the interface that a list of calls does not show
 mkdir -p /private/tmp
