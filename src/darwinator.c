@@ -177,6 +177,7 @@ darwin_runtime_init(void)
 			darwin_sysvec_init(native);
 			darwin_commpage_init();		/* the clock and the number of CPUs */
 			darwin_cpu_number_init();	/* every CPU, also those started after a preload */
+			nxnu_scope_init();		/* scoped routes (net_xnu_scope.c): a preload is before the routing tables */
 			atomic_store_rel_int(&darwin_runtime_ready, 1);
 		}
 	}
@@ -215,7 +216,6 @@ darwinator_modevent(module_t mod, int type, void *data)
 		error = exec_register(&macho_execsw);
 		if (error == 0) {
 			nxnu_names_init();		/* en0, en1 ... (net_xnu_names.c) */
-			nxnu_scope_init();		/* scoped routes (net_xnu_scope.c) */
 			printf("darwinator: Mach-O executables enabled (%s)\n",
 			    "Darwin Mach-O");
 		}

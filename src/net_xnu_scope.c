@@ -79,6 +79,7 @@ static struct mtx rtsub_mtx;
 MTX_SYSINIT(nxnu_rtsub, &rtsub_mtx, "darwin routing sockets", MTX_DEF);
 
 static struct task scope_task;
+static bool scope_ready;		/* nxnu_scope_init ran (at the first Mach-O exec) */
 static eventhandler_tag eh_link, eh_addr, eh_if, eh_depart;
 static struct rib_subscription *sub4, *sub6;
 
@@ -706,7 +707,8 @@ scope_task_fn(void *arg __unused, int pending __unused)
 void
 nxnu_path_changed(void)
 {
-	taskqueue_enqueue(taskqueue_thread, &scope_task);
+	if (scope_ready)
+		taskqueue_enqueue(taskqueue_thread, &scope_task);
 }
 
 static void
@@ -765,6 +767,7 @@ nxnu_scope_init(void)
 	sub4 = rib_subscribe(RT_DEFAULT_FIB, AF_INET, scope_route_event, NULL, RIB_NOTIFY_DELAYED, true);
 	sub6 = rib_subscribe(RT_DEFAULT_FIB, AF_INET6, scope_route_event, NULL, RIB_NOTIFY_DELAYED, true);
 	CURVNET_RESTORE();
+	scope_ready = true;
 }
 
 void
@@ -772,6 +775,8 @@ nxnu_scope_fini(void)
 {
 	struct rtsub *s;
 
+	if (!scope_ready)
+		return;
 	if (sub4 != NULL)
 		rib_unsubscribe(sub4);
 	if (sub6 != NULL)
