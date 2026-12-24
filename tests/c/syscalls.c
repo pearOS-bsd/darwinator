@@ -335,7 +335,10 @@ int cmain(void)
 	  m = 1; memcpy(fs, &m, 4); r = S(282, "/tmp/darwinator-acl", -101, -101, -1, fs, 0); check("  a wrong magic is EINVAL", r == -22, r);
 	  S(10, "/tmp/darwinator-acl", 0, 0, 0, 0, 0); }
 
-	check("setprivexec ok, mount EPERM", S(152, 0, 0, 0, 0, 0, 0) == 0 && S(167, 0, 0, 0, 0, 0, 0) == -1, 0);	/* reboot (55) is tried in reboot.c: as root it restarts the machine */
+	r = S(152, 0, 0, 0, 0, 0, 0); check("setprivexec ok", r == 0, r);	/* reboot (55) is tried in reboot.c: as root it restarts the machine */
+	/* mount(type, directory, flags, data): XNU's __mac_mount copies the type name in first */
+	r = S(167, 0, 0, 0, 0, 0, 0); check("mount with no type is EFAULT", r == -14, r);
+	r = S(167, "nosuchfs", "/tmp", 0, 0, 0, 0); check("mount of an unknown type is ENODEV", r == -19, r);
 
 	/* signals' mask, limits, ids */
 	{ unsigned set = 1U << 29, old = 0, cur = 0; r = S(SYS_sigprocmask, 1, &set, &old, 0, 0, 0);
