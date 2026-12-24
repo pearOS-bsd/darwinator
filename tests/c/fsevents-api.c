@@ -205,6 +205,23 @@ int cmain(void)
 	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("ftruncate + close: STAT_CHANGED, CONTENT_MODIFIED", m == ((1u << 2) | (1u << 4)), m);
 	  S(SYS_unlink, d1, 0, 0, 0, 0, 0); S(SYS_unlink, d2, 0, 0, 0, 0, 0); S(SYS_unlink, d3, 0, 0, 0, 0, 0); path(d1, "q6"); S(SYS_unlink, d1, 0, 0, 0, 0, 0);
 	  S(SYS_close, dir, 0, 0, 0, 0, 0); get(w1, buf, sizeof(buf), 300); }
+	/* hard links: link() in one directory changes the directory too; the last name of such a file goes with its path only */
+	{ char l1[64], l2[64]; int off, args = 0;
+	  path(l1, "l1"); path(l2, "l2");
+	  f = S(SYS_open, l1, O_CREAT | O_WRONLY, 0644, 0, 0, 0); S(SYS_close, f, 0, 0, 0, 0, 0); get(w1, buf, sizeof(buf), 300);
+	  S(9, l1, l2, 0, 0, 0, 0);
+	  n = get(w1, buf, sizeof(buf), 300); m = types(buf, n); check("link: CREATE_FILE and STAT_CHANGED of the directory", m == ((1u << 0) | (1u << 2)), m);
+	  S(SYS_unlink, l1, 0, 0, 0, 0, 0); get(w1, buf, sizeof(buf), 300);
+	  S(SYS_unlink, l2, 0, 0, 0, 0, 0);
+	  n = get(w1, buf, sizeof(buf), 300);
+	  for (off = 8; off + 2 <= n;) {
+		unsigned short at = *(const unsigned short *)(buf + off), l;
+		off += 2;
+		if (at == DONE) break;
+		l = *(const unsigned short *)(buf + off); off += 2 + l;
+		args |= 1 << (at & 15);
+	  }
+	  check("the last name of a linked file: path and time only", n > 8 && *(const int *)buf == 1 && args == ((1 << 2) | (1 << 5)), args); }
 	S(SYS_close, w1, 0, 0, 0, 0, 0);
 
 	/* a file that a process wrote and never closed: its end sends FSE_CONTENT_MODIFIED with the pid of that process */

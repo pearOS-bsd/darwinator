@@ -878,6 +878,42 @@ fse_dfd(int64_t fd)
 	return ((int)fd == DARWIN_AT_FDCWD ? AT_FDCWD : (int)fd);
 }
 
+/*
+ * The files that had several names (APFS keeps VISHARDLINK on such a vnode): when the last name of one is deleted, xnu sends the path without the facts.  The
+ * last ones seen are kept.
+ */
+static struct { uint64_t ino; uint32_t dev; } fse_linked[256];
+static u_int fse_linked_next;
+
+static bool
+fse_linked_find(const struct fse_finfo *fi, bool forget)
+{
+	bool found = false;
+	u_int i;
+
+	mtx_lock(&fse_mtx);
+	for (i = 0; i < nitems(fse_linked); i++)
+		if (fse_linked[i].ino == fi->ino && fse_linked[i].dev == fi->dev) {
+			found = true;
+			if (forget)
+				fse_linked[i].ino = 0;
+		}
+	mtx_unlock(&fse_mtx);
+	return (found);
+}
+
+static void
+fse_linked_add(const struct fse_finfo *fi)
+{
+	if (fse_linked_find(fi, false))
+		return;
+	mtx_lock(&fse_mtx);
+	fse_linked[fse_linked_next].ino = fi->ino;
+	fse_linked[fse_linked_next].dev = fi->dev;
+	fse_linked_next = (fse_linked_next + 1) % nitems(fse_linked);
+	mtx_unlock(&fse_mtx);
+}
+
 static void
 fse_finfo_of(const struct stat *sb, struct fse_finfo *fi)
 {
@@ -887,8 +923,10 @@ fse_finfo_of(const struct stat *sb, struct fse_finfo *fi)
 	fi->mode = (int32_t)sb->st_mode;
 	fi->uid = sb->st_uid;
 	/* a file with several names is a hard link (APFS marks those vnodes VISHARDLINK) */
-	if (S_ISREG(sb->st_mode) && sb->st_nlink > 1)
+	if (S_ISREG(sb->st_mode) && sb->st_nlink > 1) {
 		fi->mode |= (int32_t)FSE_MODE_HLINK;
+		fse_linked_add(fi);
+	}
 }
 
 /* the canonical path of a directory (or of an object that is followed): the absolute path of the vnode that the lookup ends at */
@@ -1264,9 +1302,11 @@ fse_after(struct thread *td, enum fse_kind kind, struct darwin_args *uap, struct
 		if (pre->have) {
 			struct fse_finfo fi = pre->fi;
 
-			/* a hard link that was the last name is flagged FSE_MODE_LAST_HLINK; the others only FSE_MODE_HLINK */
+			/* the last name of a file that had several: the path only, as xnu; the other names carry FSE_MODE_HLINK */
+			bool last = S_ISREG(fi.mode) && (fi.mode & (int32_t)FSE_MODE_HLINK) == 0 && fse_linked_find(&fi, true);
+
 			if (!fse_in_dev(pre->path))
-				(void)fse_post(td, FSE_DELETE, pre->path, &fi, NULL, NULL);
+				(void)fse_post(td, FSE_DELETE, pre->path, last ? NULL : &fi, NULL, NULL);
 		}
 		break;
 	case K_RENAME: case K_RENAMEAT:
@@ -1292,7 +1332,7 @@ fse_after(struct thread *td, enum fse_kind kind, struct darwin_args *uap, struct
 		fse_post_name(td, FSE_CREATE_FILE, fse_dfd(uap->a[1]), kp2, false);
 		break;
 	case K_LINK: case K_LINKAT: {
-		/* FSE_CREATE_FILE for the new name with the facts of the file, and FSE_STAT_CHANGED for the directory of the old name when it is another one */
+		/* FSE_CREATE_FILE for the new name with the facts of the file, and FSE_STAT_CHANGED for the directory of the old name */
 		int fd2 = kind == K_LINK ? AT_FDCWD : fse_dfd(uap->a[2]);
 		char *np = malloc(MAXPATHLEN, M_TEMP, M_WAITOK), *od = malloc(MAXPATHLEN, M_TEMP, M_WAITOK);
 		struct fse_finfo fi;
@@ -1304,8 +1344,7 @@ fse_after(struct thread *td, enum fse_kind kind, struct darwin_args *uap, struct
 
 				strlcpy(od, pre->path, MAXPATHLEN);
 				fse_dirname(od);
-				fse_dirname(np);
-				if (strcmp(od, np) != 0 && kern_statat(td, 0, AT_FDCWD, od, UIO_SYSSPACE, &sb) == 0) {
+				if (kern_statat(td, 0, AT_FDCWD, od, UIO_SYSSPACE, &sb) == 0) {
 					fse_finfo_of(&sb, &fi);
 					(void)fse_post(td, FSE_STAT_CHANGED, od, &fi, NULL, NULL);
 				}
