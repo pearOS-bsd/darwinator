@@ -17,6 +17,13 @@ int run(void)
 	check(dsys(242, (i64)"/", 0x40046813, (i64)&written, 0, 0, 0) == 0 && written > 0 && (i64)written <= tv[0] + 1, "HFSIOC_GET_LAST_MTIME");
 	check(dsys(242, (i64)"/", 0x40046814, (i64)&other, 0, 0, 0) == -45, "another request is ENOTSUP");
 	check(dsys(242, (i64)"/no/such/path", 0x40046812, (i64)&other, 0, 0, 0) == -2, "ENOENT for a path that is not there");
+	/* another UFS volume, unmounted and mounted again by tests/run.sh: its last write is the one of the previous mount */
+	if (dsys(SYS_open, (i64)"/private/tmp/vtvol/written", 0, 0, 0, 0, 0) >= 0) {
+		mounted = written = 0;
+		check(dsys(242, (i64)"/private/tmp/vtvol", 0x40046812, (i64)&mounted, 0, 0, 0) == 0 && mounted > 0 &&
+		    dsys(242, (i64)"/private/tmp/vtvol", 0x40046813, (i64)&written, 0, 0, 0) == 0 && written > 0 && written <= mounted && mounted - written < 120,
+		    "both times of a volume mounted again");
+	}
 	return failed;
 }
 
