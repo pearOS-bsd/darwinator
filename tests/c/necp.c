@@ -8,6 +8,7 @@
 #define	SYS_socket	97
 #define	SYS_connect	98
 #define	SYS_setsockopt	105
+#define	SYS_getsockopt	118
 #define	SYS_sysctl	202
 #define	SYS_necp_match_policy 460
 #define	SYS_necp_open	501
@@ -134,6 +135,157 @@ static i64 udp_connect(const unsigned char *to)
 	return r;
 }
 
+/* a pass policy with an order, whose condition is a domain filter or trie; then what a client with this domain gets */
+static int domain_policy(int s, unsigned domain_id, const char *domain)
+{
+	unsigned char p[128], cond[6], par[128], id2[16], r[1024];
+	const unsigned char drop[1] = { 3 }, *v;
+	unsigned order = 20, id = 0, res = 99;
+	int n, len, m = (int)dsys(SYS_necp_open, 0, 0, 0, 0, 0, 0);
+
+	cond[0] = 38; cond[1] = 0;
+	mcpy(cond + 2, &domain_id, 4);
+	n = tlv(p, 0, 2, &order, 4);
+	n = tlv(p, n, 4, drop, 1);
+	n = tlv(p, n, 3, cond, sizeof(cond));
+	if (action(s, 1, p, n, &id, 4) != 0 || action(s, 4, 0, 0, 0, 0) != 0)
+		return -1;
+	n = tlv(par, 0, 3, domain, slen(domain) + 1);
+	if (dsys(SYS_necp_action, m, 1, (i64)id2, 16, (i64)par, n) == 0) {
+		len = (int)dsys(SYS_necp_action, m, 4, (i64)id2, 16, (i64)r, sizeof(r));
+		if (len > 0 && (v = tlv_find(r, len, 2)) != 0) mcpy(&res, v, 4);
+	}
+	dsys(SYS_close, m, 0, 0, 0, 0, 0);
+	action(s, 3, &id, 4, 0, 0);
+	action(s, 4, 0, 0, 0, 0);
+	return (int)res;
+}
+
+/* domain filters and tries of a session (bits of the filter: computed with XNU's own hash code) */
+static void domains(void)
+{
+	static const unsigned bits[3] = { 548, 842, 389 };
+	static unsigned filter[33], dump[64];
+	static struct { unsigned h[10]; unsigned short node[10], map[96]; unsigned char bytes[11]; } __attribute__((packed)) trie;
+	unsigned fid = 0, tid = 0, i;
+	int s = (int)dsys(SYS_necp_session_open, 0, 0, 0, 0, 0, 0);
+
+	filter[0] = 1024;
+	for (i = 0; i < 3; i++)
+		filter[1 + bits[i] / 32] |= 1u << (bits[i] % 32);
+	check("a filter of a wrong size is EINVAL", action(s, 12, filter, sizeof(filter) - 4, &fid, 4) == -22);
+	check("ADD_DOMAIN_FILTER", action(s, 12, filter, sizeof(filter), &fid, 4) == 0 && fid > 0 && fid <= 10000);
+	check("a domain of the filter is dropped", domain_policy(s, fid, "tracker.bloom-filtered.example") == 3);
+	check("dots around it are cut", domain_policy(s, fid, ".tracker.bloom-filtered.example.") == 3);
+	check("another domain is not", domain_policy(s, fid, "www.bloom-filtered.example") != 3);
+
+	/* the trie of "example.com", searched backwards, a part before a dot matches: root, one leaf, one child map */
+	trie.h[1] = 20 + 192 + 11; trie.h[2] = 20; trie.h[3] = 192; trie.h[4] = 11; trie.h[5] = 2; trie.h[6] = 1; trie.h[7] = 11; trie.h[8] = '.'; trie.h[9] = 3;
+	trie.node[2] = 0;
+	trie.node[5] = 0; trie.node[6] = 11 | 0x8000; trie.node[7] = 0xffff;
+	for (i = 0; i < 96; i++) trie.map[i] = 0xffff;
+	trie.map['m' - 32] = 1;
+	mcpy(trie.bytes, "moc.elpmaxe", 11);
+	check("ADD_DOMAIN_TRIE", action(s, 15, &trie, sizeof(trie), &tid, 4) == 0 && tid > 10000);
+	check("TRIE_DUMP_ALL: a count and the head", action(s, 18, 0, 0, dump, sizeof(dump)) == 0 && dump[0] == 1 && dump[1] == tid && dump[2] == 223);
+	check("the trie drops its domain", domain_policy(s, tid, "example.com") == 3);
+	check("and a name under it", domain_policy(s, tid, "a.example.com") == 3);
+	check("but not a name that only ends so", domain_policy(s, tid, "badexample.com") != 3);
+	check("REMOVE_DOMAIN_TRIE", action(s, 16, &tid, 4, 0, 0) == 0 && action(s, 16, &tid, 4, 0, 0) == -2 && domain_policy(s, tid, "example.com") != 3);
+	dsys(SYS_close, s, 0, 0, 0, 0, 0);
+	s = (int)dsys(SYS_necp_session_open, 0, 0, 0, 0, 0, 0);
+	check("closing a session removes its filters", action(s, 13, &fid, 4, 0, 0) == -2);
+	dsys(SYS_close, s, 0, 0, 0, 0, 0);
+}
+
+/* the message an agent reads (16 byte header, then the id): its type, or -1 */
+static int agent_read(int a, unsigned char *msg, int *len)
+{
+	int n = (int)dsys(SYS_read, a, (i64)msg, 64, 0, 0, 0);
+
+	*len = n;
+	return n >= 16 ? msg[0] : -1;
+}
+
+/* a nexus provider in user space: tokens, a flow of a client, assigned results, group members */
+static void nexus(int n, int a, const unsigned char *uuid)
+{
+	static unsigned char agent[216], msg[64], id2[16], params[64], flow[36], res[1024], out2[64], assign[32], tok[8] = "token-1";
+	const unsigned char *v, *f;
+	struct { char name[16]; unsigned char uuid[16]; } ifa;
+	unsigned count = 0, low = 1, sl = 4;
+	int plen, len, got, sock = (int)dsys(SYS_socket, 2, 2, 0, 0, 0, 0);
+
+	mcpy(agent, uuid, 16);
+	mcpy(agent + 16, "pearos.test", 12);
+	mcpy(agent + 48, "nexus", 6);
+	*(unsigned *)(agent + 208) = 0x2 | 0x80 | 0x20000;		/* active, nexus provider, groups */
+	check("REGISTER a nexus provider", dsys(SYS_setsockopt, a, 2, 1, (i64)agent, sizeof(agent), 0) == 0);
+
+	check("ACQUIRE_AGENT_TOKEN without tokens is ENODATA", dsys(SYS_necp_action, n, 22, (i64)uuid, 16, (i64)out2, sizeof(out2)) == -96);
+	check("ADD_TOKEN", dsys(SYS_setsockopt, a, 2, 21, (i64)tok, sizeof(tok), 0) == 0);
+	check("TOKEN_COUNT 1", dsys(SYS_getsockopt, a, 2, 23, (i64)&count, (i64)&sl, 0) == 0 && count == 1);
+	check("TOKEN_LOW_WATER", dsys(SYS_setsockopt, a, 2, 24, (i64)&low, 4, 0) == 0);
+	check("a small buffer is EMSGSIZE", dsys(SYS_necp_action, n, 22, (i64)uuid, 16, (i64)out2, 4) == -40);
+	check("the token, once", dsys(SYS_necp_action, n, 22, (i64)uuid, 16, (i64)out2, sizeof(out2)) == 8 && seq(out2, tok, 8));
+	check("the agent hears TOKENS_NEEDED", agent_read(a, msg, &got) == 25 && got == 16);
+
+	mcpy(ifa.name, "epair9a", 8);
+	mcpy(ifa.uuid, uuid, 16);
+	check("the agent on epair9a", dsys(SYS_ioctl, sock, 0x802069a5, (i64)&ifa, 0, 0, 0) == 0);
+	{
+		unsigned char ra[29];
+		mkaddr(ra, peer);
+		plen = tlv(params, 0, 13, ra, sizeof(ra));
+		plen = tlv(params, plen, 9, "epair9a", 8);
+	}
+	check("a client through epair9a", dsys(SYS_necp_action, n, 1, (i64)id2, 16, (i64)params, plen) == 0);
+	len = (int)dsys(SYS_necp_action, n, 4, (i64)id2, 16, (i64)res, sizeof(res));
+	v = len > 0 ? tlv_find(res, len, 9) : 0;
+	check("its result has the interface option of the provider", v != 0 && seq(v + 8, uuid, 16));
+
+	mcpy(flow, uuid, 16);
+	flow[32] = 1;							/* ALLOW_NEXUS */
+	check("ADD_FLOW with a nexus", dsys(SYS_necp_action, n, 17, (i64)id2, 16, (i64)flow, sizeof(flow)) == 0);
+	check("the agent gets REQUEST_NEXUS with the flow's id", agent_read(a, msg, &got) == 10 && got == 32 && seq(msg + 16, flow + 16, 16));
+	mcpy(assign, flow + 16, 16);
+	tlv(assign, 16, 101, "port", 4);
+	check("ASSIGN_NEXUS", dsys(SYS_setsockopt, a, 2, 11, (i64)assign, 16 + 9, 0) == 0);
+	len = (int)dsys(SYS_necp_action, n, 16, (i64)id2, 16, (i64)res, sizeof(res));
+	f = len > 0 ? tlv_find(res, len, 11) : 0;
+	check("the client's result has the flow", f != 0 && seq(f + 5, flow + 16, 16));
+	if (f != 0) {
+		unsigned fl;
+		int flen;
+		mcpy(&flen, f - 4, 4);
+		v = tlv_find(f, flen, 7);
+		fl = 0;
+		if (v) mcpy(&fl, v, 4);
+		check("assigned and viable, with the results", (fl & 0xc0) == 0xc0 && (v = tlv_find(f, flen, 101)) != 0 && seq(v, "port", 4));
+	}
+	check("a second COPY_UPDATED_RESULT has nothing", dsys(SYS_necp_action, n, 16, (i64)id2, 16, (i64)res, sizeof(res)) == 0);
+	check("REMOVE_FLOW", dsys(SYS_necp_action, n, 18, (i64)(flow + 16), 16, 0, 0) == 0);
+	check("the agent gets CLOSE_NEXUS", agent_read(a, msg, &got) == 12 && seq(msg + 16, flow + 16, 16));
+	check("ASSIGN_NEXUS after it is ENOENT", dsys(SYS_setsockopt, a, 2, 11, (i64)assign, 16 + 9, 0) == -2);
+
+	check("REQUEST_NEXUS_INSTANCE", dsys(SYS_necp_action, n, 6, (i64)id2, 16, 0, 0) == 0);
+	check("the agent gets REQUEST_NEXUS with the client's id", agent_read(a, msg, &got) == 10 && seq(msg + 16, id2, 16));
+
+	mcpy(assign, uuid, 16);
+	mcpy(assign + 16, "member", 6);
+	plen = tlv(params, 0, 133, assign, 22);
+	check("necp AGENT: add group members", dsys(SYS_necp_action, n, 7, (i64)id2, 16, (i64)params, plen) == 0);
+	check("the agent gets them", agent_read(a, msg, &got) == 18 && got == 38 && seq(msg + 32, "member", 6));
+	mcpy(assign, id2, 16);
+	tlv(assign, 16, 200, "m1", 2);
+	check("ASSIGN_GROUP_MEMBERS", dsys(SYS_setsockopt, a, 2, 20, (i64)assign, 16 + 7, 0) == 0);
+	len = (int)dsys(SYS_necp_action, n, 4, (i64)id2, 16, (i64)res, sizeof(res));
+	check("the client reads the members", len > 0 && (v = tlv_find(res, len, 200)) != 0 && seq(v, "m1", 2));
+	check("REMOVE the client: CLOSE_NEXUS", dsys(SYS_necp_action, n, 2, (i64)id2, 16, 0, 0) == 0 && agent_read(a, msg, &got) == 12);
+	check("SIOCDIFAGENTID", dsys(SYS_ioctl, sock, 0x802069a6, (i64)&ifa, 0, 0, 0) == 0);
+	check("UNREGISTER", dsys(SYS_setsockopt, a, 2, 2, 0, 0, 0) == 0);
+}
+
 static int ifindex(void)
 {
 	int mib[6] = { 4, 17, 0, 0, 3, 0 };
@@ -199,6 +351,8 @@ void cmain(void)
 		check("a loopback destination: PASS", match(lo, agg) == 0 && agg[0] == 1 && agg[4] != 0);
 	}
 
+	domains();
+
 	/* a network agent */
 	{
 		int a = (int)dsys(SYS_socket, 32, 2, 2, 0, 0, 0), got, len, flags = 0;
@@ -247,6 +401,9 @@ void cmain(void)
 		check("setsockopt UNREGISTER", dsys(SYS_setsockopt, a, 2, 2, 0, 0, 0) == 0);
 		check("COPY_AGENT after it answers ENOENT", dsys(SYS_necp_action, n, 8, (i64)uuid, 16, (i64)buf, sizeof(buf)) == -2);
 		check("SIOCDIFAGENTID", dsys(SYS_ioctl, (int)dsys(SYS_socket, 2, 2, 0, 0, 0, 0), 0x802069a6, (i64)&ifa, 0, 0, 0) == 0);
+		while (dsys(SYS_ioctl, a, 0x4004667f, (i64)&got, 0, 0, 0) == 0 && got > 0)	/* FIONREAD: messages left over */
+			dsys(SYS_read, a, (i64)msg, sizeof(msg), 0, 0, 0);
+		nexus(n, a, uuid);
 		dsys(SYS_close, a, 0, 0, 0, 0, 0);
 	}
 
