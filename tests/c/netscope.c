@@ -177,7 +177,7 @@ void cmain(void)
 
 	{
 		int n = (int)dsys(SYS_necp_open, 0, 0, 0, 0, 0, 0), kq = (int)dsys(SYS_kqueue, 0, 0, 0, 0, 0, 0);
-		unsigned char params[128], id[16], res[256];
+		unsigned char params[128], id[16], res[1024];
 		struct sin to;
 		struct { u64 ident; short filter; unsigned short flags; unsigned fflags; i64 data; u64 udata; } kev, ev;
 		struct { i64 sec, nsec; } ts = { 3, 0 }, zero = { 0, 0 };
@@ -185,8 +185,15 @@ void cmain(void)
 		const unsigned char *v;
 
 		mksin(&to, far);
-		plen = tlv(params, 0, 201, &to, sizeof(to));
-		plen = tlv(params, plen, 9, "epair9a", 7);
+		{
+			unsigned char ra[29];
+
+			mset(ra, 0, sizeof(ra));
+			ra[0] = 32;			/* struct necp_policy_condition_addr: prefix, sockaddr union */
+			mcpy(ra + 1, &to, sizeof(to));
+			plen = tlv(params, 0, 13, ra, sizeof(ra));
+		}
+		plen = tlv(params, plen, 9, "epair9a", 8);
 		mset(&kev, 0, sizeof(kev));
 		kev.ident = n; kev.filter = -1; kev.flags = 1 | 0x20;	/* EVFILT_READ, EV_ADD | EV_CLEAR */
 		check("necp_open + kevent EVFILT_READ on it", n >= 0 && dsys(SYS_kevent, kq, (i64)&kev, 1, 0, 0, (i64)&zero) == 0);

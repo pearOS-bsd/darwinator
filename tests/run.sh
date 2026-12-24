@@ -81,6 +81,17 @@ if sh tests/build-c.sh $T/netscope "" tests/c/netscope.c; then
 	[ $st -eq 0 ] && echo "ok   netscope (scoped routes, NECP path state)" || { echo "FAIL netscope: $st failure(s)"; fail=1; }
 else echo "FAIL building netscope"; fail=1; fi
 
+# NECP policy sessions, network agents, COPY_INTERFACE: src/syscalls_necp_policy.c, src/net_xnu_agent.c
+if sh tests/build-c.sh $T/necp "" tests/c/necp.c; then
+	ifconfig epair9 create && ifconfig epair9a inet 10.99.0.1/24 up && ifconfig epair9b up
+	sleep 1
+	out="$($T/necp 2>&1)"; st=$?
+	ifconfig epair9a destroy
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+	[ $st -eq 0 ] && echo "ok   necp (policy sessions, network agents)" || { echo "FAIL necp: $st failure(s)"; fail=1; }
+else echo "FAIL building necp"; fail=1; fi
+
 # the mounts a Darwin program sees: a user's tmpfs is a volume, the live image's overlays are not (tests/c/mounts.c)
 if sh tests/build-c.sh $T/mounts "" tests/c/mounts.c; then
 	mkdir -p /mnt/dwm/vis /mnt/dwm/hid /mnt/dwm/src && mount -t tmpfs tmpfs /mnt/dwm/vis && mount -t nullfs /mnt/dwm/src /mnt/dwm/hid
