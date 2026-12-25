@@ -293,6 +293,22 @@ darwin_proc_info(struct thread *td, struct darwin_args *uap)
 		td->td_retval[0] = 0;
 		return (darwin_set_dyld_info(td->td_proc, (uint64_t)uap->a[4], (uint64_t)(uint32_t)uap->a[5]));
 	}
+	if (callnum == 5 && flavor == 2) {		/* PROC_INFO_CALL_SETCONTROL, PROC_SELFSET_THREADNAME (buffer, size): pthread_setname_np. At most 63 bytes (XNU); FreeBSD keeps MAXCOMLEN of them */
+		char tn[64];
+		size_t n = (size_t)uap->a[5];
+		int error;
+
+		if (pid != td->td_proc->p_pid)
+			return (EINVAL);
+		if (n > sizeof(tn) - 1)
+			return (ENAMETOOLONG);
+		if (n != 0 && (error = copyin((void *)uap->a[4], tn, n)) != 0)
+			return (error);
+		tn[n] = '\0';
+		strlcpy(td->td_name, tn, sizeof(td->td_name));
+		td->td_retval[0] = 0;
+		return (0);
+	}
 	if (callnum != 2)				/* PROC_INFO_CALL_PIDINFO only (setcontrol, pidfdinfo, kernmsgbuf ... are not here) */
 		return (ENOTSUP);
 	if ((p = pfind(pid)) == NULL)
