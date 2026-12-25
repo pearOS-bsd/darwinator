@@ -4545,7 +4545,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		return;
 	}
 	if (dest->kind != KP_TASK && !(dest->kind == KP_HOST && id == 206)) {
-		mig_reply(t, m, id, 0x10000 /* MIG_BAD_ID-like */ - 303, NULL, NULL, 0, NULL, 0);
+		mig_reply(t, m, id, -303 /* MIG_BAD_ID */, NULL, NULL, 0, NULL, 0);
 		return;
 	}
 	switch (id) {
@@ -4698,6 +4698,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		break;
 	case 4813:				/* mach_vm_remap(target, *address, size, mask, flags, src_task, src_address, copy, inheritance) -> address, cur, max: here always a copy of the pages (libobjc's trampolines: a page of code seen at other addresses) */
 	case 3813:				/* vm_remap: the same */
+	case 4821:				/* mach_vm_remap_new (dyld's RemoteBuffer): the same request up to `copy`; cur and max protection go in as well, the reply is the same */
 		{
 			struct proc *tp = dest->kind == KP_TASK && dest->kp != NULL ? dest->kp : td->td_proc;
 			struct kport *sp = m->ncarry == 1 ? m->carry[0].port : NULL;
@@ -4714,7 +4715,10 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
 				break;
 			}
-			size = round_page(size);
+			/* mach_vm_remap_new keeps the offset of an unaligned source: the pages that cover it are mapped and the address is that of the byte asked for (26.7.2) */
+			uint64_t off = id == 4821 ? srcaddr & PAGE_MASK : 0;
+
+			size = round_page(off + size);
 			map = &tp->p_vmspace->vm_map;
 			if (copyflag == 0) {		/* the same pages at both addresses (see vm_remap_share) */
 				int sprot = 0, smax = 0;
@@ -4726,6 +4730,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 
 					if (darwin_debug >= 1)
 						printf("darwinator: %s[%d]: vm_remap of %#lx (%#lx bytes) shared at %#lx flags %#x\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)srcaddr, (u_long)size, (u_long)saddr, flags);
+					saddr += off;
 					memcpy(out, &saddr, 8); wr32(out, 8, (uint32_t)sprot); wr32(out, 12, (uint32_t)smax);
 					mig_reply_data(m, id, 0, out, 16);
 					break;
@@ -4757,6 +4762,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			{
 				uint8_t out[16];
 
+				addr += off;
 				memcpy(out, &addr, 8); wr32(out, 8, (uint32_t)prot); wr32(out, 12, (uint32_t)maxprot);
 				mig_reply_data(m, id, 0, out, 16);
 			}
@@ -4972,7 +4978,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
 		break;
 	default:
-		mig_reply(t, m, id, 0x10000 - 303, NULL, NULL, 0, NULL, 0);	/* MIG_BAD_ID */
+		mig_reply(t, m, id, -303, NULL, NULL, 0, NULL, 0);	/* MIG_BAD_ID */
 		break;
 	}
 }
