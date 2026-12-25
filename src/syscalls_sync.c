@@ -2,13 +2,15 @@
  * psynch (what libpthread of Darwin sleeps on: mutexes, condition variables, read-write locks), the workqueue calls, and the Mach traps
  * that a program makes without Mach IPC (virtual memory, port names, the time base, waiting until a time).
  *
- * psynch here is a simplification of xnu's kernel side: every lock or condition variable address of a process has a counter of waiters and a
- * counter of wake tokens, under one lock.  A wake with nobody waiting is remembered for a mutex (a drop before the wait must not be lost)
- * and for a condition variable too: Darwin's libpthread counts a waiter in the word of the condition (L) and drops the mutex in user space
- * before it enters psynch_cvwait, and it calls psynch_cvsignal / psynch_cvbroad only when there are such waiters, so a signal that finds
- * nobody in the kernel is for a waiter on its way (xnu keeps it as a "prepost"; forgetting it left RenderBox waiting forever for an image
- * that was ready).  An extra wake is a spurious wakeup, which a condition variable allows; a lost one is a deadlock.  The other generation
- * numbers are not interpreted: the value that comes back from psynch_mutexwait is the generation that was passed in.
+ * psynch here is a simplification of xnu's kernel side.  A mutex address of a process has a counter of waiters and a counter of wake tokens: a drop
+ * before the wait must not be lost.  The generation numbers of a mutex are not interpreted: the value that comes back from psynch_mutexwait is the
+ * generation that was passed in.
+ * A condition variable follows the words of Darwin's libpthread.  It counts a waiter in L, drops the mutex in user space and then enters
+ * psynch_cvwait with its own L; psynch_cvsignal / psynch_cvbroad carry the L of their moment.  So a wake is only for waiters whose L is not higher
+ * than that: a wake that finds its waiter still on the way is kept for it (xnu's "prepost"; forgetting it left RenderBox waiting forever for an
+ * image that was ready), and a thread that waits after its own broadcast cannot take it.  A woken waiter returns one step (PTH_CV_INC), which
+ * libpthread adds to S; without it S never moved, every broadcast counted all waiters there had ever been, and the next waits returned at once
+ * (the barrier of Swift's test suite, 2026-12-25).
  * Mach IPC is here only inside one process (see below): no ports shared between processes, so no bootstrap server and no services.
  */
 #include <sys/param.h>
@@ -35,14 +37,29 @@
 
 /* ---- psynch ---- */
 
+#define	PTH_CV_INC	0x100	/* one waiter in the L, S and U words of a condition variable (libpthread's PTHRW_INC; the low byte holds bits) */
+#define	PS_SIGNALS	16	/* signals kept per condition variable for waiters on their way */
+
+struct ps_cvw {				/* a thread asleep in psynch_cvwait */
+	TAILQ_ENTRY(ps_cvw) link;
+	uint32_t	seq;		/* its L */
+	bool		woken;
+};
+
 struct ps_ent {
 	struct proc	*p;
 	pid_t		pid;
 	uint64_t	addr;
-	int		waiters, tokens;	/* tokens: wakes kept for waiters not in the kernel yet (served - next when positive), for the trace and the eviction */
+	int		waiters, tokens;	/* tokens: wakes kept for waiters not in the kernel yet, for the trace and the eviction */
 	uint64_t	next, served;		/* tickets: a waiter takes `next` and sleeps until its ticket is below `served`; a release moves `served` */
 	int		cancelled;		/* tickets below next and not served whose waiter left (timeout, signal): the next release serves past them */
 	bool		used;
+	/* condition variable */
+	TAILQ_HEAD(, ps_cvw) cvq;	/* the sleepers, in order of arrival */
+	uint32_t	bl;		/* L of the last broadcast that left waiters on their way */
+	int		bn;		/* how many of them have not arrived */
+	int		nsig;		/* signals kept, each with the L it was sent at */
+	uint32_t	sig[PS_SIGNALS];
 };
 #define	PS_N	512
 SYSCTL_DECL(_kern_darwinator);
@@ -91,6 +108,7 @@ ps_find(struct proc *p, uint64_t addr, bool create)
 	if (i < 0)
 		return (NULL);
 	ps_tab[i] = (struct ps_ent){ .p = p, .pid = p->p_pid, .addr = addr, .used = true };	/* next = served = 0 */
+	TAILQ_INIT(&ps_tab[i].cvq);
 	return (&ps_tab[i]);
 }
 
@@ -106,7 +124,7 @@ ps_tidy(struct ps_ent *e)
 	if (e->waiters == 0 && e->served < e->next) {		/* every ticket still unserved belongs to a waiter that left */
 		e->served = e->next; e->cancelled = 0;
 	}
-	e->tokens = e->served > e->next ? (int)(e->served - e->next) : 0;
+	e->tokens = (e->served > e->next ? (int)(e->served - e->next) : 0) + e->bn + e->nsig;
 	if (e->waiters == 0 && e->tokens == 0)
 		e->used = false;
 }
@@ -166,6 +184,58 @@ ps_release(struct ps_ent *e, int n, bool remember)
 	ps_tidy(e);
 }
 
+/* was a waiter with this L counted before the wake sent at `limit`?  The words wrap */
+static bool
+ps_covers(uint32_t limit, uint32_t seq)
+{
+	return ((int32_t)((seq & ~0xffu) - (limit & ~0xffu)) <= 0);
+}
+
+/* wakes up to n sleepers counted before `limit`, the longest asleep first; returns how many */
+static int
+ps_cv_wake(struct ps_ent *e, uint32_t limit, int n)
+{
+	struct ps_cvw *w;
+	int woken = 0;
+
+	TAILQ_FOREACH(w, &e->cvq, link) {
+		if (woken >= n)
+			break;
+		if (!w->woken && ps_covers(limit, w->seq)) {
+			w->woken = true;
+			wakeup(w);
+			woken++;
+		}
+	}
+	return (woken);
+}
+
+static void
+ps_cv_keep(struct ps_ent *e, uint32_t limit)
+{
+	if (e->nsig == PS_SIGNALS)		/* the oldest goes */
+		memmove(&e->sig[0], &e->sig[1], --e->nsig * sizeof(e->sig[0]));
+	e->sig[e->nsig++] = limit;
+}
+
+/* a waiter that arrives: is there a wake for it already? */
+static bool
+ps_cv_take(struct ps_ent *e, uint32_t seq)
+{
+	int i;
+
+	if (e->bn > 0 && ps_covers(e->bl, seq)) {
+		e->bn--;
+		return (true);
+	}
+	for (i = 0; i < e->nsig; i++)
+		if (ps_covers(e->sig[i], seq)) {
+			memmove(&e->sig[i], &e->sig[i + 1], (--e->nsig - i) * sizeof(e->sig[0]));
+			return (true);
+		}
+	return (false);
+}
+
 static int
 ps_timo(int64_t sec, int64_t nsec)
 {
@@ -209,21 +279,41 @@ static int
 darwin_psynch_cvwait(struct thread *td, struct darwin_args *uap)
 {
 	struct ps_ent *cv, *mx;
-	int error;
+	struct ps_cvw *w;
+	int error = 0, timo;
 
+	w = malloc(sizeof(*w), M_TEMP, M_WAITOK | M_ZERO);
+	w->seq = (uint32_t)uap->a[1];
+	timo = ps_timo((int64_t)uap->a[6], (int64_t)uap->a[7]);
 	sx_xlock(&ps_sx);
 	cv = ps_find(td->td_proc, uap->a[0], true);
 	if (cv == NULL) {
 		sx_xunlock(&ps_sx);
+		free(w, M_TEMP);
 		return (ENOMEM);
 	}
+	cv->waiters++;			/* the entry stays while the mutex is looked up */
 	if (uap->a[3] != 0 && (mx = ps_find(td->td_proc, uap->a[3], true)) != NULL)
 		ps_release(mx, 1, true);		/* the mutex is dropped and the wait begins under one lock */
 	PS_TRACE("cvwait", td, cv, uap->a[1], uap->a[2]);
-	error = ps_wait(cv, ps_timo((int64_t)uap->a[6], (int64_t)uap->a[7]));
-	PS_TRACE(error ? "cvwait error" : "cvwait woken", td, cv->used ? cv : NULL, error, 0);
+	if (!ps_cv_take(cv, w->seq)) {
+		TAILQ_INSERT_TAIL(&cv->cvq, w, link);
+		while (!w->woken && error == 0)
+			error = sx_sleep(w, &ps_sx, PCATCH, "psynch", timo);
+		TAILQ_REMOVE(&cv->cvq, w, link);
+		if (w->woken)		/* a wake that came with a timeout or a signal is taken, not lost */
+			error = 0;
+	}
+	cv->waiters--;
+	PS_TRACE(error ? "cvwait error" : "cvwait woken", td, cv, error, 0);
+	ps_tidy(cv);
 	sx_xunlock(&ps_sx);
-	td->td_retval[0] = 0;
+	free(w, M_TEMP);
+	if (error == EWOULDBLOCK)
+		error = ETIMEDOUT;
+	else if (error == ERESTART)
+		error = EINTR;
+	td->td_retval[0] = error == 0 ? PTH_CV_INC : 0;	/* a wait that ends with an error is counted by libpthread itself */
 	return (error);
 }
 
@@ -231,17 +321,20 @@ static int
 darwin_psynch_cvsignal(struct thread *td, struct darwin_args *uap)
 {
 	struct ps_ent *cv;
+	uint32_t lgen = (uint32_t)uap->a[1];
 
 	sx_xlock(&ps_sx);
 	if ((cv = ps_find(td->td_proc, uap->a[0], true)) != NULL) {
-		if ((uint32_t)uap->a[3] != 0)
+		if ((uint32_t)uap->a[3] != 0) {
 			/* psynch_cvsignal(cv, cvlsgen, cvugen, thread_port, mutex, mugen, tid, flags): a thread port names the one waiter to wake (pthread_cond_signal_thread_np).
 			 * Waiters are not told apart here, so every waiter in the kernel is woken (the others see a spurious wakeup, which a condition variable allows) and one
 			 * wake is kept if the named thread is not in the kernel yet.  One token to whoever came first left SwiftUI's MovableLock deadlocked: its render thread
 			 * (MovableLockSyncMain) signals the main thread by name, another waiter of the same condition took the wake, the main thread slept on in MovableLockLock. */
-			ps_release(cv, MAX(ps_unserved(cv), 1), true);
-		else
-			ps_release(cv, 1, true);	/* kept when the waiter is not in the kernel yet (see the top) */
+			ps_cv_wake(cv, lgen, INT_MAX);
+			ps_cv_keep(cv, lgen);
+		} else if (ps_cv_wake(cv, lgen, 1) == 0)
+			ps_cv_keep(cv, lgen);	/* the waiter is not in the kernel yet (see the top) */
+		ps_tidy(cv);
 	}
 	PS_TRACE("cvsignal", td, cv, uap->a[1], uap->a[2]);
 	if (darwin_ps_trace && (uint32_t)uap->a[3] != 0) printf("darwinator: %s[%d] tid %d: cvsignal %#lx thread %#lx mutex %#lx tid %#lx flags %#lx\n", td->td_proc->p_comm, td->td_proc->p_pid, td->td_tid, (u_long)uap->a[0], (u_long)uap->a[3], (u_long)uap->a[4], (u_long)uap->a[6], (u_long)uap->a[7]);
@@ -254,21 +347,27 @@ static int
 darwin_psynch_cvbroad(struct thread *td, struct darwin_args *uap)
 {
 	struct ps_ent *cv;
-
-	/* every waiter that has counted itself (L, the low word of cvlsgen) and not yet gone (S, the high word); the counts step by 0x100, the low byte holds flags */
-	uint32_t lgen = (uint32_t)uap->a[1], sgen = (uint32_t)(uap->a[1] >> 32);
-	int announced = (int)(((lgen & 0xffffff00u) - (sgen & 0xffffff00u)) >> 8);
+	/* psynch_cvbroad(cv, cvlsgen, cvugen, ...): the low word of cvlsgen is L, the low word of cvugen is diffgen, L minus the higher of U and S: the
+	 * waiters this broadcast is for that no earlier signal or broadcast has covered, whether they sleep here already or are on their way */
+	uint32_t lgen = (uint32_t)uap->a[1], diffgen = (uint32_t)uap->a[2];
+	int announced = (int)(diffgen >> 8), woken;
 
 	if (announced <= 0 || announced > PS_MAX_TOKENS) {
-		/* libpthread calls cvbroad only when L != S (somebody counted itself as a waiter): a count read as 0 or out of range is a race of the words, not "nobody".  Dropping the
+		/* libpthread calls cvbroad only when somebody counted itself as a waiter: a count read as 0 or out of range is a race of the words, not "nobody".  Dropping the
 		 * broadcast then lost the wake of a waiter on its way into psynch_cvwait (the Metal driver's reply condition: the main thread slept for ever with L == S in user space) */
 		if (darwin_debug >= 1)
-			printf("darwinator: %s[%d]: cvbroad %#lx with L %#x S %#x: one waiter assumed\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)uap->a[0], lgen, sgen);
+			printf("darwinator: %s[%d]: cvbroad %#lx with diffgen %#x: one waiter assumed\n", td->td_proc->p_comm, td->td_proc->p_pid, (u_long)uap->a[0], diffgen);
 		announced = 1;
 	}
 	sx_xlock(&ps_sx);
-	if ((cv = ps_find(td->td_proc, uap->a[0], true)) != NULL)
-		ps_release(cv, MAX(ps_unserved(cv), announced), announced > cv->waiters);
+	if ((cv = ps_find(td->td_proc, uap->a[0], true)) != NULL) {
+		woken = ps_cv_wake(cv, lgen, INT_MAX);
+		if (announced > woken) {
+			cv->bn = MIN(cv->bn + announced - woken, PS_MAX_TOKENS);
+			cv->bl = lgen;
+		}
+		ps_tidy(cv);
+	}
 	PS_TRACE("cvbroad", td, cv, uap->a[1], uap->a[2]);
 	sx_xunlock(&ps_sx);
 	td->td_retval[0] = 0;
