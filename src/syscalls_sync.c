@@ -418,13 +418,11 @@ static int darwin_wait_chan;
 static int
 darwin_mach_wait_until(struct thread *td, struct darwin_args *uap)	/* (deadline, in nanoseconds of the clock of mach_absolute_time = the uptime) */
 {
-	struct timespec now;
 	int64_t left;
 	int error = 0;
 
 	for (;;) {
-		nanouptime(&now);
-		left = (int64_t)uap->a[0] - ((int64_t)now.tv_sec * 1000000000 + now.tv_nsec);
+		left = (int64_t)uap->a[0] - (int64_t)darwin_mach_abs();
 		if (left <= 0)
 			break;
 		error = tsleep((void *)&darwin_wait_chan, PCATCH, "machwait", MAX(1, (int)(left / (1000000000 / hz))));

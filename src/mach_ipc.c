@@ -1267,10 +1267,7 @@ mk_timer_fire(void *arg, int pending __unused)
 static uint64_t
 uptime_ns(void)
 {
-	struct timespec ts;
-
-	nanouptime(&ts);
-	return ((uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec);
+	return (darwin_mach_abs());
 }
 
 static int

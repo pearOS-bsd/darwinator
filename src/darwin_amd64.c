@@ -409,6 +409,23 @@ darwin_commpage_init(void)
 	memcpy(darwin_commpage + 0x68, &gen, 4);
 }
 
+/*
+ * The same sum as libSystem's mach_absolute_time over the same TSC.  A deadline that a program gives (mk_timer, a kqueue timer with NOTE_MACHTIME | NOTE_ABSOLUTE, mach_wait_until) is
+ * measured with this clock, not with nanouptime: the two are apart (hundreds of microseconds with kvmclock), a timer then fired before its deadline, and CoreFoundation's run loop, which
+ * sleeps for ever when its timeout message comes early, never returned from CFRunLoopRunInMode.
+ */
+uint64_t
+darwin_mach_abs(void)
+{
+	uint64_t base, nsbase;
+	uint32_t scale;
+
+	memcpy(&base, darwin_commpage + 0x50, 8);
+	memcpy(&scale, darwin_commpage + 0x58, 4);
+	memcpy(&nsbase, darwin_commpage + 0x60, 8);
+	return ((uint64_t)(((__uint128_t)(rdtsc() - base) * scale) >> 32) + nsbase);
+}
+
 int
 darwin_commpage_map(struct vmspace *vms)
 {

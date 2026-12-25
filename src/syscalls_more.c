@@ -1246,11 +1246,8 @@ darwin_gettimeofday(struct thread *td, struct darwin_args *uap)
 	int error = sys_gettimeofday(td, &ga);
 
 	if (error == 0 && uap->a[2] != 0) {
-		struct timespec ts;
-		uint64_t t;
+		uint64_t t = darwin_mach_abs();
 
-		nanouptime(&ts);
-		t = (uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 		error = copyout(&t, (void *)uap->a[2], sizeof(t));
 	}
 	td->td_retval[0] = 0;

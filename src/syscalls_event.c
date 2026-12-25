@@ -523,8 +523,12 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 
 			unit = (d.fflags & 0x100) ? 1 : (d.fflags & 1) ? 1000000000LL : (d.fflags & 2) ? 1000LL : (d.fflags & 4) ? 1 : 1000000LL;
 			if ((d.fflags & 0x8) != 0) {
-				if ((d.fflags & 0x100) != 0) nanouptime(&nowts); else nanotime(&nowts);
-				now = (int64_t)nowts.tv_sec * 1000000000LL + nowts.tv_nsec;
+				if ((d.fflags & 0x100) != 0)
+					now = darwin_mach_abs();
+				else {
+					nanotime(&nowts);
+					now = (int64_t)nowts.tv_sec * 1000000000LL + nowts.tv_nsec;
+				}
 				rel = d.data * unit - now;
 			} else
 				rel = d.data * unit;

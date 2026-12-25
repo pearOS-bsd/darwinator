@@ -6,6 +6,7 @@
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/time.h>
 #include <sys/proc.h>
 #include <sys/sysent.h>
 #include <vm/vm.h>
@@ -60,6 +61,15 @@ darwin_machdep_syscalls_init(void)
 
 void darwin_commpage_init(void) { }
 int darwin_commpage_map(struct vmspace *vms __unused) { return (0); }
+
+uint64_t
+darwin_mach_abs(void)
+{
+	struct timespec ts;
+
+	nanouptime(&ts);
+	return ((uint64_t)ts.tv_sec * 1000000000ULL + ts.tv_nsec);
+}
 void darwin_stack_init(struct sysentvec *sv __unused) { }
 void darwin_cpu_number_init(void) { }
 void darwin_cpu_number_fini(void) { }
