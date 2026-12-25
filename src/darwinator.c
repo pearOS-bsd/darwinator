@@ -240,6 +240,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 		if (error == 0) {
 			nxnu_names_fini();
 			nxnu_scope_fini();
+			nxnu_necpattr_fini();
 			nxnu_net_fini();
 			nxnu_agent_fini();
 			necp_policy_fini();

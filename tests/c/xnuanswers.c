@@ -1,5 +1,6 @@
-/* xnuanswers: four answers that differed from macOS 26.7.2.  ATTR_DIR_ENTRYCOUNT counts every entry (not only the subdirectories), ATTR_CMN_DATA_PROTECT_FLAGS gives the protection
- * class, task_info(TASK_DYLD_INFO) and proc_info(SET_DYLD_IMAGES) as XNU, and a socket is delegated to another program only with root or the entitlement.
+/* xnuanswers: five answers that differed from macOS 26.7.2.  ATTR_DIR_ENTRYCOUNT counts every entry (not only the subdirectories), ATTR_CMN_DATA_PROTECT_FLAGS gives the protection
+ * class, task_info(TASK_DYLD_INFO) and proc_info(SET_DYLD_IMAGES) as XNU, a socket is delegated to another program only with root or the entitlement, and it
+ * keeps its NECP attributes and tracker mark.
  * The same source runs on a Mac and on pearOS; the lines must be the same (the root part runs only as root):
  *   Mac:     clang -ffreestanding -fno-builtin -fno-stack-protector -e __start -o xnuanswers xnuanswers.c
  *   pearOS:  freestanding and static (tests/build-c.sh), and with dyld: ld64.lld with tests/c/mqfull-tbd (tests/run.sh).  A static program has no dyld: its lines say "static".
@@ -222,11 +223,62 @@ static void delegate(void)
 	fails += (status >> 8) & 0xff;
 }
 
+/* ---- the NECP attributes of a socket ---- */
+
+static unsigned char np[64];
+static i64 nset(i64 s, const char *tlv, u32 len) { return S(105 /* setsockopt */, s, 0xffff, 0x1109, tlv, len, 0); }
+static void nget(const char *name, i64 s, const char *want, u32 wantlen, u32 room)
+{
+	u32 len = room, i;
+	i64 r;
+
+	for (i = 0; i < sizeof(np); i++) np[i] = 0x55;
+	r = S(118 /* getsockopt */, s, 0xffff, 0x1109, np, &len, 0);
+	check(name, r == 0 && len == wantlen, r ? r : (i64)len);
+	for (i = 0; want != 0 && i < wantlen; i++)
+		if (np[i] != (unsigned char)want[i]) {
+			check(name, 0, i);
+			break;
+		}
+}
+
+static void necpattr(void)
+{
+	i64 s = S(97 /* socket */, 2 /* AF_INET */, 1, 0, 0, 0, 0), r;
+	int one = 1, got = 7;
+	u32 gl = 4;
+
+	nget("no NECP attributes: the length stays", s, 0, 64, 64);
+	/* domain "ab" and account "c", with their NULs as libsystem_networkextension writes them */
+	eq("set domain and account", nset(s, "\007\003\0\0\0ab\0\010\002\0\0\0c\0", 15), 0);
+	nget("get: no NULs", s, "\007\002\0\0\0ab\010\001\0\0\0c", 13, 64);
+	nget("get into 4 bytes: cut", s, "\007\002\0\0", 4, 4);
+	eq("set the context alone", nset(s, "\015\002\0\0\0x\0", 7), 0);
+	nget("the others stay; context before account", s, "\007\002\0\0\0ab\015\001\0\0\0x\010\001\0\0\0c", 19, 64);
+	eq("set a domain only", nset(s, "\007\002\0\0\0d\0", 7), 0);
+	nget("the rest is cleared", s, "\007\001\0\0\0d", 6, 64);
+	eq("set an empty domain", nset(s, "\007\001\0\0\0\0", 6), 0);
+	nget("an empty string is kept", s, "\007\0\0\0\0", 5, 64);
+	eq("set a domain again", nset(s, "\007\002\0\0\0d\0", 7), 0);
+	eq("set nothing", nset(s, "", 0), 0);
+	nget("still there", s, 0, 6, 64);
+	r = S(118, s, 0xffff, 0x1126, &got, &gl, 0);
+	check("tracker mark is 0", r == 0 && got == 0 && gl == 4, r ? r : got);
+	eq("set the tracker mark", S(105, s, 0xffff, 0x1126, &one, 4, 0), 0);
+	r = S(118, s, 0xffff, 0x1126, &got, &gl, 0);
+	check("tracker mark is 1", r == 0 && got == 1, r ? r : got);
+	eq("tracker mark of two bytes: EINVAL", S(105, s, 0xffff, 0x1126, &one, 2, 0), -22);
+	S(SYS_close, s, 0, 0, 0, 0, 0);
+	eq("NECP attributes of no descriptor: EBADF", nset(1000, "\007\002\0\0\0d\0", 7), -9);
+	eq("tracker mark of no descriptor: EBADF", S(105, 1000, 0xffff, 0x1126, &one, 4, 0), -9);
+}
+
 __attribute__((force_align_arg_pointer)) void _start(void)
 {
 	attrs();
 	dyldinfo();
 	delegate();
+	necpattr();
 	S(SYS_exit, fails, 0, 0, 0, 0, 0);
 	__builtin_unreachable();
 }

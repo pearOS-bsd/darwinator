@@ -178,6 +178,8 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 		*res = set ? nxnu_delegate(td, uap, name) : ENOPROTOOPT;
 		return (0);
 	}
+	if (level == SOL_SOCKET && nxnu_necpattr_sockopt(td, uap, set, res))	/* net_xnu_necpattr.c */
+		return (0);
 	switch (level) {
 	case 0:			/* IPPROTO_IP */
 		how = nxnu_ip_name(name, &mapped);
@@ -216,6 +218,12 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 	}
 ignore:
 	if (how == M_IGNORE) {
+		int type;
+		socklen_t tl = sizeof(type);
+
+		/* an option that does nothing still needs a socket (EBADF, ENOTSOCK) */
+		if ((*res = kern_getsockopt(td, (int)uap->a[0], SOL_SOCKET, SO_TYPE, &type, UIO_SYSSPACE, &tl)) != 0)
+			return (0);
 		if (!set) {			/* reads as 0 */
 			int zero = 0;
 			socklen_t len;

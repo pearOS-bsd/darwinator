@@ -177,6 +177,10 @@ int	darwin_necp_socket_check(struct thread *td, int fd, const struct sockaddr *t
 struct socket;
 void	nxnu_scope_init(void);
 void	nxnu_scope_fini(void);
+
+/* net_xnu_necpattr.c: SO_NECP_ATTRIBUTES and the tracker marks */
+bool	nxnu_necpattr_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res);
+void	nxnu_necpattr_fini(void);
 void	nxnu_scope_listen(struct socket *so);
 void	nxnu_scope_unlisten(struct socket *so);
 u_int	nxnu_scope_of_fib(uint32_t fib);
