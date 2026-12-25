@@ -851,6 +851,10 @@ int cmain(void)
 	{ int fdd = (int)S(SYS_open, "/tmp/dsc", 0, 0, 0, 0, 0); long bs = 0; i64 n = S(SYS_getdirentries32, fdd, buf, sizeof(buf), &bs, 0, 0), o = 0; int seen = 0, bad = 0;
 	  while (o < n) { unsigned short reclen = *(unsigned short *)(buf + o + 4); unsigned char namlen = (unsigned char)buf[o + 7]; const char *name = buf + o + 8; if (reclen < 9 || reclen % 4 || name[namlen]) bad = 1; if (seq(name, "a")) seen = 1; o += reclen; }
 	  check("getdirentries (the old entry: d_ino 4, d_reclen 2, d_type, d_namlen, name)", n > 0 && seen && !bad, n); S(SYS_close, fdd, 0, 0, 0, 0, 0); }
+	{ int fdd = (int)S(SYS_open, "/tmp/dsc", 0, 0, 0, 0, 0); long bs = 0; i64 n = S(SYS_getdirentries32, fdd, buf, sizeof(buf), &bs, 0, 0), o = 0; unsigned ino = 0; struct dstat64 st64;
+	  while (o < n) { if (seq(buf + o + 8, "a")) ino = *(unsigned *)(buf + o); o += *(unsigned short *)(buf + o + 4); }
+	  S(SYS_stat64, "/tmp/dsc/a", &st64, 0, 0, 0, 0);
+	  check("getdirentries: d_ino is the low word of stat's (tmpfs file ids too)", ino == (unsigned)st64.st_ino, ino); S(SYS_close, fdd, 0, 0, 0, 0, 0); }
 	{ struct dtv tv2[2] = { { 1000000, 0, 0 }, { 2000000, 0, 0 } }; struct dstat64 st64; r = S(SYS_utimes, "/tmp/dsc/a", tv2, 0, 0, 0, 0); S(SYS_stat64, "/tmp/dsc/a", &st64, 0, 0, 0, 0);
 	  check("utimes", r == 0 && st64.mt[0] == 2000000, r); }
 	check("pathconf (_PC_NAME_MAX)", S(SYS_pathconf, "/tmp", 4, 0, 0, 0, 0) >= 255, 0);

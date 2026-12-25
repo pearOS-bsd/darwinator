@@ -250,6 +250,8 @@ darwin_getdirentries(struct thread *td, struct darwin_args *uap)
 	char *kbuf, *dbuf;
 	off_t base = 0;
 	ssize_t resid = 0;
+	struct stat dsb, fk;
+	dev_t dev = NODEV;
 	int error;
 
 	if (size < 16)
@@ -262,6 +264,10 @@ darwin_getdirentries(struct thread *td, struct darwin_args *uap)
 	if (error != 0)
 		goto out;
 	got = size - resid;
+	/* the same file ids as getdirentries64 and stat: darwin_file_id (tmpfs and nullfs directories) */
+	if (kern_fstat(td, (int)uap->a[0], &dsb) == 0)
+		dev = dsb.st_dev;
+	memset(&fk, 0, sizeof(fk));
 	while (off + offsetof(struct dirent, d_name) <= got) {
 		struct dirent *de = (struct dirent *)(kbuf + off);
 		size_t namlen = de->d_namlen, reclen;
@@ -271,7 +277,9 @@ darwin_getdirentries(struct thread *td, struct darwin_args *uap)
 		reclen = roundup2(8 + namlen + 1, 4);		/* d_ino 4, d_reclen 2, d_type 1, d_namlen 1, d_name */
 		if (o + reclen > size)
 			break;
-		*(uint32_t *)(dbuf + o) = (uint32_t)de->d_fileno;
+		fk.st_dev = dev;
+		fk.st_ino = de->d_fileno;
+		*(uint32_t *)(dbuf + o) = (uint32_t)(dev != NODEV ? darwin_file_id(&fk) : de->d_fileno);
 		*(uint16_t *)(dbuf + o + 4) = (uint16_t)reclen;
 		dbuf[o + 6] = de->d_type;
 		dbuf[o + 7] = (char)namlen;
