@@ -866,6 +866,13 @@ darwin_getsockopt(struct thread *td, struct darwin_args *uap)
 #define	DARWIN_MACHINE	"arm64"
 #endif
 
+/* The release this kernel says it is, as macOS 26.7.2 answers (uname, sysctl kern.os*): Darwin and build numbers, the macOS version of
+ * /System/Library/CoreServices/SystemVersion.plist (iso/build.sh writes the same numbers).  Change them together. */
+#define	DARWIN_OSRELEASE	"25.6.0"
+#define	DARWIN_OSVERSION	"25G332"
+#define	DARWIN_OSPRODUCTVERSION	"26.7.2"
+#define	DARWIN_IOSSUPPORTVERSION "26.7"
+
 enum { K_STR, K_INT, K_U64, K_HOST, K_BOOTTIME, K_CPU };
 
 /* security.mac.sandbox.sentinel: the per-boot name part that libsystem_sandbox's _amkrtemp() puts in temporary file names ("<path>.sb-1892896f-XXXXXX", observed on macOS 26.7.2:
@@ -884,15 +891,15 @@ static const struct darwin_sysctl {
 	int		id;		/* which number for K_INT/K_U64 */
 } darwin_sysctls[] = {
 	{ "kern.ostype",	1, 1,	K_STR, "Darwin", 0 },
-	{ "kern.osrelease",	1, 2,	K_STR, "23.6.0", 0 },
-	{ "kern.version",	1, 4,	K_STR, "Darwin Kernel Version 23.6.0: darwinator on FreeBSD", 0 },
+	{ "kern.osrelease",	1, 2,	K_STR, DARWIN_OSRELEASE, 0 },
+	{ "kern.version",	1, 4,	K_STR, "Darwin Kernel Version " DARWIN_OSRELEASE ": darwinator on FreeBSD", 0 },
 	{ "kern.hostname",	1, 10,	K_HOST, NULL, 0 },
 	{ "kern.argmax",	1, 8,	K_INT, NULL, 1 },
-	{ "kern.osversion",	1, 65,	K_STR, "23G0", 0 },
+	{ "kern.osversion",	1, 65,	K_STR, DARWIN_OSVERSION, 0 },
 	{ "kern.bootsessionuuid",	-1, -1,	K_STR, darwin_bootsession_uuid, 0 },
 	{ "security.mac.sandbox.sentinel",	-1, -1,	K_STR, darwin_sandbox_sentinel, 0 },
-	{ "kern.osproductversion",	-1, -1,	K_STR, "26.7.2", 0 },	/* the macOS release whose frameworks the owner's cache disk carries (SystemVersion.plist of iso/build.sh): Launch Services compares an application's minimum version with it */
-	{ "kern.iossupportversion",	-1, -1,	K_STR, "26.7", 0 },
+	{ "kern.osproductversion",	-1, -1,	K_STR, DARWIN_OSPRODUCTVERSION, 0 },	/* the macOS release whose frameworks the owner's cache disk carries (SystemVersion.plist of iso/build.sh): Launch Services compares an application's minimum version with it */
+	{ "kern.iossupportversion",	-1, -1,	K_STR, DARWIN_IOSSUPPORTVERSION, 0 },
 	{ "hw.machine",		6, 1,	K_STR, DARWIN_MACHINE, 0 },
 	{ "hw.model",		6, 2,	K_STR, "pearOS", 0 },
 	{ "hw.ncpu",		6, 3,	K_INT, NULL, 2 },
