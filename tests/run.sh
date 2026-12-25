@@ -167,20 +167,36 @@ if [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null;
 else echo "skip rlimit (no Mac dyld)"; fi
 
 # a message with more than 64 port descriptors arrives complete (CoreAnimation commits: Font Book's grid of tiles; MACH_SEND_INVALID_DATA before; needs ld64.lld and the stub libSystem.tbd, x86_64)
-if [ $ARCH = x86_64 ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
+if [ $ARCH = x86_64 ] && [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
 	if cc --target=x86_64-apple-macosx12.0 -O1 -ffreestanding -fno-builtin -fno-stack-protector -c tests/c/portmany.c -o $T/portmany.o 2>/dev/null &&
 	   /usr/local/llvm21/bin/ld64.lld -arch x86_64 -platform_version macos 12.0 12.0 -e _main -o $T/portmany $T/portmany.o -Ltests/c/mqfull-tbd -lSystem 2>/dev/null &&
 	   out="$($T/portmany 2>&1)"; then echo "ok   portmany (messages with many port descriptors)"
 	else echo "FAIL portmany: $out"; fail=1; fi
-else echo "skip portmany (no ld64.lld)"; fi
+else echo "skip portmany (no ld64.lld or no Mac dyld: it links libSystem)"; fi
+
+# the answers of getattrlist (entry count, protection class), task_info(TASK_DYLD_INFO) and socket delegation that a Mac gives: the same source passes on macOS 26.7.2
+if sh tests/build-c.sh $T/xnuanswers "" tests/c/xnuanswers.c; then
+	out="$($T/xnuanswers 2>&1)"; st=$?
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+	[ $st -eq 0 ] && echo "ok   xnuanswers" || { echo "FAIL xnuanswers: $st failure(s)"; fail=1; }
+else echo "FAIL building xnuanswers"; fail=1; fi
+# again as a program with dyld (dyld_all_image_infos, LC_UUID)
+if [ $ARCH = x86_64 ] && [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
+	sysctl kern.darwinator.dyld=1 >/dev/null
+	if cc --target=x86_64-apple-macosx12.0 -O1 -ffreestanding -fno-builtin -fno-stack-protector -c tests/c/xnuanswers.c -o $T/xnuanswers.o &&
+	   /usr/local/llvm21/bin/ld64.lld -arch x86_64 -platform_version macos 12.0 12.0 -e __start -o $T/xnuanswers-dyld $T/xnuanswers.o -Ltests/c/mqfull-tbd -lSystem &&
+	   out="$($T/xnuanswers-dyld 2>&1)"; then echo "ok   xnuanswers with dyld"
+	else echo "FAIL xnuanswers with dyld: $out"; fail=1; fi
+else echo "skip xnuanswers with dyld (no ld64.lld or no Mac dyld)"; fi
 
 # dropping a send right of MACH_PORT_NULL or MACH_PORT_DEAD succeeds (securityd does); the Mac's answers
-if [ $ARCH = x86_64 ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
+if [ $ARCH = x86_64 ] && [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
 	if cc --target=x86_64-apple-macosx12.0 -O1 -ffreestanding -fno-builtin -fno-stack-protector -c tests/c/nullport.c -o $T/nullport.o 2>/dev/null &&
 	   /usr/local/llvm21/bin/ld64.lld -arch x86_64 -platform_version macos 12.0 12.0 -e _main -o $T/nullport $T/nullport.o -Ltests/c/mqfull-tbd -lSystem 2>/dev/null &&
 	   out="$($T/nullport 2>&1)"; then echo "ok   nullport (null and dead port names)"
 	else echo "FAIL nullport: $out"; fail=1; fi
-else echo "skip nullport (no ld64.lld)"; fi
+else echo "skip nullport (no ld64.lld or no Mac dyld: it links libSystem)"; fi
 
 # a Mach-O file of the other architecture is refused, ELF programs and scripts still run
 OTHER=arm64; [ $ARCH = arm64 ] && OTHER=x86_64
