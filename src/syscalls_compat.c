@@ -626,6 +626,25 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 			(void)copyout(&zero, (void *)(uintptr_t)a[9], sizeof(zero));
 		}
 	}
+	if ((long)uap->a[1] == 4 || (long)uap->a[1] == 0x33) {
+		/* The container of a process (4: sandbox_container_path_for_pid {pid, 0, buffer, size}, what _sandbox_in_a_container asks) and the name of its profile or container
+		 * (0x33: sandbox_proc_getprofilename / _getcontainer).  No process is sandboxed here: what macOS 26.7.2 answers for an unsandboxed one, measured on the Mac VM, the
+		 * buffer untouched: 4 ENOTSUP (ESRCH when there is no such process), 0x33 ENODATA.  With success and nothing written, Apple's library said "in a container". */
+		memset(pol, 0, sizeof(pol));
+		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "Sandbox") == 0) {
+			uint64_t pid = 0;
+			struct proc *p;
+
+			if ((long)uap->a[1] == 0x33)
+				return (DARWIN_ERRNO_RAW + 96);		/* ENODATA */
+			if (copyin((void *)uap->a[2], &pid, sizeof(pid)) == 0 && (pid_t)pid != td->td_proc->p_pid) {
+				if ((p = pfind((pid_t)pid)) == NULL)
+					return (ESRCH);
+				PROC_UNLOCK(p);
+			}
+			return (EOPNOTSUPP);				/* 45: ENOTSUP on Darwin */
+		}
+	}
 	td->td_retval[0] = 0;
 	return (0);
 }
