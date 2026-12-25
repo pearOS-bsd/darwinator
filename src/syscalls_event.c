@@ -29,6 +29,7 @@
 #include <sys/sx.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
+#include <sys/namei.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/signalvar.h>
@@ -1672,6 +1673,52 @@ da_mntpoint(const char *path)		/* the path is the root of a volume of the table 
 	return (0);
 }
 
+/* ATTR_DIR_ENTRYCOUNT: every entry of the directory but "." and ".." (files and links too; macOS 26.7.2).  Read at the vnode: the answer does not need read permission */
+static uint32_t
+da_entry_count(struct thread *td, const char *path, const struct stat *sb)
+{
+	struct nameidata nd;
+	struct uio uio;
+	struct iovec iov;
+	char *buf;
+	uint32_t n = 0;
+	int eof = 0, error;
+
+	NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF, UIO_SYSSPACE, path);
+	if (namei(&nd) != 0)
+		return (sb->st_nlink > 2 ? sb->st_nlink - 2 : 0);
+	NDFREE_PNBUF(&nd);
+	if (nd.ni_vp->v_type != VDIR) {
+		vput(nd.ni_vp);
+		return (0);
+	}
+	buf = malloc(PAGE_SIZE, M_DARWIN, M_WAITOK);
+	uio.uio_offset = 0;
+	do {
+		size_t off, got;
+
+		iov.iov_base = buf; iov.iov_len = PAGE_SIZE;
+		uio.uio_iov = &iov; uio.uio_iovcnt = 1; uio.uio_resid = PAGE_SIZE;
+		uio.uio_segflg = UIO_SYSSPACE; uio.uio_rw = UIO_READ; uio.uio_td = td;
+		error = VOP_READDIR(nd.ni_vp, &uio, td->td_ucred, &eof, NULL, NULL);
+		got = PAGE_SIZE - uio.uio_resid;
+		for (off = 0; error == 0 && off + offsetof(struct dirent, d_name) <= got; ) {
+			const struct dirent *de = (const struct dirent *)(buf + off);
+
+			if (de->d_reclen == 0)
+				break;
+			off += de->d_reclen;
+			if (de->d_fileno != 0 && de->d_type != DT_WHT && !(de->d_name[0] == '.' && (de->d_namlen == 1 || (de->d_namlen == 2 && de->d_name[1] == '.'))))
+				n++;
+		}
+		if (got == 0)
+			break;
+	} while (error == 0 && !eof);
+	free(buf, M_DARWIN);
+	vput(nd.ni_vp);
+	return (n);
+}
+
 static int
 attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, const char *path, size_t *outlen)	/* *outlen (if asked): the length of the whole record, for getattrlistbulk */
 {
@@ -1711,6 +1758,8 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			printf("darwinator: %s[%d]: getattrlist %s: attributes not supported: common %#x (of which %#x), volume %#x, dir %#x, file %#x, fork %#x\n", td->td_proc->p_comm, td->td_proc->p_pid, path, cmn, cmn & ~DA_CMN_SUPPORTED, al.volattr, al.dirattr, file, al.forkattr);
 		return (EINVAL);
 	}
+	if ((cmn & DA_CMN_DATAPROT) && !(cmn & DA_CMN_RETURNED) && da_is_devpath(path))
+		return (EINVAL);			/* devfs has no protection classes */
 	if (al.volattr != 0 && file != 0 && !(cmn & DA_CMN_RETURNED))	/* (a Mac takes volume attributes without ATTR_VOL_INFO too: IsPairedBootVolume asks for ATTR_VOL_CAPABILITIES alone) */
 		return (EINVAL);
 	if (S_ISDIR(sb.st_mode) && file != 0 && !(cmn & DA_CMN_RETURNED))
@@ -1751,7 +1800,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		int vidx = 2;
 
 		if (cmn & DA_CMN_RETURNED) {	/* attribute_set_t: what is in the buffer */
-			PUT32(cmn); PUT32(al.volattr); PUT32(al.dirattr); PUT32(file); PUT32(al.forkattr);
+			PUT32(cmn & ~((cmn & DA_CMN_DATAPROT) && da_is_devpath(path) ? DA_CMN_DATAPROT : 0)); PUT32(al.volattr); PUT32(al.dirattr); PUT32(file); PUT32(al.forkattr);
 		}
 		if (cmn & DA_CMN_NAME) { nameref = p; p += 8; }		/* attrreference: offset (from itself), length */
 		if (cmn & DA_CMN_DEVID)		PUT32(darwin_from_dev(sb.st_dev) == 16777225 && da_vol_of_path(path) >= 3 ? da_fsid[da_vol_of_path(path)] : darwin_from_dev(sb.st_dev));
@@ -1794,7 +1843,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (cmn & DA_CMN_FULLPATH)	{ pathref = p; p += 8; }
 		if (cmn & DA_CMN_ADDEDTIME)	PUTTS(sb.st_mtim);
 		if (cmn & DA_CMN_ERROR)		PUT32(0);
-		if (cmn & DA_CMN_DATAPROT)	PUT32(0);
+		if (cmn & DA_CMN_DATAPROT)	PUT32(da_is_devpath(path) ? 0 : 3);	/* protection class C, what macOS 26.7.2 answers for files, directories and links of its volumes */
 		if (al.volattr != 0) {
 			char *mpref = NULL, *nmref = NULL, *mdref = NULL, *fnref = NULL;
 			int vi = da_vol_of_path(path);
@@ -1842,7 +1891,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		bool mntroot = da_mntpoint(path) || (fs != NULL && strcmp(path, fs->f_mntonname) == 0);
 
 		if (al.dirattr & 1)		PUT32(mntroot ? 1 : sb.st_nlink);
-		if (al.dirattr & 2)		PUT32(sb.st_nlink > 2 ? sb.st_nlink - 2 : 0);
+		if (al.dirattr & 2)		PUT32(da_entry_count(td, path, &sb));
 		if (al.dirattr & 4)		PUT32(mntroot ? 1 : 0);		/* DIR_MNTSTATUS_MNTPOINT: the root of a volume (the Finder stops climbing there) */
 		if (al.dirattr & 8)		PUT64(0);				/* DIR_ALLOCSIZE */
 		if (al.dirattr & 0x10)		PUT32(4096);				/* DIR_IOBLOCKSIZE */
