@@ -364,6 +364,8 @@ int cmain(void)
 #endif
 	{ u64 mem = 0, len = sizeof(mem); r = S(SYS_sysctlbyname, "hw.memsize", 10, &mem, &len, 0, 0); check("sysctlbyname hw.memsize", r == 0 && mem > (64UL << 20) && len == 8, r); }
 	{ char t[32]; u64 len = sizeof(t); r = S(SYS_sysctlbyname, "kern.ostype", 11, t, &len, 0, 0); check("sysctlbyname kern.ostype is Darwin", r == 0 && seq(t, "Darwin") && len == 7, r); }
+	{ char t[32]; u64 len = sizeof(t); r = S(SYS_sysctlbyname, "kern.osrelease", 14, t, &len, 0, 0); check("  kern.osrelease is 25.6.0, as macOS 26.7.2", r == 0 && seq(t, "25.6.0"), r); }
+	{ char t[32]; u64 len = sizeof(t); r = S(SYS_sysctlbyname, "kern.osversion", 14, t, &len, 0, 0); check("  kern.osversion is 25G332", r == 0 && seq(t, "25G332"), r); }
 	{ char t[3]; u64 len = sizeof(t); r = S(SYS_sysctlbyname, "kern.ostype", 11, t, &len, 0, 0); check("  too small a buffer is ENOMEM", r == -12, r); }
 	{ u64 len = 0; r = S(SYS_sysctlbyname, "kern.hostname", 13, 0, &len, 0, 0); check("  size query (no buffer)", r == 0 && len > 1, len); }
 	{ char t[8]; u64 len = sizeof(t); r = S(SYS_sysctlbyname, "no.such.name", 12, t, &len, 0, 0); check("  unknown name is ENOENT", r == -2, r); }
