@@ -466,6 +466,12 @@ darwin_statfs_out_vol(const struct statfs *s, void *ubuf, int vol)
 		d->f_fsid[1] = 19;	/* a Mac's fsid of devfs is {x, 0x13}: the second word is the file system type */
 		d->f_type = 19;
 		d->f_flags = 0x04101000;	/* a Mac's devfs: "devfs on /dev (devfs, local, nobrowse)", flags 0x4101000 */
+		/* in a chroot FreeBSD reports the devfs of the root with its path outside: the process sees it on /dev, as getattrlist says */
+		struct pwd *pwd = pwd_hold(curthread);
+
+		if (pwd->pwd_rdir != rootvnode)
+			strlcpy(d->f_mntonname, "/dev", sizeof(d->f_mntonname));
+		pwd_drop(pwd);
 	}
 	if (vol == 0 && darwin_mount_foreign(s)) {	/* a volume of its own: fsid[0] is the device that stat and getattrlist give for its files, as on a Mac */
 		struct stat rsb;

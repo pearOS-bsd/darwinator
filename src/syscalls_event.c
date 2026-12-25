@@ -1802,7 +1802,7 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 
 			/* XNU's packing order (getvolattrlist, vfs_attrlist.c), not the order of the bits: SPACEUSED comes after SPACEAVAIL, QUOTA_SIZE, RESERVED_SIZE and ATTRIBUTES
 			 * before FSTYPENAME.  TimeMachine reads the record in that order and crashed on a string reference that was not where it looked. */
-			if (al.volattr & DA_VOL_FSTYPE)		PUT32(fs != NULL ? fs->f_type : 0x1a);			/* APFS */
+			if (al.volattr & DA_VOL_FSTYPE)		PUT32(fs != NULL ? fs->f_type : da_is_devpath(path) ? 19 : 0x1a);			/* devfs, APFS */
 			if (al.volattr & DA_VOL_SIGNATURE)	PUT32(0x4244);
 			if (al.volattr & DA_VOL_SIZE)		PUT64((uint64_t)500 << 30);
 			if (al.volattr & DA_VOL_SPACEFREE)	PUT64((uint64_t)100 << 30);
@@ -1874,13 +1874,14 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			p += roundup2(namelen, 4);
 		}
 		if (vmpref != NULL) {
-			const char *mp = fs != NULL ? fs->f_mntonname : da_vols[vidx].on;
+			/* devfs is a volume of its own, mounted on /dev: with the data volume's mount point here, Apple's libsystem_coreservices (statfs_ext is getattrlist) took /dev for the root volume */
+			const char *mp = fs != NULL ? fs->f_mntonname : da_is_devpath(path) ? "/dev" : da_vols[vidx].on;
 			int32_t off = (int32_t)(p - vmpref); uint32_t l = (uint32_t)strlen(mp) + 1;
 
 			memcpy(vmpref, &off, 4); memcpy(vmpref + 4, &l, 4); memcpy(p, mp, l); p += roundup2(l, 4);
 		}
 		if (vnmref != NULL) {
-			const char *vn = fs != NULL ? strrchr(fs->f_mntonname, '/') + 1 : da_vols[vidx].name;
+			const char *vn = fs != NULL ? strrchr(fs->f_mntonname, '/') + 1 : da_is_devpath(path) ? "dev" : da_vols[vidx].name;
 			int32_t off = (int32_t)(p - vnmref); uint32_t l = (uint32_t)strlen(vn) + 1;
 
 			memcpy(vnmref, &off, 4); memcpy(vnmref + 4, &l, 4); memcpy(p, vn, l); p += roundup2(l, 4);
@@ -1925,13 +1926,13 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			memcpy(esref, &off, 4); memcpy(esref + 4, &l, 4);
 		}
 		if (vfnref != NULL) {		/* ATTR_VOL_FSTYPENAME: "apfs" (what statfs says) */
-			const char *tn = fs != NULL ? fs->f_fstypename : "apfs";
+			const char *tn = fs != NULL ? fs->f_fstypename : da_is_devpath(path) ? "devfs" : "apfs";
 			int32_t off = (int32_t)(p - vfnref); uint32_t l = (uint32_t)strlen(tn) + 1;
 
 			memcpy(vfnref, &off, 4); memcpy(vfnref + 4, &l, 4); memcpy(p, tn, l); p += roundup2(l, 4);
 		}
 		if (vmdref != NULL) {
-			const char *dv = fs != NULL ? fs->f_mntfromname : da_vols[vidx].dev;
+			const char *dv = fs != NULL ? fs->f_mntfromname : da_is_devpath(path) ? "devfs" : da_vols[vidx].dev;
 			int32_t off = (int32_t)(p - vmdref); uint32_t l = (uint32_t)strlen(dv) + 1;
 
 			memcpy(vmdref, &off, 4); memcpy(vmdref + 4, &l, 4); memcpy(p, dv, l); p += roundup2(l, 4);
