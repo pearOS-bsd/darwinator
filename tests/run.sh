@@ -71,6 +71,13 @@ if sh tests/build-c.sh $T/netxnu "" tests/c/netxnu.c; then
 	[ $st -eq 0 ] && echo "ok   netxnu (XNU's network interface)" || { echo "FAIL netxnu: $st failure(s)"; fail=1; }
 else echo "FAIL building netxnu"; fail=1; fi
 
+# the sysctls of ipcs(1): src/syscalls_sysvipc.c
+if sh tests/build-c.sh $T/sysvipc "" tests/c/sysvipc.c; then
+	out="$($T/sysvipc 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   sysvipc (kern.sysv.ipcs.*)" || { echo "FAIL sysvipc: $st failure(s)"; fail=1; }
+else echo "FAIL building sysvipc"; fail=1; fi
+
 # /dev/bpf as XNU has it, protocol attach, sendmsg to an AF_INET6 address, kern.hostname: src/net_xnu_bpf.c
 if sh tests/build-c.sh $T/bpf "" tests/c/bpf.c; then
 	out="$($T/bpf 2>&1)"; st=$?

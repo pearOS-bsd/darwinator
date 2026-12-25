@@ -117,6 +117,9 @@ void	darwin_nspace_exit(struct proc *);
 uint32_t darwin_nspace_flags(const struct stat *);	/* SF_DATALESS for a marked object */
 int	darwin_nspace_sysctl_index(const char *);
 int	darwin_nspace_sysctl(struct thread *, int, void *, size_t *, const void *, size_t);
+/* syscalls_sysvipc.c: kern.sysv.ipcs.* (ipcs) */
+int	darwin_sysvipc_index(const char *);
+int	darwin_sysvipc_sysctl(struct thread *, int, void *, size_t *, const void *, size_t);
 /* mach_ipc.c: a kernel message to host special port 30 (filecoordinationd) */
 int	darwin_mach_nspace_send(const void *, uint32_t);
 /* syscalls_compat.c: setiopolicy_np values (scope 0 process, 1 thread) */

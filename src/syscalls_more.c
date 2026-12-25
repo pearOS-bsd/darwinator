@@ -1031,6 +1031,7 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 
 #define	DARWIN_CTL_NAMED	110	/* a first level that neither system uses: the entries of the table that have no number of their own */
 #define	DARWIN_CTL_NSPACE	112	/* vfs.nspace.* (111 is net.*, net_xnu.h) */
+#define	DARWIN_CTL_SYSVIPC	113	/* kern.sysv.ipcs.* */
 
 static int
 darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
@@ -1048,6 +1049,16 @@ darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
 	if (darwin_nspace_sysctl_index(name) >= 0) {	/* vfs.nspace.* (nspace.c): numbers of their own */
 		oid[0] = DARWIN_CTL_NSPACE;
 		oid[1] = darwin_nspace_sysctl_index(name);
+		if (room < sizeof(oid))
+			return (ENOMEM);
+		room = sizeof(oid);
+		if ((error = copyout(oid, (void *)uap->a[2], sizeof(oid))) != 0)
+			return (error);
+		return (copyout(&room, (void *)uap->a[3], sizeof(room)));
+	}
+	if (darwin_sysvipc_index(name) >= 0) {		/* kern.sysv.ipcs.* (syscalls_sysvipc.c) */
+		oid[0] = DARWIN_CTL_SYSVIPC;
+		oid[1] = darwin_sysvipc_index(name);
 		if (room < sizeof(oid))
 			return (ENOMEM);
 		room = sizeof(oid);
@@ -1117,6 +1128,8 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 	}
 	if (mib[0] == DARWIN_CTL_NSPACE && namelen == 2)
 		return (darwin_nspace_sysctl(td, mib[1], (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
+	if (mib[0] == DARWIN_CTL_SYSVIPC && namelen == 2)	/* the "new" value is the command, not a write */
+		return (darwin_sysvipc_sysctl(td, mib[1], (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (uap->a[4] != 0 && uap->a[5] != 0)
 		return (EPERM);			/* read-only */
 	if (mib[0] == DARWIN_CTL_NAMED && namelen == 2 && mib[1] >= 0 && (u_int)mib[1] < nitems(darwin_sysctls))
@@ -1149,6 +1162,8 @@ darwin_sysctlbyname(struct thread *td, struct darwin_args *uap)
 		if (handled)
 			return (error);
 	}
+	if (darwin_sysvipc_index(name) >= 0)
+		return (darwin_sysvipc_sysctl(td, darwin_sysvipc_index(name), (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (darwin_nspace_sysctl_index(name) >= 0)
 		return (darwin_nspace_sysctl(td, darwin_nspace_sysctl_index(name), (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (uap->a[4] != 0 && uap->a[5] != 0) {
