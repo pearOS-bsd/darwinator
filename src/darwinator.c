@@ -22,6 +22,7 @@
 #include "darwin_fsevents.h"
 
 extern char darwin_sandbox_sentinel[16];	/* syscalls_more.c */
+extern char darwin_bootsession_uuid[37];	/* syscalls_more.c */
 #include "iosurface.h"
 
 MALLOC_DEFINE(M_DARWIN, "darwinator", "Mach-O loader and Darwin system call layer");
@@ -210,6 +211,15 @@ darwinator_modevent(module_t mod, int type, void *data)
 	switch (type) {
 	case MOD_LOAD:
 		snprintf(darwin_sandbox_sentinel, sizeof(darwin_sandbox_sentinel), ".sb-%08x", arc4random());
+		{
+			uint8_t u[16];
+
+			arc4rand(u, sizeof(u), 0);
+			u[6] = (u[6] & 0x0f) | 0x40;	/* version 4, RFC 4122 variant */
+			u[8] = (u[8] & 0x3f) | 0x80;
+			snprintf(darwin_bootsession_uuid, sizeof(darwin_bootsession_uuid), "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+			    u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]);
+		}
 		darwin_syscalls_init();		/* the table; the vector is made at the first exec (darwin_runtime_init) */
 		darwin_mach_init();
 		iosurface_dev_init();
