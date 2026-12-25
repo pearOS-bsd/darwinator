@@ -287,9 +287,11 @@ darwin_proc_info(struct thread *td, struct darwin_args *uap)
 		free(pids, M_DARWIN); free(l.buf, M_DARWIN);
 		return (error);
 	}
-	if (callnum == 15) {				/* what Keka asks first (a Mac answers 0) */
+	if (callnum == 15) {				/* PROC_INFO_CALL_SET_DYLD_IMAGES (buffer, size): the caller's own process only */
+		if (pid != td->td_proc->p_pid)
+			return (EINVAL);
 		td->td_retval[0] = 0;
-		return (0);
+		return (darwin_set_dyld_info(td->td_proc, (uint64_t)uap->a[4], (uint64_t)(uint32_t)uap->a[5]));
 	}
 	if (callnum != 2)				/* PROC_INFO_CALL_PIDINFO only (setcontrol, pidfdinfo, kernmsgbuf ... are not here) */
 		return (ENOTSUP);
@@ -322,9 +324,18 @@ darwin_proc_info(struct thread *td, struct darwin_args *uap)
 	case 17: {					/* PROC_PIDUNIQIDENTIFIERINFO (proc_uniqidentifierinfo, 56 bytes): p_uuid[16], p_uniqueid, p_puniqueid, p_reserve2, p_reserve3, p_reserve4 */
 		uint64_t uid64 = (uint64_t)p->p_pid + ((uint64_t)time_second << 20), puid64 = p->p_pptr != NULL ? (uint64_t)p->p_pptr->p_pid : 0;
 
+		uint8_t uuid[16];
+		static const uint8_t nil[16];
+
+		_PHOLD(p);
 		PROC_UNLOCK(p);
+		darwin_exe_uuid(p, uuid);
+		PRELE(p);
 		memset(buf, 0, 56);
-		memcpy(buf, &uid64, 8);				/* the uuid of the executable: a number that is the same for a process */
+		if (memcmp(uuid, nil, 16) != 0)
+			memcpy(buf, uuid, 16);			/* the LC_UUID of the executable */
+		else
+			memcpy(buf, &uid64, 8);			/* without one: a number that is the same for a process */
 		memcpy(buf + 16, &uid64, 8); memcpy(buf + 24, &puid64, 8);
 		if (bufsize < 56) return (ENOMEM);
 		error = copyout(buf, ubuf, 56);

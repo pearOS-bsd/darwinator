@@ -19,6 +19,7 @@
 #define	LC_UNIXTHREAD		0x5
 #define	LC_LOAD_DYLIB		0xc
 #define	LC_LOAD_DYLINKER	0xe
+#define	LC_UUID			0x1b
 #define	LC_MAIN			(0x28 | LC_REQ_DYLD)
 
 #define	VMP_READ		1
@@ -70,6 +71,18 @@ struct segment_command_64 {
 	uint32_t initprot;
 	uint32_t nsects;
 	uint32_t flags;
+};
+struct section_64 {
+	char	 sectname[16];
+	char	 segname[16];
+	uint64_t addr;
+	uint64_t size;
+	uint32_t offset, align, reloff, nreloc, flags, reserved1, reserved2, reserved3;
+};
+struct uuid_command {
+	uint32_t cmd;
+	uint32_t cmdsize;
+	uint8_t	 uuid[16];
 };
 struct entry_point_command {
 	uint32_t cmd;

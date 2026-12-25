@@ -129,6 +129,9 @@ int	darwin_iopolicy_process(struct thread *, int);
 void	darwin_iopolicy_set(struct thread *, int, int, int);
 void	darwin_iopolicy_fork(struct proc *, struct proc *);
 void	darwin_iopolicy_exit(struct proc *);
+void	darwin_exec_info(struct proc *, uint64_t, uint64_t, const uint8_t *);	/* mach_ipc.c: what exec notes of the images */
+int	darwin_set_dyld_info(struct proc *, uint64_t, uint64_t);
+void	darwin_exe_uuid(struct proc *, uint8_t *);
 int	darwin_has_entitlement(struct thread *, const char *);	/* syscalls_posix.c: the executable's code signature has the entitlement set to true */
 size_t	darwin_volume_path(const char *, char *, size_t);	/* syscalls_event.c: the path of a file of the data volume as xnu reports it (/System/Volumes/Data/...) */
 uint64_t	darwin_file_id(const struct stat *);	/* syscalls_event.c: st_ino, made unique per tmpfs mount (every tmpfs shows as the data volume) */

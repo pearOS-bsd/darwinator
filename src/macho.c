@@ -70,6 +70,8 @@ struct macho_info {
 	off_t		fsize;
 	uint32_t	want_filetype;		/* MH_EXECUTE, or MH_DYLINKER for dyld */
 	uint64_t	slide;			/* added to every address of the image (dyld is placed by the kernel) */
+	uint64_t	aii_addr, aii_size;	/* dyld: the section __DATA,__all_image_info (slid), what task_info(TASK_DYLD_INFO) answers */
+	uint8_t		uuid[16];		/* LC_UUID, zero without one */
 };
 
 static int
@@ -237,8 +239,23 @@ macho_parse(struct image_params *imgp, struct macho_info *mi)
 			s->prot = macho_prot(sc->initprot);
 			if (strncmp(sc->segname, "__TEXT", sizeof(sc->segname)) == 0)
 				mi->text_vmaddr = va;
+			{	/* XNU note_all_image_info_section (mach_loader.c): the section is in __DATA */
+				const struct section_64 *sect = (const struct section_64 *)(sc + 1);
+				uint32_t n;
+
+				if (strncmp(sc->segname, "__DATA", 6) == 0 && sc->nsects <= (lc->cmdsize - sizeof(*sc)) / sizeof(*sect))
+					for (n = 0; n < sc->nsects; n++)
+						if (strncmp(sect[n].sectname, "__all_image_info", sizeof(sect[n].sectname)) == 0) {
+							mi->aii_addr = sect[n].addr + mi->slide;
+							mi->aii_size = sect[n].size;
+						}
+			}
 			break;
 		}
+		case LC_UUID:
+			if (lc->cmdsize >= sizeof(struct uuid_command))
+				memcpy(mi->uuid, ((struct uuid_command *)lc)->uuid, 16);
+			break;
 		case LC_MAIN:
 			if (lc->cmdsize < sizeof(struct entry_point_command))
 				goto out;
@@ -510,6 +527,7 @@ macho_imgact(struct image_params *imgp)
 		imgp->auxargs = NULL;			/* the stack has argc, argv, envp: no ELF auxiliary vector */
 		imgp->entry_addr = mi->entry;
 	}
+	darwin_exec_info(imgp->proc, dmi != NULL ? dmi->aii_addr : 0, dmi != NULL ? dmi->aii_size : 0, mi->uuid);
 	imgp->reloc_base = mi->text_vmaddr;
 	imgp->interpreted = 0;
 	imgp->proc->p_osrel = osreldate;

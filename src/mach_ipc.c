@@ -227,6 +227,9 @@ struct ktask {
 	struct kport	*reg[3];
 	struct kexc	texc[KEXC_N];		/* task_set_exception_ports: the handlers of the task, one per exception type */
 	struct { lwpid_t tid; struct kexc e[KEXC_N]; } thexc[KEXC_TH];	/* thread_set_exception_ports: the handlers of single threads (tid 0: free slot) */
+	uint64_t	dyld_addr, dyld_size;	/* task_info(TASK_DYLD_INFO): dyld_all_image_infos */
+	bool		dyld_final;		/* dyld moved it once (proc_info SET_DYLD_IMAGES): no further change */
+	uint8_t		uuid[16];		/* LC_UUID of the executable */
 };
 #define	KE_CNT(t)	((t)->nch * KC_SZ)
 #define	KENT(t, i)	(&(t)->ch[(i) / KC_SZ][(i) % KC_SZ])
@@ -3062,8 +3065,14 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			} else if (a == 15) {					/* TASK_AUDIT_TOKEN: audit_token_t, eight 32 bit words: auid euid egid ruid rgid pid asid pidversion */
 				out[0] = darwin_auid_of_asid(DARWIN_ASID_BASE + (int32_t)td->td_ucred->cr_ruid); out[1] = td->td_ucred->cr_uid; out[2] = td->td_ucred->cr_gid; out[3] = td->td_ucred->cr_ruid; out[4] = td->td_ucred->cr_rgid;
 				out[5] = (uint32_t)p->p_pid; out[6] = 100000 + (uint32_t)td->td_ucred->cr_ruid; out[7] = 1; n = 8;	/* asid: the session of getaudit_addr */
-			} else if (a == 17) {					/* TASK_DYLD_INFO: all_image_info_addr (u64), size (u64), format (int): nothing registered */
-				n = 5;
+			} else if (a == 17) {					/* TASK_DYLD_INFO: all_image_info_addr (u64), size (u64), format (int) 1 = the 64 bit layout; a caller may leave the format out (count 4) */
+				struct ktask *dt = kt_get(p, false);
+				uint32_t room = m->size >= 40 ? rd32(d, 36) : 0;
+
+				if (room < 4) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+				if (dt != NULL) { memcpy(out, &dt->dyld_addr, 8); memcpy(out + 2, &dt->dyld_size, 8); }
+				out[4] = 1;
+				n = room >= 5 ? 5 : 4;
 			} else { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
 		}
 		{
@@ -4968,6 +4977,52 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 	}
 }
 
+/* ---- what exec notes of a task ---- */
+
+void
+darwin_exec_info(struct proc *p, uint64_t addr, uint64_t size, const uint8_t *uuid)
+{
+	struct ktask *t;
+
+	sx_xlock(&km_sx);
+	if ((t = kt_task(p)) != NULL) {
+		t->dyld_addr = addr; t->dyld_size = size; t->dyld_final = false;
+		memcpy(t->uuid, uuid, 16);
+	}
+	sx_xunlock(&km_sx);
+}
+
+/* XNU task_set_dyld_info: dyld in the shared cache moves the address once, after that it is final */
+int
+darwin_set_dyld_info(struct proc *p, uint64_t addr, uint64_t size)
+{
+	struct ktask *t;
+	int error = EINVAL;
+
+	if (addr + size < addr)
+		return (EINVAL);
+	sx_xlock(&km_sx);
+	if ((t = kt_task(p)) != NULL && !t->dyld_final) {
+		t->dyld_final = (addr != 0 || size != 0) && (t->dyld_addr != 0 || t->dyld_size != 0);
+		t->dyld_addr = addr; t->dyld_size = size;
+		error = 0;
+	}
+	sx_xunlock(&km_sx);
+	return (error);
+}
+
+void
+darwin_exe_uuid(struct proc *p, uint8_t *uuid)
+{
+	struct ktask *t;
+
+	memset(uuid, 0, 16);
+	sx_xlock(&km_sx);
+	if ((t = kt_get(p, false)) != NULL)
+		memcpy(uuid, t->uuid, 16);
+	sx_xunlock(&km_sx);
+}
+
 /* ---- fork and exit ---- */
 
 static void
@@ -4993,6 +5048,8 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 			if (t1->special[i] != NULL) { t2->special[i] = t1->special[i]; t1->special[i]->refs++; }
 		for (i = 0; i < 3; i++)
 			if (t1->reg[i] != NULL) { t2->reg[i] = t1->reg[i]; t1->reg[i]->refs++; }
+		t2->dyld_addr = t1->dyld_addr; t2->dyld_size = t1->dyld_size; t2->dyld_final = t1->dyld_final;
+		memcpy(t2->uuid, t1->uuid, 16);
 		for (i = 0; i < KEXC_N; i++)			/* the exception handlers of the task are inherited, those of single threads are not */
 			if (t1->texc[i].port != NULL) { t2->texc[i] = t1->texc[i]; t1->texc[i].port->refs++; }
 	}
