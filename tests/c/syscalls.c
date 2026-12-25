@@ -933,6 +933,18 @@ int cmain(void)
 	  r = S(SYS_getsockname, s6, b6, &bl, 0, 0, 0); check("  getsockname says family 30 and gives a port", r == 0 && b6[1] == 30 && bl == 28 && (b6[2] | b6[3]), b6[1]);
 	  S(SYS_close, s6, 0, 0, 0, 0, 0); }
 
+	/* __mac_syscall("Sandbox") of an unsandboxed process (measured on macOS 26.7.2): the container path (4) ENOTSUP, the profile name (0x33) ENODATA, the buffer untouched */
+	{ i64 ca[5] = { S(SYS_getpid, 0, 0, 0, 0, 0, 0), 0, 0, 0, 0 };
+	  r = S(381, "Sandbox", 4, ca, 0, 0, 0); check("__mac_syscall Sandbox 4: not in a container (ENOTSUP)", r == -45, r);
+	  ca[0] = 999999; r = S(381, "Sandbox", 4, ca, 0, 0, 0); check("  no such process (ESRCH)", r == -3, r);
+	  r = S(381, "Sandbox", 0x33, ca, 0, 0, 0); check("__mac_syscall Sandbox 0x33: no profile (ENODATA)", r == -96, r); }
+
+	/* getattrlist ATTR_VOL_MOUNTPOINT of /dev (statfs_ext of libsystem_kernel is this call): devfs is its own volume */
+	{ struct { unsigned short count, pad; unsigned common, vol, dir, file, fork; } al = { 5, 0, 0, 0x80000000u | 0x00001000u, 0, 0, 0 };
+	  static struct { unsigned len; int off; unsigned alen; char s[1100]; } vb;
+	  r = S(220, "/dev", &al, &vb, sizeof(vb), 0, 0); const char *m = (const char *)&vb.off + vb.off;
+	  check("getattrlist /dev: the mount point is /dev", r == 0 && m[0] == '/' && m[1] == 'd' && m[2] == 'e' && m[3] == 'v' && m[4] == 0, r); }
+
 	cleanup();
 	check("cleanup", S(SYS_stat64, "/tmp/dsc", buf, 0, 0, 0, 0) == -2, 0);
 	out(fails ? "FAILED: " : "all passed: "); num(fails); out(" failure(s)\n");
