@@ -168,15 +168,16 @@ srg_capture(struct thread *td, struct smap *maps, uint32_t nm, uint64_t slide, u
 			printf("darwinator: cache sharing: mapping %#lx +%#lx prot %d maxprot %#x %s object type %d\n", (u_long)va, (u_long)m->size, g->prot, m->max_prot, wr ? "copy" : "object", g->obj->type);
 		n++;
 	}
-	/* the private mappings of this process of the writable ranges are replaced by the shared object (copy on write) */
+	/*
+	 * this process gets them copy on write too, the read only ones included: its own entry of a mapping that was slid writes into the object that is shared now, and dyld
+	 * does write there (it unprotects __DATA_CONST to patch the cache for a library that overrides one of it), so every later process got the pointers of this one
+	 */
 	for (i = 0; i < (uint32_t)n; i++) {
 		struct srg_map *g = &tmp[i];
 
-		if (g->off == 0 && g->obj->type == OBJT_SWAP && (g->prot & VM_PROT_WRITE) != 0) {
-			vm_map_remove(map, (vm_offset_t)g->va, (vm_offset_t)(g->va + round_page(g->size)));
-			if (srg_mapin(map, g) != 0)
-				printf("darwinator: cache sharing: cannot map the shared object at %#lx back\n", (u_long)g->va);
-		}
+		vm_map_remove(map, (vm_offset_t)g->va, (vm_offset_t)(g->va + round_page(g->size)));
+		if (srg_mapin(map, g) != 0)
+			printf("darwinator: cache sharing: cannot map the shared object at %#lx back\n", (u_long)g->va);
 	}
 	memcpy(srg_m, tmp, sizeof(tmp));
 	srg_n = n; srg_start = first; srg_ready = true;
