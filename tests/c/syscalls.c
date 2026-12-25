@@ -534,9 +534,10 @@ int cmain(void)
 	{ static unsigned long mx, cv, mx2; i64 base2, top2;
 	  r = S(SYS_psynch_mutexdrop, &mx, 0, 0, 0, 0, 0); check("psynch_mutexdrop", r == 0, r);
 	  r = S(SYS_psynch_mutexwait, &mx, 7, 0, 0, 0, 0); check("psynch_mutexwait after a drop returns at once (gives the generation back)", r == 7, r);
-	  r = S(SYS_psynch_cvsignal, &cv, 0, 0, 0, 0, 0); check("psynch_cvsignal with no waiter", r == 0, r);
-	  r = dsys8(SYS_psynch_cvwait, (i64)&cv, 0, 0, 0, 0, 0, 0, 30000000); check("psynch_cvwait after a signal returns at once (the signal was kept)", r == 0, r);
-	  r = dsys8(SYS_psynch_cvwait, (i64)&cv, 0, 0, 0, 0, 0, 0, 30000000); check("psynch_cvwait times out (ETIMEDOUT = 60): one signal wakes one wait", r == -60, r);
+	  r = S(SYS_psynch_cvsignal, &cv, 0x100, 0, 0, 0, 0); check("psynch_cvsignal keeps a signal for the announced waiter", r == 0, r);
+	  r = dsys8(SYS_psynch_cvwait, (i64)&cv, 0x200, 0, 0, 0, 0, 0, 30000000); check("psynch_cvwait in a later generation times out", r == -60, r);
+	  r = dsys8(SYS_psynch_cvwait, (i64)&cv, 0x100, 0, 0, 0, 0, 0, 30000000); check("psynch_cvwait takes the kept signal and returns one sequence step (0x100)", r == 0x100, r);
+	  r = dsys8(SYS_psynch_cvwait, (i64)&cv, 0x100, 0, 0, 0, 0, 0, 30000000); check("psynch_cvwait times out (ETIMEDOUT = 60): one signal wakes one wait", r == -60, r);
 	  psy_mx = (u64)&mx2; psy_state = 0;
 	  base2 = S(SYS_mmap_, 0, 65536, 3, 0x1002, -1, 0); top2 = (base2 + 65536 - 64) & ~15L;
 	  S(SYS_bsdthread_register, thread_entry, 0, 0, 0, 0, 0);
