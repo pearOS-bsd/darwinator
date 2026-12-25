@@ -24,6 +24,53 @@
 #define	X_SO_NREAD		0x1020
 #define	X_SO_NWRITE		0x1024
 #define	X_SO_LINGER_SEC		0x1080
+#define	X_SO_DELEGATED		0x1107
+#define	X_SO_DELEGATED_UUID	0x1108
+
+/*
+ * XNU so_set_effective_pid / so_set_effective_uuid: a socket may always be said to work for the program itself; for another one it needs root or the entitlement (EACCES).  Delegation is
+ * not kept (nothing here accounts traffic).  Answers measured on macOS 26.7.2; getsockopt of either is ENOPROTOOPT.
+ */
+static int
+nxnu_delegate(struct thread *td, struct darwin_args *uap, int name)
+{
+	uint8_t uuid[16], own[16];
+	static const uint8_t nil[16];
+	socklen_t len = (socklen_t)uap->a[4];
+	bool priv;
+	int error, pid, type;
+	socklen_t tl = sizeof(type);
+
+	error = kern_getsockopt(td, (int)uap->a[0], SOL_SOCKET, SO_TYPE, &type, UIO_SYSSPACE, &tl);
+	if (error != 0)
+		return (error);
+	priv = td->td_ucred->cr_uid == 0 || darwin_has_entitlement(td, "com.apple.private.network.socket-delegate");
+	if (name == X_SO_DELEGATED) {
+		if (len < sizeof(pid))
+			return (EINVAL);
+		if ((error = copyin((void *)uap->a[3], &pid, sizeof(pid))) != 0)
+			return (error);
+		if (pid == 0)
+			return (EINVAL);
+		if (pid == td->td_proc->p_pid)
+			return (0);
+		if (!priv)
+			return (EACCES);
+		struct proc *p = pfind(pid);
+		if (p == NULL)
+			return (ESRCH);
+		PROC_UNLOCK(p);
+		return (0);
+	}
+	if (len < sizeof(uuid))
+		return (EINVAL);
+	if ((error = copyin((void *)uap->a[3], uuid, sizeof(uuid))) != 0)
+		return (error);
+	if (memcmp(uuid, nil, 16) == 0)
+		return (EINVAL);
+	darwin_exe_uuid(td->td_proc, own);
+	return (memcmp(uuid, own, 16) == 0 || priv ? 0 : EACCES);
+}
 
 /* what a setsockopt accepts and ignores; what getsockopt answers 0 for */
 enum { M_MAP = 0, M_IGNORE = 1 };
@@ -125,6 +172,10 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 			if ((*res = copyout(&ix, (void *)uap->a[3], len)) == 0)
 				*res = copyout(&len, (void *)uap->a[4], sizeof(len));
 		}
+		return (0);
+	}
+	if (level == SOL_SOCKET && (name == X_SO_DELEGATED || name == X_SO_DELEGATED_UUID)) {
+		*res = set ? nxnu_delegate(td, uap, name) : ENOPROTOOPT;
 		return (0);
 	}
 	switch (level) {
