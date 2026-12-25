@@ -10,10 +10,10 @@ extern int sysctl(int *, unsigned, void *, unsigned long *, void *, unsigned lon
 
 int main(void)
 {
-	static const char *names[] = { "kern.ostype", "kern.osrelease", "kern.osversion", "kern.osproductversion", "hw.ncpu", "hw.memsize", "hw.cachelinesize" };
+	static const char *names[] = { "kern.ostype", "kern.osrelease", "kern.osversion", "kern.osproductversion", "hw.ncpu", "hw.memsize", "hw.cachelinesize", "kern.osvariant_status" };
 	int bad = 0;
 
-	for (int i = 0; i < 7; i++) {
+	for (int i = 0; i < 8; i++) {
 		char v[64] = "", w[64] = "";
 		unsigned long n = sizeof v, m = sizeof w, ml = 8;
 		int mib[8];

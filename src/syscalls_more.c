@@ -918,6 +918,7 @@ static const struct darwin_sysctl {
 	{ "kern.memorystatus_vm_pressure_level", -1, -1, K_INT, NULL, 16 },
 	{ "hw.logicalcpu",	-1, -1,	K_INT, NULL, 2 },
 	{ "hw.physicalcpu",	-1, -1,	K_INT, NULL, 2 },
+	{ "kern.osvariant_status",	-1, -1,	K_U64, NULL, 17 },
 };
 
 static int
@@ -994,6 +995,10 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *old,
 		case 13: v.u = 32768; shrink = true; break;
 		case 14: v.u = 262144; shrink = true; break;
 		case 15: v.u = 1000000000ULL; break;
+		/* What Apple's launchd (os_variant_init_4launchd) leaves here on a release system, in the layout of Libc's libdarwin (variant.c): two bits a check,
+		 * "no" (2) for internal content, debugger, diagnostics profile, factory, ephemeral storage, BaseSystem and darwinOS, "yes" (3) for full logging;
+		 * boot mode "none" (1) in bits 48-51.  Only pid 1 can work out full logging: without this word os_variant_copy_description() crashes. */
+		case 17: v.u = 0x70010000F388828AULL; break;
 		default: v.u = (uint64_t)ptoa((uint64_t)physmem); break;
 		}
 		data = (const char *)&v;
