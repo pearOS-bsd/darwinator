@@ -98,6 +98,18 @@ struct darwin_auxargs {
 int	darwin_oflags(int);				/* Darwin open flags -> FreeBSD's */
 int	darwin_kopen(struct thread *, int, const char *, int, int);	/* openat with Darwin flags, O_SYMLINK included */
 int	darwin_errno(int);				/* FreeBSD errno -> Darwin errno */
+/* macpolicy.c: the Quarantine and Sandbox policies */
+void	darwin_macpol_fork(struct proc *, struct proc *);
+void	darwin_macpol_exit(struct proc *);
+void	darwin_macpol_unload(void);
+int	darwin_quarantine_syscall(struct thread *, int, uint64_t);
+int	darwin_sandbox_syscall(struct thread *, int, uint64_t, bool *);
+bool	darwin_qtn_new(struct thread *, int, const char *);
+void	darwin_qtn_created(struct thread *, int, const char *, int);
+int	darwin_qtn_mkdir(struct thread *, struct darwin_args *);
+int	darwin_qtn_symlink(struct thread *, struct darwin_args *);
+int	darwin_qtn_mkfifo(struct thread *, struct darwin_args *);
+bool	darwin_qtn_no_setxattr(struct thread *, const char *);
 /* the handler of the signals of faults when the process has Mach exception handlers (mach_ipc.c: darwin_exc_catch, darwin_exc_raise) */
 #define	DARWIN_EXC_CATCHER	((sig_t)(uintptr_t)0xda55e1c0)
 int	darwin_exc_raise(struct thread *, ksiginfo_t *);

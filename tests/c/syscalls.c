@@ -939,6 +939,31 @@ int cmain(void)
 	  ca[0] = 999999; r = S(381, "Sandbox", 4, ca, 0, 0, 0); check("  no such process (ESRCH)", r == -3, r);
 	  r = S(381, "Sandbox", 0x33, ca, 0, 0, 0); check("__mac_syscall Sandbox 0x33: no profile (ENODATA)", r == -96, r); }
 
+	/* the Quarantine policy (macpolicy.c; the answers of macOS 26.7.2): {path, length with the NUL, text} and {path, length *, buffer} */
+	{ const char *f = "/tmp/darwinator-qtn"; static char qb[64]; u64 ql = sizeof(qb);
+	  i64 fd = S(SYS_open, f, O_CREAT | O_WRONLY | O_TRUNC, 0644, 0, 0, 0); S(SYS_close, fd, 0, 0, 0, 0, 0);
+	  u64 ap[3] = { (u64)f, 13, (u64)"q/0001;1;a;b" }, rd[3] = { (u64)f, (u64)&ql, (u64)qb };
+	  r = S(381, "Quarantine", 0x50, rd, 0, 0, 0); check("Quarantine read of an unmarked file (ENOATTR)", r == -93, r);
+	  r = S(381, "Quarantine", 0x51, ap, 0, 0, 0); check("Quarantine apply to a path", r == 0, r);
+	  r = S(381, "Quarantine", 0x50, rd, 0, 0, 0); check("  read back: q/0081;1;a;b, no NUL", r == 0 && ql == 12 && qb[2] == '0' && qb[4] == '8' && seq(qb, "q/0081;1;a;b"), r);
+	  ap[1] = 3; ap[2] = (u64)"q/"; r = S(381, "Quarantine", 0x51, ap, 0, 0, 0); check("  \"q/\" removes it", r == 0, r);
+	  r = S(381, "Quarantine", 0x51, ap, 0, 0, 0); check("  and then ENOATTR", r == -93, r);
+	  u64 pa[8] = { 0 }; r = S(381, "Quarantine", 0x54, pa, 0, 0, 0); check("  this process is not quarantined (ENOATTR)", r == -93, r);
+	  r = S(381, "Quarantine", 0x55, pa, 0, 0, 0); check("  another's quarantine (EPERM)", r == -1, r);
+	  S(SYS_unlink, f, 0, 0, 0, 0, 0); }
+
+	/* a profile: the same one again is taken, another one is refused, sandbox_check() without an operation says 1.  Last of the Sandbox checks: the state stays */
+	{ static const char code[4] = "abcd"; u64 ap[4] = { (u64)code, 4, 0, 0 }; static u64 res, q[8];
+	  const char *nn = "no-network", *no = "bsd"; u64 n1[1] = { (u64)nn }, n2[1] = { (u64)no };
+	  r = S(381, "Sandbox", 0x16, n1, 0, 0, 0); check("Sandbox 0x16: no-network is built in", r == 0, r);
+	  r = S(381, "Sandbox", 0x16, n2, 0, 0, 0); check("  bsd is not (ENOENT)", r == -2, r);
+	  i64 me = S(SYS_getpid, 0, 0, 0, 0, 0, 0); q[0] = (u64)&res; q[1] = (u64)me; res = 9;
+	  r = S(381, "Sandbox", 2, q, 0, 0, 0); check("Sandbox 2: not sandboxed", r == 0 && res == 0, (i64)res);
+	  r = S(381, "Sandbox", 0, ap, 0, 0, 0); check("Sandbox 0: apply a profile", r == 0, r);
+	  r = S(381, "Sandbox", 0, ap, 0, 0, 0); check("  the same again", r == 0, r);
+	  ap[1] = 3; r = S(381, "Sandbox", 0, ap, 0, 0, 0); check("  another one (EPERM)", r == -1, r);
+	  r = S(381, "Sandbox", 2, q, 0, 0, 0); check("  now sandboxed", r == 0 && res == 1, (i64)res); }
+
 	/* getattrlist ATTR_VOL_MOUNTPOINT of /dev (statfs_ext of libsystem_kernel is this call): devfs is its own volume */
 	{ struct { unsigned short count, pad; unsigned common, vol, dir, file, fork; } al = { 5, 0, 0, 0x80000000u | 0x00001000u, 0, 0, 0 };
 	  static struct { unsigned len; int off; unsigned alen; char s[1100]; } vb;

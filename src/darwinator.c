@@ -247,6 +247,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			iosurface_dev_fini();
 			darwin_voltime_fini();
 			darwin_mach_fini();
+			darwin_macpol_unload();
 			darwin_dyld_syscalls_fini();
 		}
 		break;

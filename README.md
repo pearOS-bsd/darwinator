@@ -124,6 +124,11 @@ Differences from XNU: the message is sent without a reply port (XNU makes a sync
 
 ## dyld policy (AMFI) and csops
 
+**Quarantine and Sandbox policies** (`src/macpolicy.c`, answers measured on macOS 26.7.2).  `__mac_syscall("Quarantine", ...)`: the attribute `com.apple.quarantine` of a path, descriptor or mount point; the
+quarantine of a process, inherited by fork and exec; what such a process creates is marked (`open` with `O_CREAT`, `mkdir`, `symlink`, `mkfifo`), and the sandbox kind (flag 2) cannot weaken a mark or
+`setxattr` it.  Unlike macOS a file that the caller neither owns nor can read is refused.  `__mac_syscall("Sandbox", ...)`: a process that applied a profile is remembered (the same one again is
+accepted, another is `EPERM`, `sandbox_check()` without an operation says 1).  **No profile is evaluated: every operation is allowed** (docs/development/SEATBELT-PLAN.md).
+
 **dyld's question to AMFI.**  dyld 1387 asks the kernel what a process may do: `__mac_syscall("AMFI", 90, {u64 input, u64 *output})` (`amfi_check_dyld_policy_self`; input bit 1 = dyld thinks the
 process is restricted, bit 2 = FairPlay).  The answer is a bit set (disassembly of dyld 1387.2, `ProcessConfig::Security::getAMFI` and the constructor):
 `0x1` @-paths, `0x2` `DYLD_*_PATH`, `0x4` custom shared cache, `0x8` fallback paths, `0x10` `DYLD_PRINT_*`, `0x20` a failed `DYLD_INSERT_LIBRARIES` library is no error, `0x40` interposing,

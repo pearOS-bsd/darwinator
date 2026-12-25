@@ -80,8 +80,8 @@ darwin_oflags(int d)
 
 /* Darwin's O_SYMLINK opens a symbolic link itself (Foundation looks at each item of a path this way, with O_EVTONLY); any other file opens as without the flag.
  * FreeBSD has such a descriptor as O_PATH | O_NOFOLLOW, which reads no data: it is used only when the last component is a link. */
-int
-darwin_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mode)
+static int
+qtn_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mode)
 {
 	int flags = darwin_oflags(dflags), error;
 
@@ -90,6 +90,18 @@ darwin_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mod
 	error = kern_openat(td, dirfd, path, UIO_USERSPACE, flags | O_NOFOLLOW, mode);
 	if (error == EMLINK)
 		error = kern_openat(td, dirfd, path, UIO_USERSPACE, O_PATH | O_NOFOLLOW | (flags & O_CLOEXEC), 0);
+	return (error);
+}
+
+/* openat with Darwin's flags; what a quarantined process creates is marked */
+int
+darwin_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mode)
+{
+	bool fresh = (dflags & 0x200 /* Darwin O_CREAT */) != 0 && darwin_qtn_new(td, dirfd, path);
+	int error = qtn_kopen(td, dirfd, path, dflags, mode);
+
+	if (error == 0 && fresh)
+		darwin_qtn_created(td, AT_FDCWD, NULL, (int)td->td_retval[0]);
 	return (error);
 }
 
@@ -292,7 +304,7 @@ struct sysent darwin_sysent[DARWIN_NSYSCALLS] = {
 	ENTRY(95,  1, sys_fsync,	AUE_FSYNC),
 	ENTRY(120, 3, sys_readv,	AUE_READV),
 	ENTRY(121, 3, sys_writev,	AUE_WRITEV),
-	ENTRY(136, 2, sys_mkdir,	AUE_MKDIR),
+	ENTRY(136, 2, darwin_qtn_mkdir,	AUE_MKDIR),
 	ENTRY(137, 1, sys_rmdir,	AUE_RMDIR),
 	ENTRY(153, 4, sys_pread,	AUE_PREAD),
 	ENTRY(154, 4, sys_pwrite,	AUE_PWRITE),

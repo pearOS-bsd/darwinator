@@ -178,7 +178,7 @@ static int darwin_fstat64_extended(struct thread *td, struct darwin_args *uap) {
 static int
 darwin_open_extended(struct thread *td, struct darwin_args *uap)
 {
-	int error = kern_openat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, darwin_oflags((int)uap->a[1]), (int)uap->a[4]);
+	int error = darwin_kopen(td, AT_FDCWD, (const char *)uap->a[0], (int)uap->a[1], (int)uap->a[4]);
 
 	/* the list is for a file that the call creates; the open stands even when it cannot be kept */
 	if (error == 0 && (uap->a[1] & 0x200 /* Darwin O_CREAT */) != 0 && uap->a[5] > 1)
@@ -215,7 +215,11 @@ darwin_fchmod_extended(struct thread *td, struct darwin_args *uap)
 static int
 darwin_mkfifo_extended(struct thread *td, struct darwin_args *uap)
 {
+	bool fresh = darwin_qtn_new(td, AT_FDCWD, (const char *)uap->a[0]);
 	int error = kern_mkfifoat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, (int)uap->a[3]);
+
+	if (error == 0 && fresh)
+		darwin_qtn_created(td, AT_FDCWD, (const char *)uap->a[0], -1);
 
 	return (error != 0 ? error : darwin_acl_set(td, (const char *)uap->a[0], -1, false, (const void *)uap->a[4]));
 }
@@ -223,8 +227,11 @@ darwin_mkfifo_extended(struct thread *td, struct darwin_args *uap)
 static int
 darwin_mkdir_extended(struct thread *td, struct darwin_args *uap)
 {
+	bool fresh = darwin_qtn_new(td, AT_FDCWD, (const char *)uap->a[0]);
 	int error = kern_mkdirat(td, AT_FDCWD, (const char *)uap->a[0], UIO_USERSPACE, (int)uap->a[3]);
 
+	if (error == 0 && fresh)
+		darwin_qtn_created(td, AT_FDCWD, (const char *)uap->a[0], -1);
 	return (error != 0 ? error : darwin_acl_set(td, (const char *)uap->a[0], -1, false, (const void *)uap->a[4]));
 }
 
@@ -571,7 +578,8 @@ SYSCTL_DECL(_kern_darwinator);
 static int darwin_amfi_dyld_flags = DARWIN_AMFI_DYLD_FLAGS;
 SYSCTL_INT(_kern_darwinator, OID_AUTO, amfi_dyld_flags, CTLFLAG_RWTUN, &darwin_amfi_dyld_flags, 0, "bits answered to amfi_check_dyld_policy_self for a process that is not restricted (default 0x3df: what AMFI answers on the Mac, 0x200 lets DYLD_LIBRARY_PATH replace libxpc)");
 
-/* __mac_syscall(policy, call, arg) (381): the calls to a policy of the MAC framework; "Sandbox" is asked by libsandbox (sandbox_init and the checks), no policy is loaded here, so all of them succeed.  Logged at kern.darwinator.debug >= 1. */
+/* __mac_syscall(policy, call, arg) (381): the calls to a policy of the MAC framework.  "Quarantine" and the state of "Sandbox" are in macpolicy.c; no profile is evaluated, so
+ * what macpolicy.c does not answer is answered below or succeeds.  Logged at kern.darwinator.debug >= 1. */
 static int
 darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 {
@@ -581,6 +589,18 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 		memset(pol, 0, sizeof(pol));
 		(void)copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL);
 		printf("darwinator: %s[%d]: __mac_syscall(\"%s\", %ld, %#lx)\n", td->td_proc->p_comm, td->td_proc->p_pid, pol, (long)uap->a[1], (u_long)uap->a[2]);
+	}
+	memset(pol, 0, sizeof(pol));
+	if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0) {
+		if (strcmp(pol, "Quarantine") == 0)
+			return (darwin_quarantine_syscall(td, (int)uap->a[1], uap->a[2]));
+		if (strcmp(pol, "Sandbox") == 0) {
+			bool handled;
+			int error = darwin_sandbox_syscall(td, (int)uap->a[1], uap->a[2], &handled);
+
+			if (handled)
+				return (error);
+		}
 	}
 	if ((long)uap->a[1] == 90) {
 		/* AMFI: amfi_check_dyld_policy_self(input flags, &output flags), asked by dyld: {u64 input, u64 *output}; with no bit set dyld takes the process for a restricted one and ignores DYLD_INSERT_LIBRARIES and the other

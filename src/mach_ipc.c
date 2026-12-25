@@ -5038,6 +5038,7 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 	int i;
 
 	darwin_iopolicy_fork(p1, p2);
+	darwin_macpol_fork(p1, p2);
 	sx_xlock(&km_sx);
 	t1 = kt_get(p1, false);
 	/* a parent that is not a Mach-O program (sh, chroot, daemon: what a launchd job is started through) keeps its task: the special ports go on to its children as to those of a
@@ -5072,6 +5073,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 
 	darwin_nspace_exit(p);		/* the resolver: what waits for it gets ETIMEDOUT */
 	darwin_iopolicy_exit(p);
+	darwin_macpol_exit(p);
 	iosurface_proc_exit(p);		/* its uses of IOSurfaces go (the memory of a surface that nobody uses any more is freed) */
 	if (darwin_debug >= 1 && p->p_sysent == &darwin_sysvec && p->p_xsig == 0)
 		printf("darwinator: %s[%d] exited with status %d\n", p->p_comm, p->p_pid, (int)p->p_xexit);

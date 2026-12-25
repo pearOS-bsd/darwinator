@@ -135,7 +135,13 @@ darwin_symlinkat(struct thread *td, struct darwin_args *uap)
 static int
 darwin_mkdirat(struct thread *td, struct darwin_args *uap)
 {
-	return (kern_mkdirat(td, dfd(uap->a[0]), (const char *)uap->a[1], UIO_USERSPACE, (int)uap->a[2]));
+	int fd = dfd(uap->a[0]), error;
+	const char *path = (const char *)uap->a[1];
+	bool fresh = darwin_qtn_new(td, fd, path);
+
+	if ((error = kern_mkdirat(td, fd, path, UIO_USERSPACE, (int)uap->a[2])) == 0 && fresh)
+		darwin_qtn_created(td, fd, path, -1);
+	return (error);
 }
 
 static int
@@ -206,6 +212,8 @@ darwin_setxattr(struct thread *td, struct darwin_args *uap)
 		return (EINVAL);
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
+	if (darwin_qtn_no_setxattr(td, name))
+		return (EPERM);
 	error = kern_extattr_set_path(td, (const char *)uap->a[0], xattr_ns(name), name, (void *)uap->a[2],
 	    (size_t)uap->a[3], (uap->a[5] & XATTR_NOFOLLOW) ? NOFOLLOW : FOLLOW, UIO_USERSPACE);
 	if (error == 0)
@@ -223,6 +231,8 @@ darwin_fsetxattr(struct thread *td, struct darwin_args *uap)
 		return (EINVAL);
 	if ((error = xattr_name((const void *)uap->a[1], name)) != 0)
 		return (error);
+	if (darwin_qtn_no_setxattr(td, name))
+		return (EPERM);
 	error = kern_extattr_set_fd(td, (int)uap->a[0], xattr_ns(name), name, (void *)uap->a[2], (size_t)uap->a[3]);
 	if (error == 0)
 		td->td_retval[0] = 0;
