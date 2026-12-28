@@ -29,6 +29,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
+#include <sys/power.h>
 #include <sys/vnode.h>
 #include <sys/mman.h>
 #include <sys/mutex.h>
@@ -3238,6 +3239,8 @@ struct ioobj {
 	struct iotree		*match;			/* IO_NOTE */
 	uint32_t		ntype;			/* the type in the message: 100 publish, 101 matched, 102 terminated; 0 for an interest in general */
 	bool			armed, general;
+	bool			power, pm_wait;		/* IO_INTEREST: IOAppPowerStateInterest / IOPriorityPowerStateInterest; an answer is waited for */
+	uint64_t		pm_id;			/* the notification id that IOAllowPowerChange gives back */
 	struct kport		*wake, *self;
 	uint64_t		ref[8];
 	LIST_ENTRY(ioobj)	link;			/* IO_NOTE and IO_INTEREST: who is told */
@@ -3563,6 +3566,126 @@ io_net_sync(void)
 	}
 	memcpy(io_netif, now, sizeof(now[0]) * n);
 	io_nnetif = n;
+}
+
+/*
+ * Sleep and wake (IOPMrootDomain of xnu; IORegisterForSystemPower of IOKitUser).  Before a suspend every program with a power interest on the root domain gets
+ * kIOMessageSystemWillSleep and the suspend waits, at most 30 s, until each has answered with IOAllowPowerChange; after the resume kIOMessageSystemWillPowerOn and
+ * kIOMessageSystemHasPoweredOn.  A suspend here is always a forced one (menu, lid, pmset sleepnow), for which a Mac sends no kIOMessageCanSystemSleep.
+ */
+#define	IO_PM_ROOT	IO_K(20)
+static uint64_t io_pm_seq;
+static int io_pm_waiter;			/* the channel of the suspend that waits */
+static eventhandler_tag io_suspend_tag, io_resume_tag;
+
+/* sends a message to the power clients; with ack, each gets its own notification id and is waited for.  Returns how many are waited for. */
+static int
+io_pm_tell(uint32_t msg, bool ack)
+{
+	struct ior_node *root = ior_by_key(IO_PM_ROOT);
+	struct ioobj *o;
+	uint8_t c[12];
+	uint64_t arg;
+	int n = 0;
+
+	if (root == NULL)
+		return (0);
+	LIST_FOREACH(o, &io_watchers, link) {
+		struct kport *prov;
+
+		if (o->type != IO_INTEREST || !o->power || o->node != root->id || o->wake == NULL || o->wake->dead)
+			continue;
+		arg = ++io_pm_seq;
+		o->pm_id = arg;
+		o->pm_wait = ack;
+		n += ack;
+		memcpy(c, &msg, 4); memcpy(c + 4, &arg, 8);
+		prov = io_new_obj(IO_ENTRY, root->id);
+		io_ping(o, prov, 160 /* kIOServiceMessageNotificationType */, c, sizeof(c));
+		kp_unref(prov);
+	}
+	return (n);
+}
+
+static int
+io_pm_pending(void)
+{
+	struct ioobj *o;
+	int n = 0;
+
+	LIST_FOREACH(o, &io_watchers, link)
+		if (o->type == IO_INTEREST && o->pm_wait && o->wake != NULL && !o->wake->dead)
+			n++;
+	return (n);
+}
+
+/* kPMAllowPowerChange and kPMCancelPowerChange: a forced sleep cannot be cancelled, both are an answer */
+static void
+io_pm_ack(uint64_t id)
+{
+	struct ioobj *o;
+
+	LIST_FOREACH(o, &io_watchers, link)
+		if (o->type == IO_INTEREST && o->pm_wait && o->pm_id == id) {
+			o->pm_wait = false;
+			wakeup(&io_pm_waiter);
+		}
+}
+
+static void
+io_pm_suspend_early(void *arg __unused)
+{
+	struct ioobj *o;
+	int i, n;
+
+	sx_xlock(&km_sx);
+	n = io_pm_tell(0xe0000280u /* kIOMessageSystemWillSleep */, true);
+	for (i = 0; i < 30 && io_pm_pending() != 0; i++)	/* by the second: a program that died does not wake anybody */
+		(void)sx_sleep(&io_pm_waiter, &km_sx, 0, "iopmack", hz);
+	if (n != 0 && (i = io_pm_pending()) != 0)
+		printf("darwinator: IOKit: %d of %d programs did not answer the sleep message\n", i, n);
+	LIST_FOREACH(o, &io_watchers, link)
+		o->pm_wait = false;
+	sx_xunlock(&km_sx);
+}
+
+static void
+io_pm_resume(void *arg __unused)
+{
+	sx_xlock(&km_sx);
+	(void)io_pm_tell(0xe0000320u /* kIOMessageSystemWillPowerOn */, false);
+	(void)io_pm_tell(0xe0000300u /* kIOMessageSystemHasPoweredOn */, false);
+	sx_xunlock(&km_sx);
+}
+
+/* RootDomainUserClient: 2 kPMSleepSystem (IOPMSleepSystem), 3 kPMAllowPowerChange, 4 kPMCancelPowerChange (IOPMLibDefs.h) */
+static void
+io_pm_method(struct thread *td, struct kmsg *m, int id)
+{
+	uint32_t sel = m->size >= 36 ? rd32(m->data, 32) : 0xffffffffu;
+	uint8_t z[24];
+	uint64_t a = 0;
+
+	memset(z, 0, sizeof(z));
+	if ((sel == 3 || sel == 4) && m->size >= 48 && rd32(m->data, 36) >= 1) {
+		a = rd64(m->data, 40);
+		io_pm_ack(a);
+		mig_reply_data(m, id, 0, z, 16);
+		return;
+	}
+	if (sel == 2) {
+		/* root or a person's account, as the console user of a Mac may; the value is the IOReturn of the sleep */
+		if (jailed(td->td_ucred) || (td->td_ucred->cr_uid != 0 && td->td_ucred->cr_uid < 500)) {
+			wr32(z, 4, 1); a = 0xe00002c1u /* kIOReturnNotPrivileged */;
+		} else {
+			wr32(z, 4, 1);
+			power_pm_suspend(POWER_SLEEP_STATE_SUSPEND);
+		}
+		memcpy(z + 8, &a, 8);
+		mig_reply_data(m, id, 0, z, sizeof(z));
+		return;
+	}
+	mig_reply(NULL, m, id, (int)0xe00002c7 /* kIOReturnUnsupported */, NULL, NULL, 0, NULL, 0);
 }
 
 /* the registry is made at the first use (the root file system is there) */
@@ -4294,6 +4417,7 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		w = np->io;
 		LIST_INSERT_HEAD(&io_watchers, w, link);
 		w->general = strcmp(str, "IOGeneralInterest") == 0;
+		w->power = strcmp(str, "IOAppPowerStateInterest") == 0 || strcmp(str, "IOPriorityPowerStateInterest") == 0;
 		io_req_ref(m, at, w->ref);
 		w->wake = m->carry[0].port; w->wake->refs++;
 		io_reply_port(t, m, id, np);
@@ -4423,6 +4547,10 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		}
 		if (strcmp(node->cls, "AppleKeyStore") == 0) {
 			aks_glue(curthread, m, id);
+			return;
+		}
+		if (strcmp(node->cls, "IOPMrootDomain") == 0) {
+			io_pm_method(curthread, m, id);
 			return;
 		}
 		memset(z, 0, sizeof(z));
@@ -5259,6 +5387,8 @@ darwin_mach_init(void)
 		printf("darwinator: EVFILT_MACHPORT is not available\n");
 	fork_tag = EVENTHANDLER_REGISTER(process_fork, darwin_mach_fork, NULL, EVENTHANDLER_PRI_ANY);
 	exit_tag = EVENTHANDLER_REGISTER(process_exit, darwin_mach_exit, NULL, EVENTHANDLER_PRI_ANY);
+	io_suspend_tag = EVENTHANDLER_REGISTER(power_suspend_early, io_pm_suspend_early, NULL, EVENTHANDLER_PRI_ANY);
+	io_resume_tag = EVENTHANDLER_REGISTER(power_resume, io_pm_resume, NULL, EVENTHANDLER_PRI_ANY);
 }
 
 void
@@ -5269,6 +5399,8 @@ darwin_mach_fini(void)
 	(void)kqueue_del_filteropts(EVFILT_MACHPORT_SLOT);
 	EVENTHANDLER_DEREGISTER(process_fork, fork_tag);
 	EVENTHANDLER_DEREGISTER(process_exit, exit_tag);
+	EVENTHANDLER_DEREGISTER(power_suspend_early, io_suspend_tag);
+	EVENTHANDLER_DEREGISTER(power_resume, io_resume_tag);
 	sx_xlock(&km_sx);
 	for (i = 0; i < HOST_SPECIAL_MAX; i++) {	/* the host special ports still hold their references */
 		kp_unref(host_ports[i]);

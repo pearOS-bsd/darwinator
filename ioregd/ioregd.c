@@ -7,6 +7,7 @@
  */
 #include <sys/param.h>
 #include <sys/ioctl.h>
+#include <sys/pciio.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -489,6 +490,70 @@ scan_usb(libusb_context *ctx)
 		libusb_free_device_list(list, 1);
 }
 
+/* ---- PCI: /dev/pci ---- */
+
+/* IOPCIDevice nodes with the properties programs read (vendor-id, device-id, class-code ... as 4 bytes, little endian), all below the one host bridge (a Mac nests
+ * what is behind a PCI bridge below the bridge) */
+static void
+scan_pci(void)
+{
+	static struct pci_conf conf[256];
+	struct pci_conf_io pc;
+	struct iob b;
+	struct dict d;
+	struct rec *r;
+	uint64_t bridge = key_of("pci", "host");
+	int fd;
+
+	if ((fd = open("/dev/pci", O_RDONLY | O_CLOEXEC)) < 0)
+		return;
+	memset(&pc, 0, sizeof(pc));
+	pc.match_buf_len = sizeof(conf);
+	pc.matches = conf;
+	if (ioctl(fd, PCIOCGETCONF, &pc) != 0 || pc.status == PCI_GETCONF_ERROR) {
+		close(fd);
+		return;
+	}
+	close(fd);
+	if (pc.num_matches == 0)
+		return;
+	r = node(bridge, IOR_KEY_PLATFORM, 0, "AppleACPIPCI", "IOPCIBridge", NULL, &b);
+	d_open(&d, &b);
+	d_str(&d, "IOClass", "AppleACPIPCI");
+	d_close(&d, true);
+	end(r, &b);
+	for (u_int i = 0; i < pc.num_matches; i++) {
+		const struct pci_conf *c = &conf[i];
+		uint32_t w[6] = { c->pc_vendor, c->pc_device, (uint32_t)c->pc_class << 16 | c->pc_subclass << 8 | c->pc_progif, c->pc_revid, c->pc_subvendor, c->pc_subdevice };
+		static const char *const key[6] = { "vendor-id", "device-id", "class-code", "revision-id", "subsystem-vendor-id", "subsystem-id" };
+		char ioname[32], loc[16], debug[24], id[32], cls[24], compat[64];
+		const char *name;
+		size_t n1, n2;
+
+		snprintf(ioname, sizeof(ioname), "pci%x,%x", c->pc_vendor, c->pc_device);
+		name = c->pc_class == 3 ? "display" : c->pc_class == 6 && c->pc_subclass == 4 ? "pci-bridge" : ioname;
+		if (c->pc_sel.pc_func == 0)
+			snprintf(loc, sizeof(loc), "%X", c->pc_sel.pc_dev);
+		else
+			snprintf(loc, sizeof(loc), "%X,%X", c->pc_sel.pc_dev, c->pc_sel.pc_func);
+		snprintf(debug, sizeof(debug), "%d:%d:%d", c->pc_sel.pc_bus, c->pc_sel.pc_dev, c->pc_sel.pc_func);
+		snprintf(id, sizeof(id), "%d:%s", c->pc_sel.pc_domain, debug);
+		r = node(key_of("pcidev", id), bridge, 0, name, "IOPCIDevice", loc, &b);
+		d_open(&d, &b);
+		for (int k = 0; k < 6; k++)
+			d_data(&d, key[k], &w[k], 4);
+		d_str(&d, "IOName", name);
+		d_data(&d, "name", name, strlen(name) + 1);
+		snprintf(cls, sizeof(cls), "pciclass,%06x", w[2]);
+		n1 = strlen(ioname) + 1; n2 = strlen(cls) + 1;
+		memcpy(compat, ioname, n1); memcpy(compat + n1, cls, n2);
+		d_data(&d, "compatible", compat, n1 + n2);
+		d_str(&d, "pcidebug", debug);
+		d_close(&d, true);
+		end(r, &b);
+	}
+}
+
 /* ---- battery and AC: ACPI ---- */
 
 static void
@@ -690,6 +755,7 @@ scan(libusb_context *usb)
 {
 	ncur = 0;
 	scan_disks();
+	scan_pci();
 	if (usb != NULL)
 		scan_usb(usb);
 	scan_power();

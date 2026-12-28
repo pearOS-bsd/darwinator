@@ -34,6 +34,7 @@ jobs:
             sudo ./ioregd/obj*/ioregd -1v > /tmp/ioregd.log 2>&1 || sudo ./ioregd/ioregd -1v > /tmp/ioregd.log 2>&1
             cat /tmp/ioregd.log
             grep -q '<IOMedia>' /tmp/ioregd.log
+            grep -q '<IOPCIDevice>' /tmp/ioregd.log
             ! grep -q publishing /tmp/ioregd.log
       - name: Keep the module for the preload test
         uses: actions/upload-artifact@v4
@@ -47,6 +48,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Build the sleep and wake test (run by hand in a VM that can suspend)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld >/dev/null
+          LD64=$(ls /usr/lib/llvm-*/bin/ld64.lld | tail -1) sh tests/mac/build-sleepwake.sh /tmp/sleepwake
       - uses: actions/download-artifact@v4
         with:
           name: darwinator-x86-64

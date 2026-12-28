@@ -97,6 +97,7 @@ int	darwin_errno(int);				/* FreeBSD errno -> Darwin errno */
 int	darwin_exc_raise(struct thread *, ksiginfo_t *);
 void	darwin_sigframe_init(struct sysentvec *);	/* per architecture: the signal frame in Darwin's layout (amd64) */
 void	darwin_machdep_syscalls_init(void);		/* per architecture */
+void	darwin_commpage_fini(void);
 void	darwin_commpage_init(void);			/* per architecture: the "comm page" that Darwin maps in every process (amd64) */
 int	darwin_commpage_map(struct vmspace *);	/* maps it into a new process */
 int	darwin_cpu_optional(const char *);	/* hw.optional.<name> on x86: 0, 1, or -1 for no such name */

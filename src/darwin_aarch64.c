@@ -59,6 +59,7 @@ darwin_machdep_syscalls_init(void)
 }
 
 void darwin_commpage_init(void) { }
+void darwin_commpage_fini(void) { }
 int darwin_commpage_map(struct vmspace *vms __unused) { return (0); }
 void darwin_stack_init(struct sysentvec *sv __unused) { }
 void darwin_cpu_number_init(void) { }

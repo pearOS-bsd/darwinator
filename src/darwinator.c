@@ -234,6 +234,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			nxnu_agent_fini();
 			necp_policy_fini();
 			darwin_cpu_number_fini();
+			darwin_commpage_fini();
 			iosurface_dev_fini();
 			darwin_voltime_fini();
 			darwin_mach_fini();

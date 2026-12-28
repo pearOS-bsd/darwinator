@@ -9,3 +9,6 @@ These need a Mac SDK framework (IOSurface ...), so they are built on the Mac and
 
 ## /dev/fsevents (`fsevents-dump.c`)
 `clang -o fsevents-dump fsevents-dump.c`, run as root: `./fsevents-dump /private/tmp/fskd` (flags in the file's header).  It opens `/dev/fsevents`, clones it, makes a fixed list of file operations in the directory and prints the records the kernel sends.  The Mac's output is `tests/data/fsevents-mac*.txt` (macOS 26.7.2); pearOS prints the same bytes (`tests/run.sh` runs the freestanding build `tests/c/fsevents.c` and diffs).  The same Mac binary runs under darwinator with Apple's libSystem and gives the same output.
+
+## Sleep and wake (`sleepwake.c`)
+`sh build-sleepwake.sh sleepwake` (clang + ld64.lld, no Mac).  `sleepwake -s 30` asks for sleep with `IOPMSleepSystem` and prints the messages of `IORegisterForSystemPower`; wake the VM with QEMU's `system_wakeup`.  Expected: `SystemWillSleep`, `allow: 0`, `SystemWillPowerOn`, `SystemHasPoweredOn`.  `-d` never answers: the sleep starts 30 s late.  A Mac sends the same messages for a forced sleep.  QEMU needs `-global ICH9-LPC.disable_s3=0`.

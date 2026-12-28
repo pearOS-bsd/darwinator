@@ -8,6 +8,8 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
+#include <sys/lock.h>
+#include <sys/rwlock.h>
 #include <sys/sysent.h>
 #include <sys/syscall.h>
 #include <machine/frame.h>
@@ -23,6 +25,11 @@
 #include <sys/smp.h>
 #include <sys/exec.h>
 #include <vm/vm_extern.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pager.h>
+#include <sys/eventhandler.h>
 
 extern uint64_t tsc_freq;
 
@@ -329,7 +336,6 @@ darwin_sigframe_init(struct sysentvec *sv)
  * mach_absolute_time is ((tsc - nt_tsc_base) << nt_shift) * nt_scale >> 32 + nt_ns_base (in nanoseconds: the timebase of an Intel Mac is 1/1).
  */
 #define	DARWIN_COMMPAGE_ADDR	0x7fffffe00000UL
-static uint8_t darwin_commpage[PAGE_SIZE];
 
 /*
  * hw.optional.<name>: what XNU answers from CPUID.  Apple's code asks it which vector unit it may use (CAVectorUnit_Examine in libAudioToolboxUtility asks for avx512f, avx2_0,
@@ -373,6 +379,47 @@ darwin_cpu_optional(const char *name)
 	return (-1);
 }
 
+static vm_object_t commpage_obj;
+static vm_offset_t commpage_kva;
+static eventhandler_tag commpage_suspend_tag, commpage_resume_tag;
+
+/*
+ * The time base: mach_absolute_time starts at the uptime of the kernel (the deadlines that a program gives, timers and mach_wait_until, are compared with the uptime in
+ * the kernel).  A suspend resets the TSC, so it is written again after a resume; as on XNU the generation is 0 while the time is being changed and readers wait.
+ * The uptime does not advance in a sleep, and neither does mach_absolute_time.
+ */
+static void
+darwin_commpage_time(void)
+{
+	static uint32_t gen;
+	uint8_t *cp = (uint8_t *)commpage_kva;
+	uint64_t base, nsbase;
+	struct timespec upts;
+
+	atomic_store_rel_32((uint32_t *)(cp + 0x68), 0);
+	base = rdtsc();
+	nanouptime(&upts);
+	nsbase = (uint64_t)upts.tv_sec * 1000000000ULL + (uint64_t)upts.tv_nsec;
+	memcpy(cp + 0x50, &base, 8);
+	memcpy(cp + 0x60, &nsbase, 8);
+	if (++gen == 0)
+		gen = 1;
+	atomic_store_rel_32((uint32_t *)(cp + 0x68), gen);
+}
+
+static void
+darwin_commpage_suspend(void *arg __unused)
+{
+	/* every program is stopped now: the ones that run first after the resume find 0 and wait */
+	atomic_store_rel_32((uint32_t *)((uint8_t *)commpage_kva + 0x68), 0);
+}
+
+static void
+darwin_commpage_time_resume(void *arg __unused)
+{
+	darwin_commpage_time();
+}
+
 void
 darwin_commpage_init(void)
 {
@@ -387,42 +434,60 @@ darwin_commpage_init(void)
 		{ 0x48, { 0x01, 0, 0, 0, 0x01, 0x0c, 0x0c, 0 } },
 	};
 	int hi;
-	uint64_t base = rdtsc();
 	uint32_t scale = (uint32_t)(((uint64_t)1000000000 << 32) / (tsc_freq != 0 ? tsc_freq : 2000000000ULL));
-	uint32_t gen = 1, shift = 0;
-	uint64_t nsbase;
+	uint32_t shift = 0;
 	uint8_t n = (uint8_t)mp_ncpus;
-	struct timespec upts;
+	uint8_t *cp;
+	vm_page_t page;
 
-	nanouptime(&upts);			/* mach_absolute_time starts at the uptime of the kernel (it started at the load of the module): the deadlines that a program gives (timers, mach_wait_until) are compared with the uptime in the kernel */
-	nsbase = (uint64_t)upts.tv_sec * 1000000000ULL + (uint64_t)upts.tv_nsec;
+	/* one page that every process maps: a change (after a resume) is seen by all */
+	commpage_obj = vm_pager_allocate(OBJT_PHYS, 0, PAGE_SIZE, VM_PROT_DEFAULT, 0, NULL);
+	VM_OBJECT_WLOCK(commpage_obj);
+	page = vm_page_grab(commpage_obj, 0, VM_ALLOC_ZERO);
+	vm_page_valid(page);
+	vm_page_xunbusy(page);
+	VM_OBJECT_WUNLOCK(commpage_obj);
+	commpage_kva = kva_alloc(PAGE_SIZE);
+	pmap_qenter(commpage_kva, &page, 1);
+	cp = (uint8_t *)commpage_kva;
 
-	memset(darwin_commpage, 0, sizeof(darwin_commpage));
-	memcpy(darwin_commpage, "commpage 64-bit", 16);
+	memcpy(cp, "commpage 64-bit", 16);
 	for (hi = 0; hi < (int)nitems(head); hi++)
-		memcpy(darwin_commpage + head[hi].off, head[hi].v, 8);
-	darwin_commpage[0x22] = n; darwin_commpage[0x34] = n; darwin_commpage[0x35] = n; darwin_commpage[0x36] = n;
-	memcpy(darwin_commpage + 0x50, &base, 8);
-	memcpy(darwin_commpage + 0x58, &scale, 4);
-	memcpy(darwin_commpage + 0x5c, &shift, 4);
-	memcpy(darwin_commpage + 0x60, &nsbase, 8);
-	memcpy(darwin_commpage + 0x68, &gen, 4);
+		memcpy(cp + head[hi].off, head[hi].v, 8);
+	cp[0x22] = n; cp[0x34] = n; cp[0x35] = n; cp[0x36] = n;
+	memcpy(cp + 0x58, &scale, 4);
+	memcpy(cp + 0x5c, &shift, 4);
+	darwin_commpage_time();
+	commpage_suspend_tag = EVENTHANDLER_REGISTER(power_suspend, darwin_commpage_suspend, NULL, EVENTHANDLER_PRI_ANY);
+	commpage_resume_tag = EVENTHANDLER_REGISTER(power_resume, darwin_commpage_time_resume, NULL, EVENTHANDLER_PRI_FIRST);
+}
+
+void
+darwin_commpage_fini(void)
+{
+	if (commpage_obj == NULL)
+		return;
+	EVENTHANDLER_DEREGISTER(power_suspend, commpage_suspend_tag);
+	EVENTHANDLER_DEREGISTER(power_resume, commpage_resume_tag);
+	pmap_qremove(commpage_kva, 1);
+	kva_free(commpage_kva, PAGE_SIZE);
+	vm_object_deallocate(commpage_obj);
+	commpage_obj = NULL;
 }
 
 int
 darwin_commpage_map(struct vmspace *vms)
 {
-	vm_map_t map = &vms->vm_map;
-	int rv, error;
+	int rv;
 
-	rv = vm_map_fixed(map, NULL, 0, DARWIN_COMMPAGE_ADDR, PAGE_SIZE, VM_PROT_RW, VM_PROT_ALL, MAP_CHECK_EXCL);
-	if (rv != KERN_SUCCESS)
+	vm_object_reference(commpage_obj);
+	rv = vm_map_fixed(&vms->vm_map, commpage_obj, 0, DARWIN_COMMPAGE_ADDR, PAGE_SIZE, VM_PROT_READ, VM_PROT_READ,
+	    MAP_CHECK_EXCL | MAP_INHERIT_SHARE | MAP_ACC_NO_CHARGE);
+	if (rv != KERN_SUCCESS) {
+		vm_object_deallocate(commpage_obj);
 		return (vm_mmap_to_errno(rv));
-	error = copyout(darwin_commpage, (void *)DARWIN_COMMPAGE_ADDR, PAGE_SIZE);
-	if (error != 0)
-		return (error);
-	rv = vm_map_protect(map, DARWIN_COMMPAGE_ADDR, DARWIN_COMMPAGE_ADDR + PAGE_SIZE, VM_PROT_READ, 0, VM_MAP_PROTECT_SET_PROT);
-	return (rv == KERN_SUCCESS ? 0 : vm_mmap_to_errno(rv));
+	}
+	return (0);
 }
 
 /* the stack of a Mac program is near 0x7ff7bfeff000 (the shared region of the dyld cache starts at 0x7ff800000000 and the comm page is at 0x7fffffe00000) */
