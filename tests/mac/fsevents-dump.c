@@ -4,8 +4,8 @@
  * shown as labels in order of appearance, the directory as $D, the process id as self/other, the time as ">0"):
  *   Mac:      clang -o fsevents-dump fsevents-dump.c        and, as root:   ./fsevents-dump /private/tmp/fskd
  *   pearOS:   the same binary runs under darwinator (Apple's libSystem), or the freestanding build of tests/c/fsevents.c (CI).
- *   fsevents-dump [-x] [-c] [-r] [-l] [-m] [-b N] [-q DEPTH] DIR
- * -x FSEVENTS_WANT_EXTENDED_INFO, -c FSEVENTS_WANT_COMPACT_EVENTS, -r the raw bytes of each record (hex), -l hard links (sibling
+ *   fsevents-dump [-x] [-c] [-r] [-l] [-k] [-m] [-b N] [-q DEPTH] DIR
+ * -x FSEVENTS_WANT_EXTENDED_INFO, -c FSEVENTS_WANT_COMPACT_EVENTS, -r the raw bytes of each record (hex), -k hard links without the events that the Mac repeats for every name (link in the same and in another directory, unlink of a name and of the last name), -l hard links (sibling
  * events: only the Mac), -m calls that only the Mac has (clonefile, exchangedata), -b N N files in a row without reading (then the
  * queue of depth -q overflows and FSE_EVENTS_DROPPED comes).
  * BSD-2-Clause, pearOS.
@@ -223,16 +223,16 @@ static char *P(const char *n) { static char b[4][1100]; static int i; size_t k =
 
 int main(int argc, char **argv)
 {
-	int8_t list[FSE_MAX_EVENTS]; clone_args ca; int fd, i, ext = 0, comp = 0, depth = 4096, fdc = -1, f, macops = 0, burst = 0, hl = 0;
+	int8_t list[FSE_MAX_EVENTS]; clone_args ca; int fd, i, ext = 0, comp = 0, depth = 4096, fdc = -1, f, macops = 0, burst = 0, hl = 0, hk = 0;
 	struct timeval tv[2] = { { 1000000, 0 }, { 1000000, 0 } };
 	char *d = NULL; size_t k;
 	for (i = 1; i < argc; i++) {
 		if (streq(argv[i], "-r")) rawdump = 1; else if (streq(argv[i], "-x")) ext = 1; else if (streq(argv[i], "-c")) comp = 1;
-		else if (streq(argv[i], "-m")) macops = 1; else if (streq(argv[i], "-l")) hl = 1;
+		else if (streq(argv[i], "-m")) macops = 1; else if (streq(argv[i], "-l")) hl = 1; else if (streq(argv[i], "-k")) hk = 1;
 		else if (streq(argv[i], "-b") && i + 1 < argc) burst = atoi(argv[++i]);
 		else if (streq(argv[i], "-q") && i + 1 < argc) depth = atoi(argv[++i]); else d = argv[i];
 	}
-	if (!d) { out("usage: fsevents-dump [-x] [-c] [-r] [-l] [-m] [-b N] [-q depth] DIR\n"); return 2; }
+	if (!d) { out("usage: fsevents-dump [-x] [-c] [-r] [-l] [-k] [-m] [-b N] [-q depth] DIR\n"); return 2; }
 	for (k = 0; d[k] && k < sizeof(dir) - 1; k++) dir[k] = d[k];
 	dir[k] = 0;
 	self = getpid();
@@ -293,6 +293,15 @@ int main(int argc, char **argv)
 		setxattr(P("h1"), "user.test", "v", 1, 0, 0); drain("setxattr h1 (has two names)");
 		unlink(P("hd/h2")); drain("unlink hd/h2");
 		unlink(P("h1")); rmdir(P("hd")); drain("unlink h1, rmdir hd");
+	}
+	if (hk) {
+		f = open(P("k1"), O_CREAT | O_WRONLY, 0644); close(f); mkdir(P("kd"), 0755); drain("create k1, mkdir kd");
+		link(P("k1"), P("k2")); drain("link k1 k2 (same directory)");
+		link(P("k1"), P("kd/k3")); drain("link k1 kd/k3 (another directory)");
+		unlink(P("k2")); drain("unlink k2 (a name of three)");
+		unlink(P("kd/k3")); drain("unlink kd/k3 (a name of two)");
+		unlink(P("k1")); drain("unlink k1 (the last name of a file that had three)");
+		rmdir(P("kd")); drain("rmdir kd");
 	}
 #ifndef FSE_FREESTANDING
 	if (macops) {
