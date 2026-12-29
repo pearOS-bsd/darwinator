@@ -5,7 +5,7 @@
  *     answers EOPNOTSUPP 102;
  *   - setsockopt(SO_TRAFFIC_CLASS) is accepted;
  *   - the routing socket: an RTM_GET of 127.0.0.1 written in XNU's layout is answered in XNU's layout (RTM_GET, DONE, the interface lo0);
- *   - the kernel event socket: SIOCSKEVFILT, and cloning lo9 gives KEV_DL_IF_ATTACHED, destroying it KEV_DL_IF_DETACHING / DETACHED.
+ *   - the kernel event socket: SIOCSKEVFILT, SO_RCVBUF, and cloning lo9 gives KEV_DL_IF_ATTACHED, destroying it KEV_DL_IF_DETACHING / DETACHED.
  * The exit status is the number of failures.  The same checks run on a Mac (tests/net has the layouts) with only the names of the system calls changed.
  */
 #include "dsys.h"
@@ -174,6 +174,8 @@ void cmain(void)
 		i64 n;
 
 		check("kernel event socket: socket(PF_SYSTEM, SOCK_RAW, SYSPROTO_EVENT) and SIOCSKEVFILT", k >= 0 && dsys(SYS_ioctl, k, 0x800c6502, (i64)req, 0, 0, 0) == 0);
+		/* configd's KernelEventMonitor gives up, and configd then dies, when this fails */
+		check("setsockopt SO_RCVBUF of the kernel event socket", dsys(SYS_setsockopt, k, 0xffff, 0x1002, (i64)&(int){ 256 * 1024 }, 4, 0) == 0);
 		mset(&r, 0, sizeof(r)); mcpy(r.name, "lo9", 4);
 		check("SIOCIFCREATE lo9", dsys(SYS_ioctl, s, 0xc0206978, (i64)&r, 0, 0, 0) == 0);
 		mset(&r, 0, sizeof(r)); mcpy(r.name, "lo9", 4);
