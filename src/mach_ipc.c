@@ -720,6 +720,15 @@ pset_has(const struct kport *p, const struct kport *s)
 	return (false);
 }
 
+/* SIGKILL is on its way (pending is enough: a receive that another sender woke must not take the message with it) or the process is ending.  Read without the lock: kill(2)
+ * has set the bit before it returns. */
+static bool
+killed(struct thread *td)
+{
+	return ((td->td_proc->p_flag & (P_WKILLED | P_SINGLE_EXIT)) != 0 || SIGISMEMBER(td->td_sigqueue.sq_signals, SIGKILL) ||
+	    SIGISMEMBER(td->td_proc->p_sigqueue.sq_signals, SIGKILL));
+}
+
 /* the port goes into the set (the sets that it is in already stay) */
 static bool
 pset_add(struct kport *p, struct kport *s)
@@ -2137,7 +2146,10 @@ recv_msg_sz(struct thread *td, uint64_t uaddr, uint32_t option, uint32_t rsize, 
 					if (src == NULL || sq < best) { src = KENT(t, k)->port; rname = KENT(t, k)->name; best = sq; }
 				}
 		}
-		if (src != NULL && (m = TAILQ_FIRST(&src->q)) != NULL) { srcp = src; break; }
+		/* a killed process takes no more messages (XNU aborts its waits at once): the message stays on the port, which may go back to launchd (receive_gone) for the next instance */
+		if (killed(td))
+			error = EINTR;
+		else if (src != NULL && (m = TAILQ_FIRST(&src->q)) != NULL) { srcp = src; break; }
 		m = NULL;
 		if (error != 0 || rp->dead)
 			break;
