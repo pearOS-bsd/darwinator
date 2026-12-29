@@ -1,0 +1,17 @@
+portreturn 1: request 0
+portreturn 1: send before 0
+portreturn 1: send right stays 1, dead name 0
+portreturn 1: send while down 0
+portreturn 1: notification 0 id 69 complex 1 disposition 16 same name 1
+portreturn 1: receive right back 1
+portreturn 1: queued before 0 id 1001
+portreturn 1: queued while down 0 id 2001
+portreturn 2: request 0
+portreturn 2: send before 0
+portreturn 2: send right stays 1, dead name 0
+portreturn 2: send while down 0
+portreturn 2: notification 0 id 69 complex 1 disposition 16 same name 1
+portreturn 2: receive right back 1
+portreturn 2: queued before 0 id 1002
+portreturn 2: queued while down 0 id 2002
+portreturn: no request, dead name 1
