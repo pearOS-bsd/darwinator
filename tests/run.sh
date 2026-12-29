@@ -190,6 +190,13 @@ if [ $ARCH = x86_64 ] && [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bi
 	else echo "FAIL xnuanswers with dyld: $out"; fail=1; fi
 else echo "skip xnuanswers with dyld (no ld64.lld or no Mac dyld)"; fi
 
+# MACH_NOTIFY_PORT_DESTROYED: the receive right comes back with its queued messages, send rights stay (launchd keeps a job's port); the Mac's lines
+if sh tests/build-c.sh $T/portreturn "" tests/c/portreturn.c; then
+	out="$($T/portreturn 2>&1)"
+	if [ "$out" = "$(cat tests/c/portreturn.expected)" ]; then echo "ok   portreturn (the receive right comes back)"
+	else echo "FAIL portreturn:"; echo "$out" | sed 's/^/     | /'; fail=1; fi
+else echo "FAIL building portreturn"; fail=1; fi
+
 # dropping a send right of MACH_PORT_NULL or MACH_PORT_DEAD succeeds (securityd does); the Mac's answers
 if [ $ARCH = x86_64 ] && [ -x /usr/lib/dyld ] && command -v /usr/local/llvm21/bin/ld64.lld >/dev/null; then
 	if cc --target=x86_64-apple-macosx12.0 -O1 -ffreestanding -fno-builtin -fno-stack-protector -c tests/c/nullport.c -o $T/nullport.o 2>/dev/null &&

@@ -151,6 +151,7 @@ struct kport {
 	struct kport	*xset[NXSET];		/* ... and the others (as in XNU a port can be in several sets: CFRunLoop puts the port of a source of kCFRunLoopCommonModes in the set of every mode: default, event tracking, modal panel, AppKit's and the program's own) */
 	int		count;			/* KP_SEM: the value */
 	struct kport	*dn_port;		/* a dead-name notification is sent here when this port dies (mach_port_request_notification) */
+	struct kport	*pd_port;		/* MACH_NOTIFY_PORT_DESTROYED (69): the receive right goes here, not away, when its holder destroys it (launchd keeps a job's port this way) */
 	struct file	*fp;			/* KP_FILE: a fileport holds the open file */
 	void		*io;			/* KP_IOOBJ: the entry, iterator, connection or notification (struct ioobj) */
 	struct kport	*ns_port;		/* a no-more-senders notification (id 70) is sent here when no task has a send right to this port */
@@ -422,6 +423,7 @@ kp_unref(struct kport *p)
 	if (p == NULL || --p->refs > 0)
 		return;
 	if (p->dn_port != NULL) { struct kport *n = p->dn_port; p->dn_port = NULL; kp_unref(n); }
+	if (p->pd_port != NULL) { struct kport *n = p->pd_port; p->pd_port = NULL; kp_unref(n); }
 	if (p->ns_port != NULL) { struct kport *n = p->ns_port; p->ns_port = NULL; kp_unref(n); }
 	while ((m = TAILQ_FIRST(&p->q)) != NULL) {
 		TAILQ_REMOVE(&p->q, m, link);
@@ -482,6 +484,7 @@ kmsg_free(struct kmsg *m)
 }
 
 static void sonce_destroyed(struct kport *p, int n);
+static void port_die(struct kport *p);
 
 /*
  * A message that was queued on a port and is thrown away unread (the port died): XNU destroys the rights it carries, and a send-once reply right that is destroyed tells its port
@@ -492,6 +495,9 @@ kmsg_discard(struct kmsg *m)
 {
 	if (m->reply.port != NULL && (m->reply.disp == MM_MOVE_SEND_ONCE || m->reply.disp == MM_MAKE_SEND_ONCE))
 		sonce_destroyed(m->reply.port, 1);
+	for (int i = 0; i < m->ncarry; i++)		/* a receive right that nobody will ever hold (a port-destroyed notification to a launchd that ended): the port is dead */
+		if (m->carry[i].disp == MM_MOVE_RECEIVE && m->carry[i].port != NULL && !m->carry[i].port->dead)
+			port_die(m->carry[i].port);
 	kmsg_free(m);
 }
 
@@ -625,6 +631,12 @@ port_die(struct kport *p)
 		p->ns_port = NULL;
 		kp_unref(np);
 	}
+	if (p->pd_port != NULL) {
+		struct kport *np = p->pd_port;
+
+		p->pd_port = NULL;
+		kp_unref(np);
+	}
 	if (p->dn_port != NULL) {
 		struct kport *np = p->dn_port;
 
@@ -640,6 +652,43 @@ port_die(struct kport *p)
 	p->qn = 0;
 	mq_wake(p);
 	wakeup(&p->q);			/* the senders that wait for room in the queue */
+}
+
+/* The holder of the receive right destroys it (or ends).  With a port-destroyed request the right is not destroyed: it moves, with the queued messages, into a
+ * MACH_NOTIFY_PORT_DESTROYED message (XNU: ipc_port_destroy); senders see no change.  The request is used up.  Without one the port dies. */
+static void
+receive_gone(struct kport *p)
+{
+	struct kport *to = p->pd_port;
+	struct kmsg *r;
+	uint8_t *d;
+
+	if (to == NULL || to->dead || p->dead) {
+		port_die(p);
+		return;
+	}
+	p->pd_port = NULL;
+	set_leave(p);
+	if (p->ns_port != NULL) {		/* the new holder asks again */
+		struct kport *np = p->ns_port;
+
+		p->ns_port = NULL;
+		kp_unref(np);
+	}
+	mq_wake(p);
+	r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->data = d = malloc(40, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+	r->size = 40;
+	wr32(d, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+	wr32(d, 4, 40); wr32(d, 20, 69); wr32(d, 24, 1);	/* one port descriptor: name, pad, disposition, type */
+	r->ncarry = 1;
+	r->carry[0].port = p; p->refs++;
+	r->carry[0].disp = MM_MOVE_RECEIVE;
+	r->carry[0].nameoff = 28;
+	MQ_ENQ(&to->q, r);
+	to->qn++; kq_post(to);
+	mq_wake(to);
+	kp_unref(to);
 }
 
 /* ---- the traps of ports ---- */
@@ -890,7 +939,7 @@ darwin_port_destruct(struct thread *td, struct darwin_args *uap)
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[1])) != NULL) {
 		kr = KERN_SUCCESS;
-		if (e->recv) { e->recv = false; port_die(e->port); }
+		if (e->recv) { e->recv = false; receive_gone(e->port); }
 		if (srdelta < 0 && e->send >= -srdelta) e_send(e, srdelta);
 		ent_drop_if_empty(e);
 		ns_check();
@@ -1039,7 +1088,7 @@ darwin_port_mod_refs(struct thread *td, struct darwin_args *uap)	/* (target, nam
 		kr = KERN_INVALID_RIGHT;
 		if (right == MACH_PORT_RIGHT_RECEIVE && e->recv && delta < 0) {
 			e->recv = false;
-			port_die(e->port);
+			receive_gone(e->port);
 			kr = KERN_SUCCESS;
 		} else if (right == MACH_PORT_RIGHT_SEND && delta < 0 && e->send >= -delta) {
 			e_send(e, delta); kr = KERN_SUCCESS;
@@ -2958,7 +3007,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 				mig_reply_data(m, id, nobody ? KERN_SUCCESS : KERN_INVALID_NAME, NULL, 0); return (true);
 			}
 			if (id == 3205 || id == 3232) {
-				if (e->recv) { e->recv = false; port_die(e->port); }
+				if (e->recv) { e->recv = false; receive_gone(e->port); }
 				if (e->sonce > 0) sonce_destroyed(e->port, e->sonce);
 				e_send(e, -e->send); e->sonce = 0;
 			} else if (id == 3206) {
@@ -2967,7 +3016,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 				else if (e->recv) kr = KERN_INVALID_RIGHT;
 			} else if (id == 3208) {
 				kr = KERN_INVALID_RIGHT;
-				if (right == MACH_PORT_RIGHT_RECEIVE && e->recv && delta < 0) { e->recv = false; port_die(e->port); kr = KERN_SUCCESS; }
+				if (right == MACH_PORT_RIGHT_RECEIVE && e->recv && delta < 0) { e->recv = false; receive_gone(e->port); kr = KERN_SUCCESS; }
 				else if (right == MACH_PORT_RIGHT_SEND && e->send > 0 && e->send + delta >= 0) { e_send(e, delta); kr = KERN_SUCCESS; }
 				else if (right == MACH_PORT_RIGHT_SEND_ONCE && e->sonce > 0 && e->sonce + delta >= 0) { e->sonce += delta; kr = KERN_SUCCESS; if (delta < 0) sonce_destroyed(e->port, -delta); }
 			} else {
@@ -4843,7 +4892,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			mig_reply(t, m, id, 0, NULL, NULL, 0, NULL, 0);
 		}
 		break;
-	case 3213:				/* mach_port_request_notification(task, name, variant, sync, notify): only the dead-name variant (72) is acted on; the reply has no previous port */
+	case 3213:				/* mach_port_request_notification(task, name, variant, sync, notify): port-destroyed (69), no-senders (70) and dead-name (72); the reply has no previous port */
 		{
 			struct kent *e = m->size >= 60 ? ent_by_name(t, rd32(m->data, 48)) : NULL;
 			uint32_t variant = m->size >= 60 ? rd32(m->data, 52) : 0;
@@ -4854,6 +4903,9 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				e->port->ns_sync = rd32(m->data, 56);	/* sync: the make-send count from which it may fire */
 				ns_mark(e->port);
 				ns_check();			/* no sender and the count reached: it is sent now; else it waits for the senders to go */
+			}
+			if (variant == 69 && m->ncarry == 1 && m->carry[0].port != NULL && e->recv && e->port->pd_port == NULL) {
+				e->port->pd_port = m->carry[0].port; m->carry[0].port->refs++;
 			}
 			if (variant == 72 && m->ncarry == 1 && m->carry[0].port != NULL) {
 				struct kport *tp = e->port;
@@ -5136,7 +5188,7 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 		for (i = 0; i < KE_CNT(t); i++)
 			if (KENT(t, i)->used) {
 				if (KENT(t, i)->sonce > 0) sonce_destroyed(KENT(t, i)->port, KENT(t, i)->sonce);
-				if (KENT(t, i)->recv) port_die(KENT(t, i)->port);
+				if (KENT(t, i)->recv) { KENT(t, i)->recv = false; receive_gone(KENT(t, i)->port); }
 				e_send(KENT(t, i), -KENT(t, i)->send);
 				kp_unref(KENT(t, i)->port);
 				KENT(t, i)->used = false;
@@ -5353,7 +5405,7 @@ darwin_mach_fini(void)
 	ior_reset();				/* the I/O Kit registry */
 }
 
-/* _kernelrpc_mach_port_request_notification_trap (77): (task, name, variant, sync, notify, notifyPoly, *previous): the same as the MIG routine 3213 (the dead-name and no-senders variants), with the notify port given by name */
+/* _kernelrpc_mach_port_request_notification_trap (77): (task, name, variant, sync, notify, notifyPoly, *previous): the same as the MIG routine 3213 (the port-destroyed, dead-name and no-senders variants), with the notify port given by name */
 static int
 darwin_port_request_notification_trap(struct thread *td, struct darwin_args *uap)
 {
@@ -5375,6 +5427,9 @@ darwin_port_request_notification_trap(struct thread *td, struct darwin_args *uap
 			e->port->ns_sync = (uint32_t)uap->a[3];
 			ns_mark(e->port);
 			ns_check();
+		}
+		if (variant == 69 && e->recv && e->port->pd_port == NULL) {
+			e->port->pd_port = ne->port; ne->port->refs++;
 		}
 		if (variant == 72) {
 			struct kport *tp = e->port;
