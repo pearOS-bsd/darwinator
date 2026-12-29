@@ -168,6 +168,10 @@ darwin_from_dev(dev_t d)
 
 	if (darwin_dev_is_tmpfs(d))
 		return (16777225);
+	/* devfs and the other pseudo file systems: statfs and getattrlist give their fsid as it is, and on a Mac st_dev is that same number (CoreFoundation finds the volume of
+	 * a file by it: for /dev kCFURLVolumeURLKey failed, and the open panel's service died in TNode::GetPermissions on a node without a volume) */
+	if (darwin_dev_is_pseudo(d))
+		return ((int32_t)d);
 
 	if (!root_known) {
 		struct stat sb;

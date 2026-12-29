@@ -40,6 +40,8 @@ void cmain(void)
 	check("statfs of the tmpfs names it", dsys(SYS_statfs64, (i64)vis, (i64)&one, 0, 0, 0, 0) == 0 && same(one.fstype, "tmpfs") && ends(one.on, vis));
 	check("stat: the root of the tmpfs is file id 2 on the device of its fsid", dsys(SYS_stat64, (i64)vis, (i64)&st, 0, 0, 0, 0) == 0 && st.st_ino == 2 && seen >= 0 && st.st_dev == fs[seen].fsid[0] && st.st_dev == one.fsid[0]);
 	check("statfs of the nullfs answers a volume of the container", dsys(SYS_statfs64, (i64)hid, (i64)&one, 0, 0, 0, 0) == 0 && same(one.fstype, "apfs"));
+	/* macOS 26: stat("/dev").st_dev == statfs("/dev").f_fsid.val[0] */
+	check("stat: /dev is on the device of its fsid", dsys(SYS_statfs64, (i64)"/dev", (i64)&one, 0, 0, 0, 0) == 0 && dsys(SYS_stat64, (i64)"/dev", (i64)&st, 0, 0, 0, 0) == 0 && st.st_dev == one.fsid[0]);
 	dsys(SYS_exit, bad, 0, 0, 0, 0, 0);
 }
 
