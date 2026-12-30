@@ -1095,7 +1095,7 @@ darwin_port_mod_refs(struct thread *td, struct darwin_args *uap)	/* (target, nam
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[1])) != NULL) {
 		kr = KERN_INVALID_RIGHT;
-		if (right == MACH_PORT_RIGHT_RECEIVE && e->recv && delta < 0) {
+		if (((right == MACH_PORT_RIGHT_RECEIVE && delta < 0) || (right == MACH_PORT_RIGHT_PORT_SET && delta == -1 && e->port->kind == KP_SET)) && e->recv) {	/* a port set is freed by its own right (CoreSymbolication) */
 			e->recv = false;
 			receive_gone(e->port);
 			kr = KERN_SUCCESS;
@@ -2844,6 +2844,39 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			mig_reply_data(m, id, 0, out, sizeof(out));
 			return (true);
 		}
+	case 4815:					/* mach_vm_region_recurse(task, *address, *size, *depth, *info, *infoCnt): vm_region_submap_info_64 (19 words); there are no submaps here (CoreSymbolication walks a task with it) */
+		{
+			uint32_t buf[6 + 19], *info = buf + 6, cnt;
+			uint64_t addr, rstart = 0, rsize = 0;
+			vm_map_t map;
+			vm_map_entry_t ent;
+			bool found = false;
+
+			if (m->size < 48 || p->p_vmspace == NULL) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+			addr = rd64(d, 32);
+			cnt = MIN(rd32(d, 44), 19);
+			memset(buf, 0, sizeof(buf));
+			map = &p->p_vmspace->vm_map;
+			vm_map_lock_read(map);
+			VM_MAP_ENTRY_FOREACH(ent, map) {
+				if (ent->end <= addr || (ent->eflags & MAP_ENTRY_IS_SUB_MAP) != 0)
+					continue;
+				rstart = ent->start; rsize = ent->end - ent->start;
+				info[0] = ent->protection & 7; info[1] = ent->max_protection & 7; info[2] = ent->inheritance == VM_INHERIT_SHARE ? 0 : 1;
+				memcpy(&info[3], &ent->offset, 8);
+				info[10] = 1;								/* ref_count */
+				((uint8_t *)&info[11])[3] = (ent->eflags & MAP_ENTRY_COW) != 0 ? 1 /* SM_COW */ : ent->inheritance == VM_INHERIT_SHARE ? 4 /* SM_SHARED */ : 2 /* SM_PRIVATE */;
+				found = true;
+				break;
+			}
+			vm_map_unlock_read(map);
+			if (!found) { mig_reply_data(m, id, 1 /* KERN_INVALID_ADDRESS */, NULL, 0); return (true); }
+			memcpy(buf, &rstart, 8); memcpy(buf + 2, &rsize, 8);
+			buf[4] = 0;									/* nesting depth */
+			buf[5] = cnt;
+			mig_reply_data(m, id, 0, buf, (6 + cnt) * 4);
+			return (true);
+		}
 	case 4816:					/* mach_vm_region(task,*address, *size, flavor, *info, *infoCnt, *object_name): VM_REGION_BASIC_INFO_64 (9) */
 		{
 			uint64_t addr, rstart = 0, rsize = 0;
@@ -3028,7 +3061,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 				else if (e->recv) kr = KERN_INVALID_RIGHT;
 			} else if (id == 3208) {
 				kr = KERN_INVALID_RIGHT;
-				if (right == MACH_PORT_RIGHT_RECEIVE && e->recv && delta < 0) { e->recv = false; receive_gone(e->port); kr = KERN_SUCCESS; }
+				if (((right == MACH_PORT_RIGHT_RECEIVE && delta < 0) || (right == MACH_PORT_RIGHT_PORT_SET && delta == -1 && e->port->kind == KP_SET)) && e->recv) { e->recv = false; receive_gone(e->port); kr = KERN_SUCCESS; }
 				else if (right == MACH_PORT_RIGHT_SEND && e->send > 0 && e->send + delta >= 0) { e_send(e, delta); kr = KERN_SUCCESS; }
 				else if (right == MACH_PORT_RIGHT_SEND_ONCE && e->sonce > 0 && e->sonce + delta >= 0) { e->sonce += delta; kr = KERN_SUCCESS; if (delta < 0) sonce_destroyed(e->port, -delta); }
 			} else {
@@ -3080,6 +3113,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 	case 3216:					/* mach_port_set_seqno: accepted */
 	case 3218:					/* mach_port_set_attributes: accepted */
 	case 8000: case 8001:				/* task_restartable_ranges_register (the ranges are not used), task_restartable_ranges_synchronize: libobjc needs them to answer 0 */
+	case 3437:					/* task_resume2(token): the answer of task_resume, the threads were not stopped */
 	case 3407: case 3408:				/* task_suspend, task_resume */
 	case 3406:					/* task_set_info */
 	case 3420: case 3421: case 3423:		/* task_policy_set/get/task_policy */
@@ -3126,6 +3160,8 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			} else if (a == 15) {					/* TASK_AUDIT_TOKEN: audit_token_t, eight 32 bit words: auid euid egid ruid rgid pid asid pidversion */
 				out[0] = darwin_auid_of_asid(DARWIN_ASID_BASE + (int32_t)td->td_ucred->cr_ruid); out[1] = td->td_ucred->cr_uid; out[2] = td->td_ucred->cr_gid; out[3] = td->td_ucred->cr_ruid; out[4] = td->td_ucred->cr_rgid;
 				out[5] = (uint32_t)p->p_pid; out[6] = 100000 + (uint32_t)td->td_ucred->cr_ruid; out[7] = 1; n = 8;	/* asid: the session of getaudit_addr */
+			} else if (a == 28) {					/* TASK_FLAGS_INFO: TF_LP64 | TF_64B_DATA (CoreSymbolication asks before it reads a task) */
+				out[0] = 3; n = 1;
 			} else if (a == 17) {					/* TASK_DYLD_INFO: all_image_info_addr (u64), size (u64), format (int) 1 = the 64 bit layout; a caller may leave the format out (count 4) */
 				struct ktask *dt = kt_get(p, false);
 				uint32_t room = m->size >= 40 ? rd32(d, 36) : 0;
@@ -4772,7 +4808,10 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 
 			uint32_t copyflag = m->size >= 88 ? rd32(d, 84) : 1;
 
-			if (m->size < 92 || sp == NULL || sp->kind != KP_TASK || (sp->kp != NULL && sp->kp != td->td_proc) || tp != td->td_proc || size == 0 || (copyflag != 0 && size > (4U << 20))) {
+			/* the source may be another task by its port (task_peek of the Swift remote mirror and of CoreSymbolication): a copy of its pages at the time of the call */
+			bool remote = sp != NULL && sp->kind == KP_TASK && sp->kp != NULL && sp->kp != td->td_proc;
+
+			if (m->size < 92 || sp == NULL || sp->kind != KP_TASK || tp != td->td_proc || size == 0 || (copyflag != 0 && size > (remote ? 64U << 20 : 4U << 20))) {
 				mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
 				break;
 			}
@@ -4781,7 +4820,7 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 
 			size = round_page(off + size);
 			map = &tp->p_vmspace->vm_map;
-			if (copyflag == 0) {		/* the same pages at both addresses (see vm_remap_share) */
+			if (copyflag == 0 && !remote) {		/* the same pages at both addresses (see vm_remap_share) */
 				int sprot = 0, smax = 0;
 				uint64_t saddr = addr;
 
@@ -4799,13 +4838,37 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				if (error != EOPNOTSUPP) { mig_reply(t, m, id, error == ENOMEM ? 3 : KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
 				if (size > (4U << 20)) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
 			}
-			vm_map_lock_read(map);
-			if (vm_map_lookup_entry(map, trunc_page(srcaddr), &ent)) { prot = ent->protection & VM_PROT_ALL; maxprot = ent->max_protection & VM_PROT_ALL; }
-			vm_map_unlock_read(map);
-			if (prot == 0) { mig_reply(t, m, id, KERN_INVALID_ADDRESS, NULL, NULL, 0, NULL, 0); break; }
+			struct proc *src = td->td_proc;
+			struct vmspace *svm;
+
+			if (remote) {		/* by pid: the process the port names may be gone */
+				struct proc *pp = pfind(sp->kpid);
+
+				src = NULL;
+				if (pp != NULL) {
+					if (pp == sp->kp) { _PHOLD(pp); src = pp; }
+					PROC_UNLOCK(pp);
+				}
+				if (src == NULL) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
+			}
+			if ((svm = vmspace_acquire_ref(src)) != NULL) {
+				vm_map_lock_read(&svm->vm_map);
+				if (vm_map_lookup_entry(&svm->vm_map, trunc_page(srcaddr), &ent)) { prot = ent->protection & VM_PROT_ALL; maxprot = ent->max_protection & VM_PROT_ALL; }
+				vm_map_unlock_read(&svm->vm_map);
+				vmspace_free(svm);
+			}
+			if (prot == 0) {
+				if (remote) PRELE(src);
+				mig_reply(t, m, id, KERN_INVALID_ADDRESS, NULL, NULL, 0, NULL, 0);
+				break;
+			}
 			kb = malloc(size, M_DARWIN_IPC, M_WAITOK | M_ZERO);
 			sx_xunlock(&km_sx);
-			error = copyin((void *)(uintptr_t)trunc_page(srcaddr), kb, size);
+			if (remote) {
+				error = proc_readmem(td, src, (vm_offset_t)trunc_page(srcaddr), kb, size) == (ssize_t)size ? 0 : EFAULT;
+				PRELE(src);
+			} else
+				error = copyin((void *)(uintptr_t)trunc_page(srcaddr), kb, size);
 			if (error == 0 && (flags & 1) != 0)
 				error = user_alloc(td, size, &addr);
 			if (error == 0)
@@ -4982,6 +5045,29 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			kp_unref(cp);
 		}
 		break;
+	case 3436:				/* task_suspend2(task, *token): a send right that stands for the suspension (swift-inspect peeks only with one).  As task_suspend here, the threads keep running. */
+		{
+			struct kport *tok;
+
+			if (dest->kind != KP_TASK || dest->kp == NULL) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
+			if (m->reply.port == NULL || m->reply.port->dead) break;
+			tok = kp_new(KP_TASK); tok->kp = dest->kp; tok->kpid = dest->kpid;	/* the message holds the reference that kp_new gave */
+			{	/* task_suspension_token_t is a send-once right (mach_types.defs): mig_reply gives send rights only */
+				struct kmsg *r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+				uint8_t *rd = r->data = malloc(40, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+
+				r->size = 40;
+				wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+				wr32(rd, 4, 40); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+				r->carry[0].port = tok; r->carry[0].disp = MM_MOVE_SEND_ONCE; r->carry[0].nameoff = 28;
+				r->ncarry = 1;
+				rd[28 + 10] = 18; rd[28 + 11] = 0;
+				MQ_ENQ(&m->reply.port->q, r);
+				m->reply.port->qn++; kq_post(m->reply.port);
+				mq_wake(m->reply.port);
+			}
+			break;
+		}
 	case 3402:				/* task_threads(task, *threads[], *count): a port for every thread */
 		{
 			struct kport *arr[64];

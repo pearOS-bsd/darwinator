@@ -587,6 +587,33 @@ darwin_fstatfs64(struct thread *td, struct darwin_args *uap)
 	return (error);
 }
 
+/*
+ * A file the caller has open, found by the ids stat gives: its path, on any file system (0), else ENOENT.  No file system is asked for a vnode by
+ * number.  dyld asks for the path of the shared cache file it has just opened and stat'ed (FileIdTuple::getPath) and writes it into the cache's
+ * dynamic data; CoreSymbolication (swift-inspect) opens the cache of another process by that path.
+ */
+static int
+darwin_path_of_open_file(struct thread *td, uint32_t fsid, uint64_t ino, char *buf, size_t len)
+{
+	struct file *fp;
+	struct stat sb;
+	char *full, *freep;
+	int fd, last = td->td_proc->p_fd->fd_nfiles, error = ENOENT;
+
+	for (fd = 0; fd < last && error == ENOENT; fd++) {
+		if (fget_unlocked(td, fd, &cap_no_rights, &fp) != 0)
+			continue;
+		if (fp->f_type == DTYPE_VNODE && fo_stat(fp, &sb, td->td_ucred) == 0 && darwin_file_id(&sb) == ino && (uint32_t)darwin_from_dev(sb.st_dev) == fsid) {
+			freep = NULL;
+			if (vn_fullpath(fp->f_vnode, &full, &freep) == 0 && strlcpy(buf, full, len) < len)
+				error = 0;
+			free(freep, M_TEMP);
+		}
+		fdrop(fp, td);
+	}
+	return (error);
+}
+
 /* ---- fsgetpath(buf, bufsize, *fsid, objid): the path of a file by its file id (the one that getattrlist and stat give); the root file system has them all ---- */
 static int
 darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
@@ -607,6 +634,8 @@ darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
 		if (uap->a[2] == 0 || copyin((void *)uap->a[2], fsid, sizeof(fsid)) != 0)
 			fsid[0] = 0;
 		error = darwin_idpath_lookup(td, fsid[0], (uint64_t)uap->a[3], kp, MAXPATHLEN);	/* an id that getattrlist handed out: its path, on any file system */
+		if (error == ENOENT)
+			error = darwin_path_of_open_file(td, fsid[0], (uint64_t)uap->a[3], kp, MAXPATHLEN);
 		if (error == 0) {
 			l = strlen(kp) + 1;
 			error = l > bufsize ? ERANGE : copyout(kp, (void *)uap->a[0], l);

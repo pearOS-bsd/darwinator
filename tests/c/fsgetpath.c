@@ -40,6 +40,12 @@ int run(void)
 	RMDIR(D "3/y");
 	check(is(y, 0), "a removed directory that is still open is ENOENT");
 	dsys(SYS_close, fd, 0, 0, 0, 0, 0);
+	/* a file of another file system, never asked about with getattrlist: found while it is open (dyld does this with the shared cache) */
+	i64 dev = dsys(SYS_open, (i64)"/dev/zero", O_RDONLY, 0, 0, 0, 0);
+	u64 z = ino("/dev/zero");
+	check(dev >= 0 && z && is(z, "/dev/zero"), "an open file of another file system");
+	dsys(SYS_close, dev, 0, 0, 0, 0, 0);
+	check(is(z, 0), "and not once it is closed");
 	RMDIR(D "3"); RMDIR(D "2");
 	check(is(y, 0) && is(x, 0) && is(d, 0), "removed directories are ENOENT");
 	return failed;

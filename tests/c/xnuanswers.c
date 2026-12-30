@@ -107,9 +107,11 @@ static u32 words[8];		/* address (2 words), size (2), format */
 /* a program with dyld asks through libSystem (macOS 26 kills a program that sends to its task port with the old mach_msg trap) */
 extern int task_info(u32, int, u32 *, u32 *);
 extern u32 mach_task_self_;
-static i64 dyld_info(u32 *count) { return task_info(mach_task_self_, 17 /* TASK_DYLD_INFO */, words, count); }
+static u32 flavor = 17 /* TASK_DYLD_INFO */;
+static i64 dyld_info(u32 *count) { return task_info(mach_task_self_, flavor, words, count); }
 #else
 static struct { u32 h[6]; u32 w[32]; } msg;
+static u32 flavor = 17 /* TASK_DYLD_INFO */;
 /* task_info (MIG 3405) by hand: the kern_return_t; *count in and out */
 static i64 dyld_info(u32 *count)
 {
@@ -120,7 +122,7 @@ static i64 dyld_info(u32 *count)
 	for (i = 0; i < 32; i++) msg.w[i] = 0;
 	msg.h[0] = 19 | (21 << 8); msg.h[1] = 40; msg.h[2] = self; msg.h[3] = rp; msg.h[4] = 0; msg.h[5] = 3405;
 	msg.w[1] = 1;			/* NDR: little endian */
-	msg.w[2] = 17 /* TASK_DYLD_INFO */; msg.w[3] = *count;
+	msg.w[2] = flavor; msg.w[3] = *count;
 	r = dmach7(31 /* mach_msg_trap */, (i64)&msg, 3, 40, sizeof(msg), rp, 0, 0);
 	if (r != 0)
 		return r;
@@ -160,6 +162,23 @@ static void dyldinfo(void)
 		out("dyld is not in the cache\n");
 	r = S(336, 15, 1, 0, 0, aii, aiisize);
 	check("SET_DYLD_IMAGES of another process: EINVAL", r == -22, r);
+}
+
+/* ---- what CoreSymbolication asks before it reads a task (swift-inspect) ---- */
+static void inspect(void)
+{
+	u32 self = (u32)dmach7(28 /* task_self_trap */, 0, 0, 0, 0, 0, 0, 0), set = 0, n = 1;
+	i64 r;
+
+	flavor = 28;		/* TASK_FLAGS_INFO */
+	words[0] = 0;
+	r = dyld_info(&n);
+	flavor = 17;
+	check("TASK_FLAGS_INFO: a 64 bit task with 64 bit data", r == 0 && n == 1 && words[0] == 3, r ? r : words[0]);
+	r = dmach7(16 /* mach_port_allocate */, self, 3 /* MACH_PORT_RIGHT_PORT_SET */, (i64)&set, 0, 0, 0, 0);
+	check("a port set", r == 0 && set != 0, r);
+	eq("mod_refs of the set's own right frees it", dmach7(19 /* mach_port_mod_refs */, self, set, 3, -1, 0, 0, 0), 0);
+	eq("and its name is gone: KERN_INVALID_NAME", dmach7(19, self, set, 3, -1, 0, 0, 0), 15);
 }
 
 /* ---- delegation of a socket ---- */
@@ -277,6 +296,7 @@ __attribute__((force_align_arg_pointer)) void _start(void)
 {
 	attrs();
 	dyldinfo();
+	inspect();
 	delegate();
 	necpattr();
 	S(SYS_exit, fails, 0, 0, 0, 0, 0);
