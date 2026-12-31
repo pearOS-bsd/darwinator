@@ -108,6 +108,13 @@ if sh tests/build-c.sh $T/necp "" tests/c/necp.c; then
 	[ $st -eq 0 ] && echo "ok   necp (policy sessions, network agents)" || { echo "FAIL necp: $st failure(s)"; fail=1; }
 else echo "FAIL building necp"; fail=1; fi
 
+# sandbox extension tokens: an existing path, a file that is about to be written, a missing directory (tests/c/sbxext.c)
+if sh tests/build-c.sh $T/sbxext "" tests/c/sbxext.c; then
+	out="$($T/sbxext 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   sbxext (sandbox extension tokens)" || { echo "FAIL sbxext: $st failure(s)"; fail=1; }
+else echo "FAIL building sbxext"; fail=1; fi
+
 # the mounts a Darwin program sees: a user's tmpfs is a volume, the live image's overlays are not (tests/c/mounts.c)
 if sh tests/build-c.sh $T/mounts "" tests/c/mounts.c; then
 	mkdir -p /mnt/dwm/vis /mnt/dwm/hid /mnt/dwm/src && mount -t tmpfs tmpfs /mnt/dwm/vis && mount -t nullfs /mnt/dwm/src /mnt/dwm/hid

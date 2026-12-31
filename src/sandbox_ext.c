@@ -9,7 +9,8 @@
  *   CLASSLEN 16 hex digits: the length of the class name; CLASS: "com.apple.sandbox.container", "com.apple.app-sandbox.read" ...
  *   DEV, FILEID: st_dev (8 hex digits) and the file id (16 hex digits) of the file the token is for
  *   PATH     the canonical path of the file, lower case (the volume of a Mac is case insensitive)
- * A path that does not exist: ENOENT.  PREFIXMATCH (4): ENOTSUP.  Flags & 1: the string "invalid" (no token, success).
+ * A path whose last component does not exist (the Save panel issues for the file that is about to be written): a token all the same, with "00" instead of the "01" before DEV, the device and file id of the
+ * parent directory, and the parent's canonical path with the name appended.  A missing directory on the way: ENOENT.  PREFIXMATCH (4): ENOTSUP.  Flags & 1: the string "invalid" (no token, success).
  * Consume checks the HMAC and the field layout (EINVAL if wrong) and answers handle 0; nothing is enforced (no Seatbelt policy yet).
  *
  * SPDX-License-Identifier: BSD-2-Clause
@@ -74,6 +75,8 @@ darwin_sbx_issue(struct thread *td, const uint64_t a[7])
 	char *cls, *kpath, *full = NULL, *freepath = NULL, *tok, *p;
 	uint8_t mac[SHA256_DIGEST_LENGTH];
 	uint32_t flags = (uint32_t)a[3];
+	const char *leaf = "";
+	char *slash;
 	size_t clen, body;
 	int error;
 
@@ -92,7 +95,19 @@ darwin_sbx_issue(struct thread *td, const uint64_t a[7])
 	    (error = copyinstr((void *)(uintptr_t)a[2], kpath, MAXPATHLEN, NULL)) != 0)
 		goto out;
 	NDINIT(&nd, LOOKUP, ((flags & SBX_NOFOLLOW) ? NOFOLLOW : FOLLOW) | LOCKLEAF | LOCKSHARED, UIO_SYSSPACE, kpath);
-	if ((error = namei(&nd)) != 0)
+	error = namei(&nd);
+	if (error == ENOENT && (slash = strrchr(kpath, '/')) != NULL && slash[1] != '\0') {	/* the file is not there yet: its directory */
+		leaf = slash + 1;
+		*slash = '\0';
+		NDINIT(&nd, LOOKUP, FOLLOW | LOCKLEAF | LOCKSHARED, UIO_SYSSPACE, slash == kpath ? "/" : kpath);
+		error = namei(&nd);
+		if (error == 0 && nd.ni_vp->v_type != VDIR) {
+			NDFREE_PNBUF(&nd);
+			vput(nd.ni_vp);
+			error = ENOTDIR;
+		}
+	}
+	if (error != 0)
 		goto out;
 	NDFREE_PNBUF(&nd);
 	error = VOP_GETATTR(nd.ni_vp, &va, td->td_ucred);
@@ -105,8 +120,18 @@ darwin_sbx_issue(struct thread *td, const uint64_t a[7])
 		if (*p >= 'A' && *p <= 'Z')
 			*p += 'a' - 'A';
 	clen = strlen(cls);
-	snprintf(tok + 65, SBX_TOKEN_MAX - 65, "00;%08x;%08x;%08x;%016zx;%s;01;%08x;%016jx;01;%s", flags & SBX_FLAGS_MASK, (u_int)a[5], (u_int)a[6], clen, cls,
-	    (u_int)va.va_fsid, (uintmax_t)va.va_fileid, full);
+	snprintf(tok + 65, SBX_TOKEN_MAX - 65, "00;%08x;%08x;%08x;%016zx;%s;%s;%08x;%016jx;01;%s", flags & SBX_FLAGS_MASK, (u_int)a[5], (u_int)a[6], clen, cls,
+	    *leaf != '\0' ? "00" : "01", (u_int)va.va_fsid, (uintmax_t)va.va_fileid, full);
+	if (*leaf != '\0') {	/* the name, lower case like the rest of the path */
+		size_t at = strlen(tok + 65);
+
+		if (strcmp(full, "/") != 0)
+			strlcat(tok + 65, "/", SBX_TOKEN_MAX - 65);
+		strlcat(tok + 65, leaf, SBX_TOKEN_MAX - 65);
+		for (p = tok + 65 + at; *p != '\0'; p++)
+			if (*p >= 'A' && *p <= 'Z')
+				*p += 'a' - 'A';
+	}
 	body = strlen(tok + 65);
 	sbx_hmac(tok + 65, body, mac);
 	sbx_hex(tok, mac, sizeof(mac));
