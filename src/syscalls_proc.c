@@ -287,6 +287,15 @@ darwin_proc_info(struct thread *td, struct darwin_args *uap)
 		free(pids, M_DARWIN); free(l.buf, M_DARWIN);
 		return (error);
 	}
+	if (callnum == 8) {				/* PROC_INFO_CALL_DIRTYCONTROL (flavor: track 1, set 2, get 3, clear 4): libproc's proc_track_dirty and friends.  There is no jetsam to tell, so the
+							 * state is not kept and "get" answers 0; libxpc's xpc_track_activity() aborts the daemon (accountsd) unless track answers success */
+		if (flavor < 1 || flavor > 4)
+			return (EINVAL);
+		if (pid != td->td_proc->p_pid && td->td_ucred->cr_uid != 0)
+			return (EPERM);
+		td->td_retval[0] = 0;
+		return (0);
+	}
 	if (callnum == 15) {				/* PROC_INFO_CALL_SET_DYLD_IMAGES (buffer, size): the caller's own process only */
 		if (pid != td->td_proc->p_pid)
 			return (EINVAL);

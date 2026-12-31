@@ -518,6 +518,8 @@ int cmain(void)
 	  r = S(SYS_ulock_wake, 1, &lockword, 0, 0, 0, 0); check("ulock_wake with nobody waiting", r == 0, r); }
 	{ i64 tid = S(SYS_thread_selfid, 0, 0, 0, 0, 0, 0); check("thread_selfid", tid > 0, tid); check("__pthread_kill (signal 0 to this thread)", S(SYS_pthread_kill, tid, 0, 0, 0, 0, 0) == 0, 0); }
 	{ unsigned cs = 7; r = S(SYS_csops, 0, 0, &cs, 4, 0, 0); check("csops (status)", r == 0 && cs == 0, cs); }
+	{ i64 me = S(20 /* getpid */, 0, 0, 0, 0, 0, 0); r = S(336 /* proc_info */, 8 /* DIRTYCONTROL */, me, 1 /* track */, 7, 0, 0); check("proc_info dirtycontrol track (xpc_track_activity)", r == 0, r);
+	  r = S(336, 8, me, 3 /* get */, 0, 0, 0); check("proc_info dirtycontrol get", r == 0, r); }
 	{ long r_ = S(SYS_shared_region_check_np, &buf, 0, 0, 0, 0, 0); check("shared_region_check_np: ENOMEM (no shared region yet) or the shared cache of an earlier process", r_ == -12 || r_ == 0, 0); }
 
 	/* threads: bsdthread_register, bsdthread_create (the registers of the new thread), bsdthread_terminate */
