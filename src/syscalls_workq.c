@@ -34,6 +34,7 @@
 #endif
 #include <bsm/audit_kevents.h>
 
+#include "mach_suspend.h"
 #include "darwinator.h"
 extern int darwin_wl_stale_check;
 struct wqdl { int tid; int64_t id; uint64_t qs, em, ev, ea; int ticks; };
@@ -302,6 +303,7 @@ wq_initthr(struct thread *td, void *thunk)
 	error = cpu_set_upcall(td, (void (*)(void *))(uintptr_t)ws->wqstart, NULL, &st);
 	if (error != 0)
 		return (error);
+	darwin_susp_newthread(td);
 	ws->t->td = td; ws->t->tid = td->td_tid;
 	if (ws->park) {
 		cpu_fork_kthread_handler(td, (void (*)(void *))wq_parked_start, ws->t);

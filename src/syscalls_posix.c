@@ -31,6 +31,7 @@
 
 #include "darwinator.h"
 #include "darwin_abi.h"
+#include "mach_suspend.h"
 
 /* ---- the *at family ---- */
 
@@ -1191,6 +1192,7 @@ pth_initthr(struct thread *td, void *thunk)
 	error = cpu_set_upcall(td, (void (*)(void *))(uintptr_t)c->start, (void *)(uintptr_t)c->pthread, &st);
 	if (error != 0)
 		return (error);
+	darwin_susp_newthread(td);
 #if defined(__amd64__)
 	td->td_frame->tf_rdi = c->pthread;
 	td->td_frame->tf_rsi = darwin_thread_kport(td);	/* the "kernel port" of the thread: a name of the form of port names (the low bit is set: libplatform's locks name their owner with it) */
@@ -1244,7 +1246,7 @@ darwin_bsdthread_create(struct thread *td, struct darwin_args *uap)
 	c.flags = uap->a[4];
 	if (c.stack == 0 || c.pthread == 0)
 		return (EINVAL);
-	i = thread_create(td, NULL, pth_initthr, &c);
+	i = thread_create(td, NULL, pth_initthr, &c);		/* pth_initthr: darwin_susp_newthread */
 	if (i == 0)
 		td->td_retval[0] = c.pthread;	/* the call gives the pthread back */
 	return (i);

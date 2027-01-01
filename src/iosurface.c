@@ -567,7 +567,7 @@ iosurface_trap(struct thread *td, uint32_t index, uint64_t id, uint64_t options,
 		ios_st_reap();
 		return (rv);
 	}
-	return (IOS_UNSUPPORTED);
+	return (0);		/* a trap that the client does not have answers success (iokit_user_client_trap of xnu) */
 }
 
 /* selector 4: the surface of an id (the scalar) that another process made and marked global; the memory is mapped into the caller and the structure is the one of create.  kIOReturnBadArgument for an id

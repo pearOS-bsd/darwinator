@@ -41,6 +41,20 @@ jobs:
           name: darwinator-${{ matrix.arch }}
           path: darwinator.ko
 
+  # the expected behaviour of tests/mac/thrsusp.c and iokit_uc.c is what macOS does: they run on a Mac here.  They need
+  # Apple's libraries, so the FreeBSD jobs cannot run them; run them on a pearOS VM by hand (tests/mac/README.md).
+  macos-behaviour:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Thread and task suspension as macOS
+        run: |
+          set -e
+          cc -O1 -o thrsusp tests/mac/thrsusp.c
+          sudo ./thrsusp
+          cc -O1 -o iokit_uc tests/mac/iokit_uc.c -framework IOKit -framework CoreFoundation
+          ./iokit_uc
+
   # the module preloaded by the boot loader: needs a reboot and the serial console, so it runs in QEMU on the runner
   preload:
     needs: freebsd

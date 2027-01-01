@@ -59,6 +59,7 @@
 #include <sys/sysproto.h>
 #include <bsm/audit_kevents.h>
 
+#include "mach_suspend.h"
 #include "darwinator.h"
 #include "iosurface.h"
 #include "ioreg.h"
@@ -145,6 +146,7 @@ struct kport {
 	bool		dead;
 	int		kind;
 	struct proc	*kp;			/* KP_TASK: the process */
+	bool		susp;			/* a task_suspend2 token that still holds the task */
 	pid_t		kpid;
 	int		qn, waiters;
 	TAILQ_HEAD(, kmsg) q;
@@ -238,7 +240,6 @@ struct ktask {
 static struct ktask *kt_tab[KT_N];
 static pid_t port_receiver_pid(struct kport *p, int *inset);
 extern int darwin_realtime;
-static int thsusp[256];			/* a thread that suspended itself (thread_suspend on its own port) sleeps while its slot (tid & 255) is set */
 /* The thread that a thread port names.  A port with kpid 0 is NAME_THREAD_SELF, "the thread that asks".  But libpthread keeps that same name in the TSD of the MAIN thread
  * (pthread_mach_thread_np(main) is 0x103), so when another thread passes it to thread_suspend / thread_get_state it means the main thread: libpas' scavenger (bmalloc, in
  * WebContent) suspends every thread with a local cache that way, and darwinator parked the scavenger itself while it held the heap lock: the whole process stopped
@@ -259,6 +260,12 @@ kport_thread_tid(const struct kport *dest, struct thread *td)
 			main_tid = t2->td_tid;
 	PROC_UNLOCK(td->td_proc);
 	return (main_tid);
+}
+/* the process of a thread port (a port without one names a thread of the caller) */
+static pid_t
+kport_thread_pid(const struct kport *dest, struct thread *td)
+{
+	return (dest->kp != NULL ? dest->kp->p_pid : td->td_proc->p_pid);
 }
 static uint32_t rd32(const uint8_t *b, size_t off) { uint32_t v; memcpy(&v, b + off, 4); return (v); }
 static void wr32(uint8_t *b, size_t off, uint32_t v) { memcpy(b + off, &v, 4); }
@@ -423,6 +430,8 @@ kp_unref(struct kport *p)
 
 	if (p == NULL || --p->refs > 0)
 		return;
+	if (p->susp)				/* a suspension token that nobody used: the task runs again */
+		(void)darwin_task_resume(curthread, p->kpid, 0);
 	if (p->dn_port != NULL) { struct kport *n = p->dn_port; p->dn_port = NULL; kp_unref(n); }
 	if (p->pd_port != NULL) { struct kport *n = p->pd_port; p->pd_port = NULL; kp_unref(n); }
 	if (p->ns_port != NULL) { struct kport *n = p->ns_port; p->ns_port = NULL; kp_unref(n); }
@@ -2736,82 +2745,82 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 	case 3612:					/* thread_info(thread, flavor, *info, *count): THREAD_BASIC_INFO (3), THREAD_IDENTIFIER_INFO (4) */
 		{
 			uint32_t buf[1 + 12];
-			uint64_t tid = dest->kpid != 0 ? (uint64_t)dest->kpid : (uint64_t)td->td_tid;
+			uint64_t tid;
 
 			if (dest->kind != KP_THREAD) return (false);
+			tid = (uint64_t)kport_thread_tid(dest, td);
 			a = m->size >= 40 ? rd32(d, 32) : 0;
 			memset(buf, 0, sizeof(buf));
-			if (a == 3) { buf[0] = 10; buf[6] = 1 /* POLICY_TIMESHARE */; buf[7] = 1 /* TH_STATE_RUNNING */; }
+			if (a == 3) { buf[0] = 10; buf[6] = 1 /* POLICY_TIMESHARE */; buf[7] = 1 /* TH_STATE_RUNNING */;
+				buf[9] = darwin_thread_suspend_count((lwpid_t)tid);
+				if (buf[9] > 0 || darwin_task_suspend_count(dest->kp != NULL ? dest->kp : td->td_proc) > 0)
+					buf[7] = 3;		/* TH_STATE_WAITING, as macOS 26.7.2 says of a suspended thread */
+			}
 			else if (a == 4) { buf[0] = 6; memcpy(&buf[1], &tid, 8); }
 			else { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
 			mig_reply_data(m, id, 0, buf, (buf[0] + 1) * 4);
 			return (true);
 		}
-	case 3603:					/* thread_get_state(thread, flavor, *state, *count): x86_THREAD_STATE64 (4) of a thread of the calling process */
+	case 3601:					/* act_get_state(thread, ...): not of the calling thread */
+	case 3603:					/* thread_get_state(thread, flavor, *state, *count) */
 		{
+			uint32_t flavor, cnt, buf[1 + DARWIN_STATE_MAX];
+			lwpid_t tid;
+			int kr;
+
 			if (dest->kind != KP_THREAD) return (false);
-#if defined(__amd64__)
-			a = m->size >= 40 ? rd32(d, 32) : 0;
-			if (a == 4) {
-				uint64_t r[21];
-				struct trapframe *tf = td->td_frame, own;
-				struct thread *t2;
-
-				lwpid_t gtid = kport_thread_tid(dest, td);
-
-				if (gtid != td->td_tid) {	/* another thread of this process: the user registers it left in the kernel (it sleeps in a call, like a
-												 * thread that XNU has suspended; a thread that runs in user space gives the registers of its last entry) */
-					bool found = false;
-
-					PROC_LOCK(td->td_proc);
-					FOREACH_THREAD_IN_PROC(td->td_proc, t2)
-						if (t2->td_tid == gtid && t2->td_frame != NULL) { own = *t2->td_frame; found = true; break; }
-					PROC_UNLOCK(td->td_proc);
-					if (!found) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
-					tf = &own;
-				}
-
-				r[0] = tf->tf_rax; r[1] = tf->tf_rbx; r[2] = tf->tf_rcx; r[3] = tf->tf_rdx; r[4] = tf->tf_rdi; r[5] = tf->tf_rsi;
-				r[6] = tf->tf_rbp; r[7] = tf->tf_rsp; r[8] = tf->tf_r8; r[9] = tf->tf_r9; r[10] = tf->tf_r10; r[11] = tf->tf_r11;
-				r[12] = tf->tf_r12; r[13] = tf->tf_r13; r[14] = tf->tf_r14; r[15] = tf->tf_r15; r[16] = tf->tf_rip; r[17] = tf->tf_rflags;
-				r[18] = tf->tf_cs; r[19] = 0; r[20] = 0;
-				{
-					uint32_t buf[1 + 42];
-
-					buf[0] = 42;
-					memcpy(buf + 1, r, sizeof(r));
-					mig_reply_data(m, id, 0, buf, sizeof(buf));
-				}
-				return (true);
-			}
-#endif
-			mig_reply_data(m, id, KERN_FAILURE, NULL, 0);
+			flavor = m->size >= 40 ? rd32(d, 32) : 0;
+			cnt = m->size >= 40 ? MIN(rd32(d, 36), DARWIN_STATE_MAX) : 0;
+			tid = kport_thread_tid(dest, td);
+			kr = id == 3601 && tid == td->td_tid ? KERN_INVALID_ARGUMENT :
+			    darwin_thread_get_state(td, kport_thread_pid(dest, td), tid, flavor, buf + 1, &cnt);
+			if (kr != 0) { mig_reply_data(m, id, kr, NULL, 0); return (true); }
+			buf[0] = cnt;
+			mig_reply_data(m, id, 0, buf, (cnt + 1) * 4);
 			return (true);
 		}
-	case 3605:					/* thread_suspend: of the calling thread (a thread parks itself: HIServices' SOME_OTHER_THREAD_SWALLOWED_AT_LEAST_ONE_EXCEPTION): it sleeps until thread_resume or a signal; of another thread: accepted, nothing happens */
-		if (dest->kind != KP_THREAD) return (false);
-		if (kport_thread_tid(dest, td) == td->td_tid) {
-			int slot = (int)(td->td_tid & 255);
+	case 3602:					/* act_set_state(thread, flavor, state[]): not of the calling thread */
+	case 3604:					/* thread_set_state(thread, flavor, state[]) */
+		{
+			uint32_t flavor, cnt, buf[DARWIN_STATE_MAX];
+			lwpid_t tid;
+			int kr;
 
-			thsusp[slot] = 1;
-			while (thsusp[slot] != 0) {
-				if (sx_sleep(&thsusp[slot], &km_sx, PCATCH, "thsusp", 0) != 0) break;
+			if (dest->kind != KP_THREAD) return (false);
+			flavor = m->size >= 40 ? rd32(d, 32) : 0;
+			cnt = m->size >= 40 ? rd32(d, 36) : 0;
+			tid = kport_thread_tid(dest, td);
+			if (cnt > DARWIN_STATE_MAX || m->size < 40 + (size_t)cnt * 4 || (id == 3602 && tid == td->td_tid))
+				kr = KERN_INVALID_ARGUMENT;
+			else {
+				memset(buf, 0, sizeof(buf));
+				memcpy(buf, d + 40, cnt * 4);
+				kr = darwin_thread_set_state(td, kport_thread_pid(dest, td), tid, flavor, buf, cnt);
 			}
-			thsusp[slot] = 0;
+			mig_reply_data(m, id, kr, NULL, 0);
+			return (true);
 		}
-		mig_reply_data(m, id, 0, NULL, 0);
+	case 3605:					/* thread_suspend (of the calling thread too: HIServices' SOME_OTHER_THREAD_SWALLOWED_AT_LEAST_ONE_EXCEPTION parks itself) */
+		if (dest->kind != KP_THREAD) return (false);
+		mig_reply_data(m, id, darwin_thread_suspend(td, kport_thread_pid(dest, td), kport_thread_tid(dest, td)), NULL, 0);
 		return (true);
 	case 3606:					/* thread_resume */
 		if (dest->kind != KP_THREAD) return (false);
-		{ lwpid_t rt = kport_thread_tid(dest, td); if (rt != td->td_tid) { int slot = (int)(rt & 255); if (thsusp[slot] != 0) { thsusp[slot] = 0; wakeup(&thsusp[slot]); } } }
-		mig_reply_data(m, id, 0, NULL, 0);
+		mig_reply_data(m, id, darwin_thread_resume(td, kport_thread_pid(dest, td), kport_thread_tid(dest, td)), NULL, 0);
+		return (true);
+	case 3607: case 3608:				/* thread_abort, thread_abort_safely */
+		if (dest->kind != KP_THREAD) return (false);
+		mig_reply_data(m, id, darwin_thread_abort(kport_thread_pid(dest, td), kport_thread_tid(dest, td)), NULL, 0);
+		return (true);
+	case 3600:					/* thread_terminate: every thread here is a pthread; macOS 26.7.2 answers MACH_SEND_INVALID_DEST for one and the thread lives */
+		if (dest->kind != KP_THREAD) return (false);
+		mig_reply_data(m, id, 0x10000003 /* MACH_SEND_INVALID_DEST */, NULL, 0);
 		return (true);
 	case 3613:					/* thread_set_exception_ports(thread, mask, new_port, behavior, flavor): stored per thread; nothing sends the exception message yet */
 		if (dest->kind != KP_THREAD) return (false);
 		mig_reply(t, m, id, kexc_set(t, m, d, dest->kpid != 0 ? (lwpid_t)dest->kpid : td->td_tid, false), NULL, NULL, 0, NULL, 0);
 		return (true);
-	case 3607: case 3608: case 3609:		/* thread_abort, abort_safely, depress_abort: accepted */
-	case 3604: case 3611: case 3600:		/* thread_set_state, set_special_port, terminate: accepted, nothing happens */
+	case 3609: case 3611:				/* thread_depress_abort (no depression here), set_special_port: accepted */
 		if (dest->kind != KP_THREAD) return (false);
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
@@ -3114,14 +3123,28 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 	case 3216:					/* mach_port_set_seqno: accepted */
 	case 3218:					/* mach_port_set_attributes: accepted */
 	case 8000: case 8001:				/* task_restartable_ranges_register (the ranges are not used), task_restartable_ranges_synchronize: libobjc needs them to answer 0 */
-	case 3437:					/* task_resume2(token): the answer of task_resume, the threads were not stopped */
-	case 3407: case 3408:				/* task_suspend, task_resume */
 	case 3406:					/* task_set_info */
 	case 3420: case 3421: case 3423:		/* task_policy_set/get/task_policy */
 	case 3444: case 3445:				/* task_register_dyld_image_infos / unregister */
 	case 3447: case 3448:				/* dyld shared cache image info / state */
 		mig_reply_data(m, id, 0, NULL, 0);
 		return (true);
+	case 3407: case 3408:				/* task_suspend, task_resume */
+		{
+			pid_t pid;
+
+			if (dest->kind != KP_TASK) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+			pid = dest->kp != NULL ? dest->kpid : td->td_proc->p_pid;
+			mig_reply_data(m, id, id == 3407 ? darwin_task_suspend(td, pid, 1) : darwin_task_resume(td, pid, 1), NULL, 0);
+			return (true);
+		}
+	case 3437:					/* task_resume2(token): the request port is the token of task_suspend2, used up by this call */
+		{
+			if (dest->kind != KP_TASK || !dest->susp) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+			dest->susp = false;
+			mig_reply_data(m, id, darwin_task_resume(td, dest->kpid, 0), NULL, 0);
+			return (true);
+		}
 	case 3229:					/* mach_port_set_context(task, name, context u64): the context of a receive right */
 		{
 			struct kent *e = m->size >= 44 ? ent_by_name(t, rd32(d, 32)) : NULL;
@@ -3153,7 +3176,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			if (a == 20) {						/* MACH_TASK_BASIC_INFO: virtual, resident, resident max (u64 each), user and system time (2 ints each), policy, suspend count */
 				uint64_t q[3] = { vsz, rss, rss };
 
-				memcpy(out, q, 24); out[6] = out[7] = out[8] = out[9] = 0; out[10] = 1; out[11] = 0; n = 12;
+				memcpy(out, q, 24); out[6] = out[7] = out[8] = out[9] = 0; out[10] = 1; out[11] = darwin_task_suspend_count(p); n = 12;
 			} else if (a == 5) {					/* TASK_BASIC_INFO_64: the same without the maximum */
 				uint64_t q[2] = { vsz, rss };
 
@@ -4024,7 +4047,7 @@ iosurf_method(struct thread *td, struct kmsg *m, int id)
 		free(out, M_DARWIN_IPC);
 		return;
 	}
-	mig_reply(NULL, m, id, (int)0xe00002f0 /* kIOReturnNotFound */, NULL, NULL, 0, NULL, 0);
+	mig_reply(NULL, m, id, sel < 64 ? (int)0xe00002c7 /* kIOReturnUnsupported */ : (int)0xe00002c2 /* kIOReturnBadArgument: past the last method */, NULL, NULL, 0, NULL, 0);
 }
 
 /* an io_name_t / io_string_t argument at `at' (offset, count, characters): copied out; returns the place after it */
@@ -4240,6 +4263,45 @@ io_iter_next(struct ioobj *o)
 	o->armed = true;				/* a notification: the next arrival wakes (IOServiceUserNotification::copyNextObject) */
 	return (0);
 }
+
+/*
+ * The user clients: which services open one, and what a connection answers to a call that it has no method for.  The
+ * values are those of macOS 26.7.2 (tests/mac/iokit_uc.c), that is IOUserClient's defaults (xnu iokit/Kernel/IOUserClient.cpp)
+ * with each driver's own choices.  A class that is not here has no user client: IOServiceOpen fails and gives no
+ * connection, so a program takes its way without the device instead of using zeros.  A new driver adds its row and,
+ * for its methods, a branch in the io_connect_method case.
+ */
+#define	IOK_BADARG	((int)0xe00002c2)	/* kIOReturnBadArgument */
+#define	IOK_UNSUPPORTED	((int)0xe00002c7)	/* kIOReturnUnsupported */
+#define	IOK_NORESOURCES	((int)0xe00002be)	/* kIOReturnNoResources */
+static const struct io_ucrow {
+	const char	*cls;
+	uint32_t	type, ntype;		/* the connection types that open: type .. type + ntype - 1 */
+	int		method;			/* a method that the client does not have */
+	int		port;			/* io_connect_set_notification_port */
+} io_uc[] = {
+	{ "IOPMrootDomain",	0, UINT32_MAX,	IOK_BADARG,		0 },
+	{ "IOSurfaceRoot",	0, 1,		IOK_BADARG,		IOK_UNSUPPORTED },
+	{ "AppleKeyStore",	0, UINT32_MAX,	IOK_BADARG,		0 },
+	{ "IOHIDSystem",	0, 1,		IOK_UNSUPPORTED,	0 },		/* type 0, the server's client, takes an event queue's port */
+	{ "IOHIDSystem",	1, 1,		IOK_UNSUPPORTED,	IOK_UNSUPPORTED },
+};
+
+/* The row of a service class and connection type; NULL: no user client, *err is what IOServiceOpen answers. */
+static const struct io_ucrow *
+io_uc_row(const char *cls, uint32_t type, int *err)
+{
+	u_int i;
+
+	for (i = 0; i < nitems(io_uc); i++)
+		if (strcmp(cls, io_uc[i].cls) == 0 && type >= io_uc[i].type && type - io_uc[i].type < io_uc[i].ntype)
+			return (&io_uc[i]);
+	if (err != NULL)
+		*err = strcmp(cls, "IOPlatformExpertDevice") == 0 || strcmp(cls, "IONetworkStack") == 0 ? IOK_BADARG :
+		    strcmp(cls, "IOBlockStorageDevice") == 0 ? IOK_NORESOURCES : IOK_UNSUPPORTED;
+	return (NULL);
+}
+
 
 static void
 io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
@@ -4495,47 +4557,77 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		mig_reply_data(m, id, 0, st, sizeof(st));
 		return;
 	}
-	case 2862: {					/* io_service_open_extended: a connection port, kept as an object of the node */
+	case 2862: {					/* io_service_open_extended(service, task, connect_type, ndr, properties, out result, out connection) */
+		const struct io_ucrow *uc;
 		struct kmsg *r;
 		uint8_t *rd;
+		uint32_t type;
+		int err = 0;
 
 		if (node == NULL || m->reply.port == NULL || m->reply.port->dead) break;
-		np = io_new_obj(IO_CONN, node->id);
+		/* the request: header, descriptor count, the task (12 bytes at 28) and the properties (ool, 16 bytes), NDR, connect_type */
+		type = m->size >= 68 ? rd32(m->data, 64) : 0;
+		uc = io_uc_row(node->cls, type, &err);
+		np = uc != NULL ? io_new_obj(IO_CONN, node->id) : NULL;
+		if (np != NULL)
+			((struct ioobj *)np->io)->opts = type;
 		r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 		r->data = rd = malloc(52, M_DARWIN_IPC, M_WAITOK | M_ZERO);
 		r->size = 52;
 		wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
 		wr32(rd, 4, 52); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
-		r->carry[0].port = np; np->refs++; r->carry[0].disp = MM_MOVE_SEND; r->carry[0].nameoff = 28;
-		r->ncarry = 1;
+		if (np != NULL) {
+			r->carry[0].port = np; np->refs++; r->carry[0].disp = MM_MOVE_SEND; r->carry[0].nameoff = 28;
+			r->ncarry = 1;
+		}
 		rd[28 + 10] = MM_MOVE_SEND; rd[28 + 11] = 0;
+		wr32(rd, 48, (uint32_t)err);			/* *result; the connection is MACH_PORT_NULL when it is not success */
 		MQ_ENQ(&m->reply.port->q, r);
 		m->reply.port->qn++; kq_post(m->reply.port);
 		mq_wake(m->reply.port);
 		kp_unref(np);
 		if (darwin_debug >= 1)
-			printf("darwinator: IOKit: a connection to %s\n", node->name);
+			printf("darwinator: IOKit: open of %s type %u: %#x\n", node->name, type, err);
 		return;
 	}
-	case 2865: {					/* io_connect_method: every method of a user client works and gives nothing back */
-		uint8_t z[16];
+	case 2865:					/* io_connect_method */
+	case 2866: {					/* io_connect_async_method: no asynchronous method is implemented */
+		const struct io_ucrow *uc;
+		uint32_t sel;
 
-		if (o == NULL || o->type != IO_CONN || node == NULL) break;
-		if (strcmp(node->cls, "IOSurfaceRoot") == 0) {
+		if (o == NULL || o->type != IO_CONN || node == NULL || (uc = io_uc_row(node->cls, o->opts, NULL)) == NULL) break;
+		if (id == 2865 && strcmp(node->cls, "IOSurfaceRoot") == 0) {
 			iosurf_method(curthread, m, id);
 			return;
 		}
-		if (strcmp(node->cls, "AppleKeyStore") == 0) {
+		if (id == 2865 && strcmp(node->cls, "AppleKeyStore") == 0) {
 			aks_glue(curthread, m, id);
 			return;
 		}
-		memset(z, 0, sizeof(z));
+		{
+			/* the async form has the wake port's descriptor in front, then NDR, referenceCnt (48) and the references */
+			size_t at = id == 2865 ? 32 : m->size >= 52 && rd32(m->data, 48) <= 8 ? 52 + 8 * (size_t)rd32(m->data, 48) : m->size;
+
+			sel = m->size >= at + 4 ? rd32(m->data, at) : 0;
+		}
 		if (darwin_debug >= 1)
-			printf("darwinator: IOKit: method %u of the connection to %s\n", m->size >= 36 ? rd32(m->data, 32) : 0, node->name);
-		mig_reply_data(m, id, 0, z, sizeof(z));
+			printf("darwinator: IOKit: method %u of the connection to %s: not implemented\n", sel, node->name);
+		/* IOSurfaceRoot has asynchronous methods (the first 64 selectors here): unsupported, not a bad argument */
+		mig_reply(t, m, id, id == 2866 && sel < 64 && strcmp(node->cls, "IOSurfaceRoot") == 0 ? IOK_UNSUPPORTED : uc->method, NULL, NULL, 0, NULL, 0);
 		return;
 	}
-	case 2867: case 2816:				/* io_connect_set_notification_port / io_service_close */
+	case 2863:					/* io_connect_map_memory_into_task: no memory type here (IOUserClient::clientMemoryForType) */
+		if (o == NULL || o->type != IO_CONN) break;
+		mig_reply(t, m, id, IOK_BADARG, NULL, NULL, 0, NULL, 0);
+		return;
+	case 2867: {					/* io_connect_set_notification_port_64 */
+		const struct io_ucrow *uc;
+
+		if (o == NULL || o->type != IO_CONN || node == NULL || (uc = io_uc_row(node->cls, o->opts, NULL)) == NULL) break;
+		mig_reply(t, m, id, uc->port, NULL, NULL, 0, NULL, 0);
+		return;
+	}
+	case 2816:					/* io_service_close */
 		mig_reply_data(m, id, 0, NULL, 0);
 		return;
 	case 2830:					/* io_object_get_retain_count */
@@ -4558,18 +4650,21 @@ darwin_iokit_user_client_trap(struct thread *td, struct darwin_args *uap)
 	struct ktask *t;
 	struct kent *e;
 	uint32_t idx = (uint32_t)uap->a[1];
-	bool surf = false;
+	bool surf = false, conn = false;
 
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (e = ent_by_name(t, (uint32_t)uap->a[0])) != NULL && e->port->kind == KP_IOOBJ && e->port->io != NULL &&
 	    ((struct ioobj *)e->port->io)->type == IO_CONN) {
 		struct ior_node *n = ior_by_id(((struct ioobj *)e->port->io)->node);
 
+		conn = true;
 		surf = n != NULL && strcmp(n->cls, "IOSurfaceRoot") == 0;
 	}
 	sx_xunlock(&km_sx);
-	if (!surf)
-		return (kr_ret(td, (int)0xe00002c7 /* kIOReturnUnsupported */));
+	if (!conn)
+		return (kr_ret(td, IOK_BADARG));
+	if (!surf)				/* a client without this trap answers success (iokit_user_client_trap of xnu; macOS 26.7.2 too) */
+		return (kr_ret(td, 0));
 	return (kr_ret(td, iosurface_trap(td, idx, uap->a[2], uap->a[3], uap->a[4])));
 }
 
@@ -5046,13 +5141,18 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 			kp_unref(cp);
 		}
 		break;
-	case 3436:				/* task_suspend2(task, *token): a send right that stands for the suspension (swift-inspect peeks only with one).  As task_suspend here, the threads keep running. */
+	case 3436:				/* task_suspend2(task, *token): a send-once right that stands for the suspension; task_resume2 on it or its end resumes */
 		{
 			struct kport *tok;
 
 			if (dest->kind != KP_TASK || dest->kp == NULL) { mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0); break; }
 			if (m->reply.port == NULL || m->reply.port->dead) break;
-			tok = kp_new(KP_TASK); tok->kp = dest->kp; tok->kpid = dest->kpid;	/* the message holds the reference that kp_new gave */
+			{
+				int kr = darwin_task_suspend(td, dest->kpid, 0);
+
+				if (kr != 0) { mig_reply(t, m, id, kr, NULL, NULL, 0, NULL, 0); break; }
+			}
+			tok = kp_new(KP_TASK); tok->kp = dest->kp; tok->kpid = dest->kpid; tok->susp = true;	/* the message holds the reference that kp_new gave */
 			{	/* task_suspension_token_t is a send-once right (mach_types.defs): mig_reply gives send rights only */
 				struct kmsg *r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 				uint8_t *rd = r->data = malloc(40, M_DARWIN_IPC, M_WAITOK | M_ZERO);

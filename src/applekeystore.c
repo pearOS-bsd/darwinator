@@ -669,7 +669,7 @@ loaded:
 		if (b == bags[0]) bag_persist_device();
 		r = KIO_OK; break;
 	default:
-		r = KIO_UNSUPP; break;
+		r = sel < 0x100 ? KIO_UNSUPP : KIO_BADARG; break;	/* macOS: a selector past the last one is a bad argument */
 	}
 	sx_xunlock(&aks_mtx);
 	if (pw) { explicit_bzero(pw, pwl); free(pw, M_AKS); }

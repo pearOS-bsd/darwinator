@@ -9,3 +9,8 @@ These need a Mac SDK framework (IOSurface ...), so they are built on the Mac and
 
 ## /dev/fsevents (`fsevents-dump.c`)
 `clang -o fsevents-dump fsevents-dump.c`, run as root: `./fsevents-dump /private/tmp/fskd` (flags in the file's header).  It opens `/dev/fsevents`, clones it, makes a fixed list of file operations in the directory and prints the records the kernel sends.  The Mac's output is `tests/data/fsevents-mac*.txt` (macOS 26.7.2); pearOS prints the same bytes (`tests/run.sh` runs the freestanding build `tests/c/fsevents.c` and diffs).  The same Mac binary runs under darwinator with Apple's libSystem and gives the same output.
+
+`thrsusp.c` (thread_suspend, task_suspend, thread_get_state / thread_set_state) and `iokit_uc.c` (what IOKit answers without
+a user client or method) run the same binary on a Mac and on darwinator: build on the Mac, copy to a FreeBSD VM that has the
+Mac's dyld cache, set `kern.darwinator.dyld=1 kern.darwinator.two_volumes=2` and run (`thrsusp` as root).  macOS 26.7.2 and
+darwinator: 0 failures, the same "info" lines.
