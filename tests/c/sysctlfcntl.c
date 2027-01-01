@@ -165,6 +165,7 @@ numeric(const char *what, int a, int b, u64_ size)
 	check("numeric ", what, r == 0 && (size == 0 || len == size), r ? r : (i64_)len);
 }
 
+#ifdef __x86_64__
 static const struct { const char *name; int type; const char *fmt; } formats[] = { { "hw.cputype", 2, "I" }, { "hw.memsize", 4, "Q" },
     { "hw.machine", 3, "A" }, { "machdep.cpu.brand_string", 3, "A" }, { "machdep.cpu.feature_bits", 4, "IU" }, { "vm.loadavg", 5, "S,loadavg" },
     { "vm.swapusage", 5, "S,xsw_usage" }, { "kern.boottime", 5, "S,timeval" }, { "kern.clockrate", 5, "S,clockinfo" },
@@ -320,6 +321,32 @@ sysctls(void)
 	numeric("VM_LOADAVG", 2, 2, 24);
 	numeric("VM_SWAPUSAGE", 2, 5, 32);
 }
+
+#else
+/* the names of an Apple silicon Mac are others: only what both have */
+static void
+sysctls(void)
+{
+	u64_ len;
+	i64_ r;
+
+	ints("hw.ncpu", 1);
+	ints("hw.physicalcpu", 1);
+	ints("hw.cputype", 1);
+	quads("hw.memsize", 1 << 26);
+	quads("hw.pagesize", 4096);
+	strs("hw.machine", "arm64");
+	strs("kern.osrelease", "25.6.0");
+	strs("kern.uuid", 0);
+	blob("vm.loadavg", 24);
+	numeric("HW_PAGESIZE is an int", 6, 7, 4);
+	numeric("VM_LOADAVG", 2, 2, 24);
+	r = get("hw.none", &len);
+	check("", "unknown name is ENOENT", r == -E_NOENT, r);
+	shortbuf("hw.pagesize", 4, 0, 4);
+	shortbuf("kern.uuid", 10, -E_NOMEM, 0);
+}
+#endif
 
 struct fstore_ { unsigned flags; int posmode; i64_ offset, length, bytesalloc; };
 struct punch_ { unsigned flags, reserved; i64_ offset, length; };

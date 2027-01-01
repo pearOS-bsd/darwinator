@@ -511,6 +511,19 @@ cpuid_read_caches(struct darwin_cpuinfo *p)
 			p->l3_sharing = share;
 		}
 	}
+	/* no deterministic leaf (an AMD processor without the topology extension, some virtual machines): the sizes of AMD's extended leaves */
+	if ((p->l1d == 0 || p->l1i == 0) && p->cpuid_max_ext >= 0x80000005) {
+		do_cpuid(0x80000005, reg);
+		if (p->l1d == 0)
+			p->l1d = (uint64_t)BITS(reg[RCX], 31, 24) * 1024;
+		if (p->l1i == 0)
+			p->l1i = (uint64_t)BITS(reg[RDX], 31, 24) * 1024;
+		p->l1_sharing = MAX(p->l1_sharing, 1);
+	}
+	if (p->l1d == 0)
+		p->l1d = 32768;
+	if (p->l1i == 0)
+		p->l1i = 32768;
 	if (p->l2 == 0) {
 		p->l2 = (uint64_t)p->cpuid_cache_size * 1024;
 		p->l2_sharing = 1;
