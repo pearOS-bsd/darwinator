@@ -455,7 +455,8 @@ macho_imgact(struct image_params *imgp)
 	if (error != 0)
 		goto out;
 	if (mi->needs_dyld) {
-		if (!darwin_dyld || !mi->has_dylinker) {
+		/* process 1 starts through its dyld also with kern.darwinator.dyld still 0: that switch says which programs of a Mac run, and process 1 is ours */
+		if ((!darwin_dyld && imgp->proc->p_pid != 1) || !mi->has_dylinker) {
 			DPRINTF("%s: refused, it needs dyld and its libraries\n", imgp->execpath != NULL ? imgp->execpath : "?");
 			/* not ours: -1 lets the next activator try; with imgact_binmisc set up for Mach-O files (binmiscctl add ... --interpreter machrun) the file runs
 			 * through machrun, otherwise the exec fails with ENOEXEC as for any unknown format */
