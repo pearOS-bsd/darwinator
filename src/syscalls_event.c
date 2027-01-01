@@ -35,6 +35,8 @@
 #include <sys/signalvar.h>
 #include <sys/socket.h>
 #include <sys/mbuf.h>
+#include <sys/domain.h>
+#include <sys/protosw.h>
 #include <sys/socketvar.h>
 #include <sys/stat.h>
 #include <sys/syscallsubr.h>
