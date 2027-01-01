@@ -56,6 +56,11 @@ if [ "$(sysctl -n kern.darwinator.bootstrap_system_pid 2>/dev/null)" = 0 ]; then
 	else echo "FAIL building bootdomains"; fail=1; fi
 else echo "skip bootdomains (a launchd serves the system's bootstrap port)"; fi
 
+# a refused non-blocking connect is reported later, as XNU
+if sh tests/build-c.sh $T/connrefused "" tests/c/connrefused.c; then
+	$T/connrefused || fail=1
+else echo "FAIL building connrefused"; fail=1; fi
+
 # descriptors over a Unix socket (SCM_RIGHTS) with the control message layout of Darwin
 if sh tests/build-c.sh $T/scmrights "" tests/c/scmrights.c; then
 	out="$($T/scmrights 2>&1)"; st=$?
