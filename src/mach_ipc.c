@@ -63,6 +63,7 @@
 #include "iokit_methods.h"
 #include "darwinator.h"
 #include "darwin_cpuid.h"
+#include "darwinator_uc.h"
 #include "iosurface.h"
 #include "ioreg.h"
 #include "net_xnu.h"
@@ -3551,6 +3552,8 @@ enum { IO_ENTRY, IO_CONN, IO_ITER, IO_WALK, IO_NOTE, IO_INTEREST };
 struct io_frame { uint64_t *ids; int n, pos; };
 struct ioobj {
 	int			type;
+	const struct darwinator_uc_provider *prov;	/* IO_CONN of a driver's user client */
+	void			*cookie;
 	uint64_t		node;			/* IO_ENTRY, IO_CONN, IO_INTEREST */
 	uint64_t		*ids;			/* IO_ITER, IO_NOTE: what is left to give */
 	int			n, pos, cap;
@@ -3571,6 +3574,10 @@ static bool io_ready;
 static struct nxnu_ioif io_netif[8];
 static int io_nnetif;
 
+/* the driver that serves a class of user clients (darwinator_uc.h) and how many connections it holds */
+static const struct darwinator_uc_provider *io_prov;
+static u_int io_prov_open;
+
 static void
 io_obj_free(struct ioobj *o)
 {
@@ -3580,6 +3587,10 @@ io_obj_free(struct ioobj *o)
 		return;
 	if (o->type == IO_NOTE || o->type == IO_INTEREST)
 		LIST_REMOVE(o, link);
+	if (o->prov != NULL) {
+		o->prov->close(o->cookie);
+		atomic_subtract_int(&io_prov_open, 1);
+	}
 	if (o->wake != NULL)
 		kp_unref(o->wake);
 	for (i = 0; i < o->depth; i++)
@@ -3733,6 +3744,56 @@ io_add(uint64_t key, uint64_t service, uint64_t power, uint64_t tree, const char
 		printf("darwinator: IOKit: node %s was not made\n", name);
 	else if (isnew)
 		io_published(n);
+}
+
+/* The GPU: Apple's Metal asks for IOAccelerator services, reads MetalPluginName / MetalPluginClassName and loads that driver
+ * bundle.  PearMetalDriver (github.com/pearOS-bsd/Metal), or the bundle of the driver that registered as provider. */
+static void
+io_gpu_node(void)
+{
+	const struct darwinator_uc_provider *p = io_prov;
+	uint8_t buf[256];
+	struct iob b;
+
+	iob_init(&b, buf, sizeof(buf));
+	iob_dict(&b, 2, true);
+	iob_key(&b, "MetalPluginName"); iob_str(&b, p != NULL ? p->plugin : "PearMetalDriver", false);
+	iob_key(&b, "MetalPluginClassName"); iob_str(&b, p != NULL ? p->plugin_class : "PearMTLDevice", true);
+	io_add(IO_K(IOR_KEY_GPU), IO_K(IOR_KEY_PLATFORM), 0, 0, "pear-gpu", "IOAccelerator", &b);
+}
+
+int
+darwinator_uc_register(const struct darwinator_uc_provider *p)
+{
+	int error = 0;
+
+	sx_xlock(&km_sx);
+	if (io_prov != NULL)
+		error = EBUSY;
+	else {
+		io_prov = p;
+		io_gpu_node();
+	}
+	sx_xunlock(&km_sx);
+	return (error);
+}
+
+int
+darwinator_uc_unregister(const struct darwinator_uc_provider *p)
+{
+	int error = 0;
+
+	sx_xlock(&km_sx);
+	if (io_prov != p)
+		error = ENOENT;
+	else if (io_prov_open != 0)
+		error = EBUSY;
+	else {
+		io_prov = NULL;
+		io_gpu_node();
+	}
+	sx_xunlock(&km_sx);
+	return (error);
 }
 
 /* a value of the loader's environment (SMBIOS), "" when there is none */
@@ -3939,11 +4000,7 @@ io_init(void)
 	io_add(IO_K(12), IO_K(IOR_KEY_RESOURCES), 0, 0, "AppleKeyStore", "AppleKeyStore", NULL);
 	io_add(IO_K(13), IO_K(IOR_KEY_RESOURCES), 0, 0, "IONetworkStack", "IONetworkStack", NULL);
 	/* the GPU: Apple's Metal asks for IOAccelerator services, reads MetalPluginName / MetalPluginClassName and loads that driver bundle (github.com/pearOS-bsd/Metal) */
-	iob_init(&b, buf, 2048);
-	iob_dict(&b, 2, true);
-	iob_key(&b, "MetalPluginName"); iob_str(&b, "PearMetalDriver", false);
-	iob_key(&b, "MetalPluginClassName"); iob_str(&b, "PearMTLDevice", true);
-	io_add(IO_K(IOR_KEY_GPU), IO_K(IOR_KEY_PLATFORM), 0, 0, "pear-gpu", "IOAccelerator", &b);
+	io_gpu_node();
 	/* the power planes of a Mac: IORootParent, IOPowerConnection, IOPMrootDomain (IOKit/POWER.md) */
 	iob_init(&b, buf, 2048);
 	iob_dict(&b, 6, true);
@@ -4129,8 +4186,10 @@ io_reply_in_buffer(struct ktask *t, struct kmsg *m, int id, const uint8_t *val, 
 
 /* AppleKeyStore user client: io_connect_method as MIG packs it (selector, scalars, in-band input, out-of-line input, the sizes asked for the output); the work is applekeystore.c */
 #define	AKS_MAXSC	16
+typedef int uc_call_t(void *cookie, struct thread *td, struct darwinator_uc_args *);
+
 static void
-aks_glue(struct thread *td, struct kmsg *m, int id)
+uc_marshal(struct thread *td, struct kmsg *m, int id, uc_call_t *call, void *cookie)
 {
 	uint8_t *d = m->data;
 	uint32_t sel, nsc, off, incnt, nosc_max, outcap, i, inlen;
@@ -4160,7 +4219,13 @@ aks_glue(struct thread *td, struct kmsg *m, int id)
 	}
 	nosc = nosc_max;
 	{ size_t cap = ool_out != 0 ? outcap : inbandcnt; if (cap > (1u << 20)) cap = 1u << 20; out = malloc(cap + 8, M_DARWIN_IPC, M_WAITOK | M_ZERO); outlen = (uint32_t)cap; }
-	kr = darwin_aks_call(td, sel, sc, nsc, in, inlen, osc, &nosc, out, &outlen);
+	{
+		struct darwinator_uc_args a = { sel, sc, nsc, in, inlen, osc, nosc, out, outlen };
+
+		kr = call(cookie, td, &a);
+		nosc = MIN(a.nscalars_out, nosc);
+		outlen = MIN(a.outlen, outlen);
+	}
 	if (kr == 0 && ool_out != 0 && outlen > 0 && copyout(out, (void *)(uintptr_t)ool_out, outlen) != 0) kr = (int)0xe00002c1;
 	if (kr != 0) { mig_reply(NULL, m, id, kr, NULL, NULL, 0, NULL, 0); goto done; }
 	{	uint32_t inb = ool_out != 0 ? 0 : outlen;
@@ -4174,6 +4239,13 @@ aks_glue(struct thread *td, struct kmsg *m, int id)
 done:
 	if (ool_in_size != 0) free(in, M_DARWIN_IPC);
 	free(out, M_DARWIN_IPC);
+}
+
+static int
+aks_call(void *cookie __unused, struct thread *td, struct darwinator_uc_args *a)
+{
+	return (darwin_aks_call(td, a->selector, __DECONST(uint64_t *, a->scalars), a->nscalars, __DECONST(uint8_t *, a->in),
+	    a->inlen, a->scalars_out, &a->nscalars_out, a->out, &a->outlen));
 }
 
 /* IOSurfaceRoot user client: the request of io_connect_method as MIG packs it (iosurface.c does the work) */
@@ -4516,12 +4588,17 @@ static const struct io_ucrow {
 	    "com.apple.hid.system.user-access-service" },
 };
 
+/* the row of the registered driver's class (darwinator_uc.h): its open decides the types */
+static const struct io_ucrow io_prov_row = { NULL, 0, UINT32_MAX, IOK_BADARG, 0 };
+
 /* The row of a service class and connection type; NULL: no user client, *err is what IOServiceOpen answers. */
 static const struct io_ucrow *
 io_uc_row(const char *cls, uint32_t type, int *err)
 {
 	u_int i;
 
+	if (io_prov != NULL && strcmp(cls, io_prov->cls) == 0)
+		return (&io_prov_row);
 	for (i = 0; i < nitems(io_uc); i++)
 		if (strcmp(cls, io_uc[i].cls) == 0 && type >= io_uc[i].type && type - io_uc[i].type < io_uc[i].ntype)
 			return (&io_uc[i]);
@@ -4842,9 +4919,22 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 			uc = NULL;
 			err = (int)0xe00002bd /* kIOReturnNoMemory */;
 		}
-		np = uc != NULL ? io_new_obj(IO_CONN, node->id) : NULL;
-		if (np != NULL)
+		np = NULL;
+		if (uc == &io_prov_row) {			/* a driver's client: it says which types open */
+			const struct darwinator_uc_provider *p = io_prov;
+			void *cookie = NULL;
+
+			if ((err = p->open(curthread, type, &cookie)) == 0) {
+				np = io_new_obj(IO_CONN, node->id);
+				((struct ioobj *)np->io)->prov = p;
+				((struct ioobj *)np->io)->cookie = cookie;
+				((struct ioobj *)np->io)->opts = type;
+				atomic_add_int(&io_prov_open, 1);
+			}
+		} else if (uc != NULL) {
+			np = io_new_obj(IO_CONN, node->id);
 			((struct ioobj *)np->io)->opts = type;
+		}
 		r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 		r->data = rd = malloc(52, M_DARWIN_IPC, M_WAITOK | M_ZERO);
 		r->size = 52;
@@ -4869,13 +4959,22 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		const struct io_ucrow *uc;
 		uint32_t sel;
 
-		if (o == NULL || o->type != IO_CONN || node == NULL || (uc = io_uc_row(node->cls, o->opts, NULL)) == NULL) break;
+		if (o == NULL || o->type != IO_CONN || node == NULL) break;
+		if (id == 2865 && o->prov != NULL) {
+			const struct darwinator_uc_provider *prov = o->prov;
+			void *cookie = o->cookie;
+
+			/* a driver's method may sleep (a completion wait): not under the lock of all Mach IPC.  The request holds its ports. */
+			uc_marshal(curthread, m, id, prov->method, cookie, true);
+			return;
+		}
+		if ((uc = io_uc_row(node->cls, o->opts, NULL)) == NULL) break;
 		if (id == 2865 && strcmp(node->cls, "IOSurfaceRoot") == 0) {
 			iosurf_method(curthread, m, id);
 			return;
 		}
 		if (id == 2865 && strcmp(node->cls, "AppleKeyStore") == 0) {
-			aks_glue(curthread, m, id);
+			uc_marshal(curthread, m, id, aks_call, NULL, false);
 			return;
 		}
 		if (id == 2865 && strcmp(node->cls, "IOPMrootDomain") == 0) {
