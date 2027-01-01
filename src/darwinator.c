@@ -21,8 +21,8 @@
 #include "net_xnu.h"
 #include "darwin_fsevents.h"
 
-extern char darwin_sandbox_sentinel[16];	/* syscalls_more.c */
-extern char darwin_bootsession_uuid[37];	/* syscalls_more.c */
+extern char darwin_sandbox_sentinel[16];	/* syscalls_sysctl.c */
+extern char darwin_bootsession_uuid[37];	/* syscalls_sysctl.c */
 #include "iosurface.h"
 
 MALLOC_DEFINE(M_DARWIN, "darwinator", "Mach-O loader and Darwin system call layer");

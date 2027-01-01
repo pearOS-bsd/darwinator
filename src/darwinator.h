@@ -185,6 +185,9 @@ int	darwin_fsctl(struct thread *, struct darwin_args *);	/* HFSIOC_GET_MOUNT_TIM
 void	darwin_wq_dump_all(void);
 void	darwin_dyld_syscalls_init(void);		/* syscalls_dyld.c */
 void	darwin_proc_syscalls_init(void);		/* syscalls_proc.c */
+int	darwin_sysctl(struct thread *, struct darwin_args *);	/* syscalls_sysctl.c */
+int	darwin_sysctlbyname(struct thread *, struct darwin_args *);
+int	darwin_fcntl(struct thread *, struct darwin_args *);	/* syscalls_fcntl.c */
 int	darwin_sysctl_proc(struct thread *, int *, u_int, void *, void *, bool);
 int	darwin_sysctl_procargs2(struct thread *, int, void *, void *);
 void	darwin_compat_syscalls_init(void);		/* syscalls_compat.c */

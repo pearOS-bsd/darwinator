@@ -83,6 +83,44 @@ struct darwin_stat64 {
 #define	DARWIN_F_GLOBAL_NOCACHE	55
 #define	DARWIN_F_NODIRECT	62
 #define	DARWIN_F_DUPFD_CLOEXEC	67
+#define	DARWIN_F_FLUSH_DATA	40
+#define	DARWIN_F_PREALLOCATE	42
+#define	DARWIN_F_SETSIZE	43
+#define	DARWIN_F_RDADVISE	44
+#define	DARWIN_F_LOG2PHYS	49
+#define	DARWIN_F_GETPROTECTIONCLASS 63
+#define	DARWIN_F_SETPROTECTIONCLASS 64
+#define	DARWIN_F_LOG2PHYS_EXT	65
+#define	DARWIN_F_SETNOSIGPIPE	73
+#define	DARWIN_F_GETNOSIGPIPE	74
+#define	DARWIN_F_SINGLE_WRITER	76
+#define	DARWIN_F_BARRIERFSYNC	85
+#define	DARWIN_F_PUNCHHOLE	99
+#define	DARWIN_F_GETPATH_NOFIRMLINK 102
+#define	DARWIN_F_NOCACHE_EXT	112
+#define	DARWIN_F_PEOFPOSMODE	3
+#define	DARWIN_F_VOLPOSMODE	4
+
+struct darwin_fstore {			/* fstore_t, 32 bytes */
+	uint32_t	fst_flags;
+	int32_t		fst_posmode;
+	int64_t		fst_offset, fst_length, fst_bytesalloc;
+};
+
+struct darwin_fpunchhole {		/* fpunchhole_t, 24 bytes */
+	uint32_t	fp_flags, reserved;
+	int64_t		fp_offset, fp_length;
+};
+
+struct darwin_radvisory {		/* struct radvisory, 16 bytes */
+	int64_t		ra_offset;
+	int32_t		ra_count;
+};
+
+struct darwin_log2phys {		/* struct log2phys, 20 bytes (packed to 4) */
+	uint32_t	l2p_flags;
+	int64_t		l2p_contigbytes, l2p_devoffset;
+} __attribute__((packed, aligned(4)));
 
 /* struct flock of Darwin: no l_sysid */
 struct darwin_flock {

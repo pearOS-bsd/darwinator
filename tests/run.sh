@@ -39,6 +39,14 @@ if sh tests/build-c.sh $T/syscalls "" tests/c/syscalls.c; then
 	[ $st -eq 0 ] && echo "ok   syscalls (the other BSD calls)" || { echo "FAIL syscalls: $st failure(s)"; fail=1; }
 else echo "FAIL building syscalls"; fail=1; fi
 
+# the sysctls of the machine and the fcntl commands on files (the same source runs on a Mac: tests/c/sysctlfcntl.c)
+if sh tests/build-c.sh $T/sysctlfcntl "" tests/c/sysctlfcntl.c; then
+	out="$($T/sysctlfcntl 2>&1)"; st=$?
+	echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+	echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+	[ $st -eq 0 ] && echo "ok   sysctlfcntl (hw.*, machdep.*, vm.*, kern.*, F_PREALLOCATE, F_PUNCHHOLE ...)" || { echo "FAIL sysctlfcntl: $st failure(s)"; fail=1; }
+else echo "FAIL building sysctlfcntl"; fail=1; fi
+
 # posix_spawn (Darwin syscall 244) asked for by an application
 if sh tests/build-c.sh $T/spawn "" tests/c/spawn.c; then
 	out="$($T/spawn 2>&1)"; st=$?
