@@ -1792,6 +1792,11 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 	 * the Mac answers 0 there too, but HIToolbox's TISFileInterrogator, with that answer for /System, /Library, "Input Methods" (getattrlist cmn 60600aa dir 5 file 1 NOFOLLOW, extended), takes the
 	 * path that scans the input method folders and ignores com.apple.IntlDataCache.le (243 sources, no palette: Edit > Emoji & Symbols finds no Character Palette); with EINVAL, as before 5acba4e,
 	 * it uses the cache (318 sources, as on the Mac).  What the Mac's TIS compares with the cache there is not known (bisect of 2026-12-20: tests/c/syscalls.c, docs INPUT-METHODS.md). */
+	if ((al.volattr & DA_VOL_NAME) && da_is_devpath(path)) {	/* devfs has no volume name: EINVAL on a Mac, and left out of the set that comes back when the caller asks for it (macOS 26.7.2) */
+		if (!(cmn & DA_CMN_RETURNED))
+			return (EINVAL);
+		al.volattr &= ~DA_VOL_NAME;
+	}
 	if (!S_ISDIR(sb.st_mode) && !(al.dirattr & ~DA_DIR_SUPPORTED)) al.dirattr = 0;
 	fndreq = (cmn & DA_CMN_RETURNED) && (cmn & DA_CMN_FNDRINFO);	/* (APFS gives no Finder info here: the Mac leaves it out of the set that comes back, but the 32 bytes are there, zero) */
 	if (fndreq) cmn &= ~DA_CMN_FNDRINFO;

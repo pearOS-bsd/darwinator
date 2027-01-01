@@ -458,6 +458,11 @@ int cmain(void)
 	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } pal = { 5, 0, 0x20 | 0x40, 0, 0, 0, 0 }; static char pb[64];
 	    r = S(SYS_getattrlist, "/tmp/dsc/a", &pal, pb, sizeof(pb), 0, 0);
 	    check("getattrlist ATTR_CMN_OBJPERMANENTID is the OBJID", r == 0 && *(unsigned *)pb == 20 && *(u64 *)(pb + 4) == *(u64 *)(pb + 12) && *(unsigned *)(pb + 4) != 0, r); }
+	/* devfs has no volume name: EINVAL, or left out of the returned set (macOS 26.7.2) */
+	{ struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } nm = { 5, 0, 0, 0x80002000u, 0, 0, 0 }, rn = { 5, 0, 0x80000000u, 0x80003000u, 0, 0, 0 };
+	  static unsigned char vb[2048];
+	  r = S(SYS_getattrlist, "/dev", &nm, vb, sizeof(vb), 0, 0); check("getattrlist /dev ATTR_VOL_NAME is EINVAL", r == -22, r);
+	  r = S(SYS_getattrlist, "/dev", &rn, vb, sizeof(vb), 0, 0); check("  with ATTR_CMN_RETURNED_ATTRS the name is left out", r == 0 && (*(unsigned *)(vb + 8) & 0x3000) == 0x1000, r == 0 ? (i64)*(unsigned *)(vb + 8) : r); }
 	  /* fsgetpath of the parent id getattrlist gave: CFURL walks up a path this way when it makes bookmark data */
 	  { struct { unsigned short n, res; unsigned cmn, vol, dir, file, fork; } pal = { 5, 0, 0x04000000, 0, 0, 0, 0 }; static char pb[64], pp[256]; int fsid[2] = { 0, 0 };
 	    r = S(SYS_getattrlist, "/tmp/dsc/a", &pal, pb, sizeof(pb), 0, 0);
