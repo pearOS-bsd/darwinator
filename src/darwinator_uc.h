@@ -26,6 +26,7 @@ struct darwinator_uc_provider {
 	const char	*cls;			/* the node's class: "IOAccelerator" */
 	const char	*plugin, *plugin_class;	/* IOAccelerator: MetalPluginName, MetalPluginClassName */
 	int		(*open)(struct thread *, uint32_t type, void **cookie);		/* an IOReturn */
+	/* called without darwinator's lock: it may sleep.  open and close are called under it and may not wait long. */
 	int		(*method)(void *cookie, struct thread *, struct darwinator_uc_args *);
 	void		(*close)(void *cookie);
 };

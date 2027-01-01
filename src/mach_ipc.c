@@ -4189,7 +4189,7 @@ io_reply_in_buffer(struct ktask *t, struct kmsg *m, int id, const uint8_t *val, 
 typedef int uc_call_t(void *cookie, struct thread *td, struct darwinator_uc_args *);
 
 static void
-uc_marshal(struct thread *td, struct kmsg *m, int id, uc_call_t *call, void *cookie)
+uc_marshal(struct thread *td, struct kmsg *m, int id, uc_call_t *call, void *cookie, bool unlock)
 {
 	uint8_t *d = m->data;
 	uint32_t sel, nsc, off, incnt, nosc_max, outcap, i, inlen;
@@ -4222,7 +4222,11 @@ uc_marshal(struct thread *td, struct kmsg *m, int id, uc_call_t *call, void *coo
 	{
 		struct darwinator_uc_args a = { sel, sc, nsc, in, inlen, osc, nosc, out, outlen };
 
+		if (unlock)
+			sx_xunlock(&km_sx);
 		kr = call(cookie, td, &a);
+		if (unlock)
+			sx_xlock(&km_sx);
 		nosc = MIN(a.nscalars_out, nosc);
 		outlen = MIN(a.outlen, outlen);
 	}
