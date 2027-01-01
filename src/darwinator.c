@@ -161,6 +161,18 @@ darwin_sysvec_init(struct sysentvec *native)
 	darwin_sysvec.sv_coredump = NULL;	/* a core file written with the ELF layout would be wrong */
 }
 
+/*
+ * A Mach-O file as process 1 (launchd, as on a Mac): init has no vector of its own yet, so the native one is taken
+ * from the kernel by name.  amd64 exports it (one per page table depth); arm64 keeps it static.
+ */
+#if defined(__amd64__)
+extern struct sysentvec elf64_freebsd_sysvec_la48, elf64_freebsd_sysvec_la57;
+extern int la57;
+#define	DARWIN_KERNEL_SYSVEC	(la57 ? &elf64_freebsd_sysvec_la57 : &elf64_freebsd_sysvec_la48)
+#else
+#define	DARWIN_KERNEL_SYSVEC	NULL
+#endif
+
 /* called by the image activator for every Mach-O file, before it uses darwin_sysvec */
 int
 darwin_runtime_init(void)
@@ -173,7 +185,9 @@ darwin_runtime_init(void)
 	sx_xlock(&darwin_runtime_sx);
 	if (darwin_runtime_ready == 0) {
 		native = initproc->p_sysent;
-		if (native->sv_table == NULL) {	/* a Mach-O file as the very first program: there is no native vector yet */
+		if (native->sv_table == NULL)	/* a Mach-O file as the very first program */
+			native = DARWIN_KERNEL_SYSVEC;
+		if (native == NULL) {
 			printf("darwinator: init has no system call vector yet, Mach-O files cannot run\n");
 			error = ENOEXEC;
 		} else {
