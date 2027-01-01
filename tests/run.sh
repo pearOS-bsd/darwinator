@@ -68,6 +68,13 @@ if sh tests/build-c.sh $T/scmrights "" tests/c/scmrights.c; then
 	[ $st -eq 0 ] && echo "ok   scmrights (sendmsg/recvmsg control data)" || { echo "FAIL scmrights: status $st"; fail=1; }
 else echo "FAIL building scmrights"; fail=1; fi
 
+# who is at the other end of a Unix socket (LOCAL_PEERPID, LOCAL_PEERCRED: the window server's peer check)
+if sh tests/build-c.sh $T/peerpid "" tests/c/peerpid.c; then
+	out="$($T/peerpid 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   peerpid (LOCAL_PEERPID, LOCAL_PEERCRED)" || { echo "FAIL peerpid: status $st"; fail=1; }
+else echo "FAIL building peerpid"; fail=1; fi
+
 # the network interface of XNU (sysctl PF_ROUTE, interface ioctls, routing socket, kernel events, socket options): src/net_xnu_*.c
 if sh tests/build-c.sh $T/netxnu "" tests/c/netxnu.c; then
 	out="$($T/netxnu 2>&1)"; st=$?
