@@ -1133,6 +1133,15 @@ darwin_sigaction(struct thread *td, struct darwin_args *uap)
 	error = kern_sigaction(td, sig, np, &oact, 0);
 	if (error != 0)
 		return (error);
+#ifdef __amd64__
+	if (sig == SIGBUS && np != NULL)
+		darwin_bus_catch(td->td_proc);
+#endif
+	if (oact.sa_handler == (void (*)(int))DARWIN_EXC_CATCHER) {	/* ours, not the program's: it has the default */
+		oact.sa_handler = SIG_DFL;
+		oact.sa_flags = 0;
+		SIGEMPTYSET(oact.sa_mask);
+	}
 	if (uap->a[2] != 0) {
 		dold.handler = (uint64_t)oact.sa_handler;
 		dold.mask = mask_to_darwin(&oact.sa_mask);

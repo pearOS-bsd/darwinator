@@ -113,6 +113,7 @@ bool	darwin_qtn_no_setxattr(struct thread *, const char *);
 /* the handler of the signals of faults when the process has Mach exception handlers (mach_ipc.c: darwin_exc_catch, darwin_exc_raise) */
 #define	DARWIN_EXC_CATCHER	((sig_t)(uintptr_t)0xda55e1c0)
 int	darwin_exc_raise(struct thread *, ksiginfo_t *);
+void	darwin_bus_catch(struct proc *);	/* darwin_amd64.c: SIGBUS of a Darwin process goes through darwin_sendsig (a general protection fault is SIGSEGV) */
 void	darwin_sigframe_init(struct sysentvec *);	/* per architecture: the signal frame in Darwin's layout (amd64) */
 void	darwin_machdep_syscalls_init(void);		/* per architecture */
 void	darwin_commpage_init(void);			/* per architecture: the "comm page" that Darwin maps in every process (amd64) */

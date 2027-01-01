@@ -53,6 +53,7 @@
 #include <vm/vm_extern.h>
 #ifdef __amd64__
 #include <machine/psl.h>
+#include <machine/trap.h>
 #endif
 #include <sys/sysent.h>
 #include <sys/sysproto.h>
@@ -5400,7 +5401,7 @@ darwin_exc_raise(struct thread *td, ksiginfo_t *ksi)
 	st[0] = tf->tf_rax; st[1] = tf->tf_rbx; st[2] = tf->tf_rcx; st[3] = tf->tf_rdx; st[4] = tf->tf_rdi; st[5] = tf->tf_rsi; st[6] = tf->tf_rbp; st[7] = tf->tf_rsp;
 	st[8] = tf->tf_r8; st[9] = tf->tf_r9; st[10] = tf->tf_r10; st[11] = tf->tf_r11; st[12] = tf->tf_r12; st[13] = tf->tf_r13; st[14] = tf->tf_r14; st[15] = tf->tf_r15;
 	st[16] = tf->tf_rip; st[17] = tf->tf_rflags; st[18] = tf->tf_cs; st[19] = 0; st[20] = 0;
-	code0 = ksi->ksi_signo == SIGSEGV || ksi->ksi_signo == SIGBUS ? (ksi->ksi_code == SEGV_ACCERR ? 2 /* KERN_PROTECTION_FAILURE */ : 1 /* KERN_INVALID_ADDRESS */) : (ksi->ksi_signo == SIGTRAP ? 2 /* EXC_I386_BPT */ : 1 /* EXC_I386_INVOP, EXC_I386_DIV */);
+	code0 = ksi->ksi_trapno == T_PROTFLT ? 13 /* EXC_I386_GPFLT */ : ksi->ksi_signo == SIGSEGV || ksi->ksi_signo == SIGBUS ? (ksi->ksi_code == SEGV_ACCERR ? 2 /* KERN_PROTECTION_FAILURE */ : 1 /* KERN_INVALID_ADDRESS */) : (ksi->ksi_signo == SIGTRAP ? 2 /* EXC_I386_BPT */ : 1 /* EXC_I386_INVOP, EXC_I386_DIV */);
 	nst = flavor == 7 ? 44 : 42;
 	size = 24 + 8 + 4 + 4 + (codes64 ? 16 : 8) + 4 + 4 + nst * 4;
 	m = malloc(sizeof(*m), M_DARWIN_IPC, M_WAITOK | M_ZERO);

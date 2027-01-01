@@ -137,6 +137,13 @@ if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
 else echo "FAIL building wqkill"; fail=1; fi
 
 # a thread of the workqueue pool enters user space only for a request (a spare one that did made libdispatch lose the later requests of the default queue: timers never fired; x86-64 only)
+if [ "$(uname -p)" = amd64 ]; then
+	if sh tests/build-c.sh $T/gpfault x86_64 tests/c/gpfault.c; then
+		out="$(timeout 60 $T/gpfault 2>&1)"; st=$?
+		echo "$out"
+		[ $st -eq 0 ] && echo "ok   gpfault (a general protection fault is SIGSEGV, as on macOS)" || { echo "FAIL gpfault: $st"; fail=1; }
+	else echo "FAIL building gpfault"; fail=1; fi
+fi
 if sh tests/build-c.sh $T/wqphantom "" tests/c/wqphantom.c; then
 	out="$(timeout 300 $T/wqphantom 2>&1)"; st=$?
 	echo "$out" | sed 's/^/     | /'

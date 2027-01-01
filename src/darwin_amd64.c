@@ -32,6 +32,7 @@ extern uint64_t tsc_freq;
 #include <sys/mutex.h>
 #include <sys/lock.h>
 #include <sys/signalvar.h>
+#include <machine/trap.h>
 #include "darwinator.h"
 
 #define	NARGREGS_DARWIN	6
@@ -228,6 +229,42 @@ _Static_assert(sizeof(struct darwin_mcontext64) == 712, "mcontext64 of Darwin");
 
 static void (*native_sendsig)(sig_t, ksiginfo_t *, sigset_t *);
 
+/*
+ * A general protection fault (an address that is not canonical, a privileged instruction) is SIGSEGV on macOS, with si_code 0 and no
+ * address (xnu: EXC_BAD_ACCESS / EXC_I386_GPFLT; observed on 26.7.2).  FreeBSD raises SIGBUS and has no hook of the ABI for this trap,
+ * so SIGBUS of a Darwin process is always "caught" (the sentinel catcher) and darwin_sendsig turns the signal into the right one, or
+ * ends the process with the signal's default action.  Called at exec and when the program sets SIGBUS back to the default.
+ */
+void
+darwin_bus_catch(struct proc *p)
+{
+	struct sigacts *ps = p->p_sigacts;
+	int idx = _SIG_IDX(SIGBUS);
+
+	mtx_lock(&ps->ps_mtx);
+	if (ps->ps_sigact[idx] == SIG_DFL) {
+		ps->ps_sigact[idx] = DARWIN_EXC_CATCHER;
+		SIGEMPTYSET(ps->ps_catchmask[idx]);
+		SIGDELSET(ps->ps_sigignore, SIGBUS);
+		SIGADDSET(ps->ps_sigcatch, SIGBUS);
+		SIGADDSET(ps->ps_siginfo, SIGBUS);
+		SIGADDSET(ps->ps_signodefer, SIGBUS);
+	}
+	mtx_unlock(&ps->ps_mtx);
+}
+
+/* the number of a trap as a Mac has it (the vector of x86), FreeBSD's numbers differ for these */
+static uint16_t
+darwin_trapno(int trapno)
+{
+	switch (trapno) {
+	case T_PRIVINFLT: return (6);
+	case T_PROTFLT: return (13);
+	case T_PAGEFLT: return (14);
+	}
+	return ((uint16_t)trapno);
+}
+
 static void
 darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 {
@@ -240,15 +277,32 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	struct darwin_mcontext64 *dm;
 	char *buf, *base, *xf_end, *newbase;
 	size_t len;
-	bool siginfo = SIGISMEMBER(psp->ps_siginfo, ksi->ksi_signo);
+	ksiginfo_t gp;
+	bool siginfo, redirected = false;
 	int i;
 
+	if (ksi->ksi_signo == SIGBUS && ksi->ksi_trapno == T_PROTFLT) {	/* see darwin_bus_catch */
+		gp = *ksi;
+		gp.ksi_signo = SIGSEGV;
+		gp.ksi_code = 0;
+		gp.ksi_addr = NULL;
+		ksi = &gp;
+		if (!SIGISMEMBER(psp->ps_sigcatch, SIGSEGV) || SIGISMEMBER(td->td_sigmask, SIGSEGV)) {
+			mtx_unlock(&psp->ps_mtx);
+			sigexit(td, SIGSEGV);
+			/* NOTREACHED */
+		}
+		catcher = psp->ps_sigact[_SIG_IDX(SIGSEGV)];
+		redirected = true;
+	}
+	siginfo = SIGISMEMBER(psp->ps_siginfo, ksi->ksi_signo);
 	if (catcher == DARWIN_EXC_CATCHER) {			/* a fault of a process with Mach exception handlers: the handler port gets the exception, the thread goes on with its answer */
-		int r;
+		int r = 1;
 
 		mtx_unlock(&psp->ps_mtx);
 		PROC_UNLOCK(p);
-		r = darwin_exc_raise(td, ksi);
+		if (ksi->ksi_trapno != 0)			/* a signal sent by a program is no exception */
+			r = darwin_exc_raise(td, ksi);
 		PROC_LOCK(p);
 		mtx_lock(&psp->ps_mtx);
 		if (r == 0)
@@ -258,6 +312,11 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 		/* NOTREACHED */
 	}
 	native_sendsig(catcher, ksi, mask);
+	if (redirected) {		/* the caller applies SIGBUS's mask and flags; the frame is SIGSEGV's */
+		SIGSETOR(td->td_sigmask, psp->ps_catchmask[_SIG_IDX(SIGSEGV)]);
+		if (!SIGISMEMBER(psp->ps_signodefer, SIGSEGV))
+			SIGADDSET(td->td_sigmask, SIGSEGV);
+	}
 	if (!siginfo)
 		return;
 	/* both locks are held again: let go of them for the copies, in the order that FreeBSD's sendsig does */
@@ -295,7 +354,7 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 		du->ss_flags = sf->sf_uc.uc_stack.ss_flags;
 		du->uc_mcsize = sizeof(*dm);
 		du->uc_mcontext = (uint64_t)(uintptr_t)(dbase + sizeof(*du));
-		dm->trapno = (uint16_t)mc->mc_trapno; dm->err = (uint32_t)mc->mc_err; dm->faultvaddr = mc->mc_addr;
+		dm->trapno = darwin_trapno(mc->mc_trapno); dm->err = (uint32_t)mc->mc_err; dm->faultvaddr = mc->mc_addr;
 		dm->rax = mc->mc_rax; dm->rbx = mc->mc_rbx; dm->rcx = mc->mc_rcx; dm->rdx = mc->mc_rdx; dm->rdi = mc->mc_rdi; dm->rsi = mc->mc_rsi;
 		dm->rbp = mc->mc_rbp; dm->rsp = mc->mc_rsp; dm->r8 = mc->mc_r8; dm->r9 = mc->mc_r9; dm->r10 = mc->mc_r10; dm->r11 = mc->mc_r11;
 		dm->r12 = mc->mc_r12; dm->r13 = mc->mc_r13; dm->r14 = mc->mc_r14; dm->r15 = mc->mc_r15; dm->rip = mc->mc_rip; dm->rflags = mc->mc_rflags;

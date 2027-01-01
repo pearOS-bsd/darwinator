@@ -94,6 +94,7 @@ darwin_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 #if defined(__amd64__)
 	if (imgp->auxargs != NULL)
 		td->td_frame->tf_rsp = stack;			/* dyld expects the stack pointer on the mach_header, as it is */
+	darwin_bus_catch(td->td_proc);
 #endif
 }
 
