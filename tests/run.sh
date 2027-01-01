@@ -56,6 +56,9 @@ if [ "$(sysctl -n kern.darwinator.bootstrap_system_pid 2>/dev/null)" = 0 ]; then
 	else echo "FAIL building bootdomains"; fail=1; fi
 else echo "skip bootdomains (a launchd serves the system's bootstrap port)"; fi
 
+# a Mach-O file as process 1 (tests/c/machinit.c, booted by hand from init_path): only that it builds
+if sh tests/build-c.sh $T/machinit "" tests/c/machinit.c; then echo "ok   machinit builds"; else echo "FAIL building machinit"; fail=1; fi
+
 # a refused non-blocking connect is reported later, as XNU
 if sh tests/build-c.sh $T/connrefused "" tests/c/connrefused.c; then
 	$T/connrefused || fail=1
