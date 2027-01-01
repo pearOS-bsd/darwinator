@@ -136,6 +136,13 @@ if sh tests/build-c.sh $T/wqkill "" tests/c/wqkill.c; then
 	[ $st -eq 0 ] && echo "ok   wqkill (SIGKILL of a process with parked workqueue threads)" || { echo "FAIL wqkill: $st failure(s)"; fail=1; }
 else echo "FAIL building wqkill"; fail=1; fi
 
+# a thread of the workqueue pool enters user space only for a request (a spare one that did made libdispatch lose the later requests of the default queue: timers never fired; x86-64 only)
+if sh tests/build-c.sh $T/wqphantom "" tests/c/wqphantom.c; then
+	out="$(timeout 300 $T/wqphantom 2>&1)"; st=$?
+	echo "$out" | sed 's/^/     | /'
+	[ $st -eq 0 ] && echo "ok   wqphantom (as many entries of the pool threads as requests)" || { echo "FAIL wqphantom: $st"; fail=1; }
+else echo "FAIL building wqphantom"; fail=1; fi
+
 # a thread request of a workloop that libdispatch updates while a thread of the pool judges the old one is not dropped (the first message of an XPC connection was lost; x86-64 only).
 # kern.darwinator.wq_judge_delay_us widens the window of the race to 300 us for this run
 if sh tests/build-c.sh $T/wqreq "" tests/c/wqreq.c; then

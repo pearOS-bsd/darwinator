@@ -79,6 +79,7 @@ darwin_wq_dump_deliveries(void)
 #define	WQ_KEVENT_SIZE		72			/* sizeof(struct kevent_qos_s) */
 #define	WQ_KEVENT_DATA_SIZE	(32 * 1024)
 #define	WQ_MAX_THREADS		32
+#define	WQ_NO_REQUEST		(-1)			/* wq_spawn: a thread that starts parked */
 #define	WQ_IDLE_LIFE		(5 * hz)
 #define	WQ_NREQ			128			/* workloops with a thread request, and workloops that a thread looks at (launchservicesd has more than 16: its listener did not get a thread and never answered) */
 #define	WQ_POLL			MAX(1, hz / 500)	/* 2 ms: how often a parked thread looks at its kqueue */
@@ -93,6 +94,8 @@ struct wqthr {
 	int64_t		bound;			/* the workloop that this thread is working for (0: none) */
 	int		parked;			/* in wq_park, looking for work */
 	int		ismgr;			/* this thread is the event manager of libdispatch now (there is one at a time: it takes a lock that a second one cannot) */
+	int		fresh;			/* not in user space yet: its first entry is without WQ_FLAG_THREAD_REUSE */
+	struct wqp	*w;
 };
 
 struct wqp {
@@ -248,6 +251,10 @@ qos_of_priority(uint32_t pri)
 static void
 wq_set_regs(struct thread *td, struct wqthr *t, uint64_t wqstart, uint64_t kevent_list, uint32_t flags, uint32_t nkevents, uint64_t stack_top)
 {
+	if (t->fresh) {		/* libpthread sets its structure up at the entry without the flag */
+		flags &= ~(uint32_t)WQ_FLAG_THREAD_REUSE;
+		t->fresh = 0;
+	}
 #if defined(__amd64__)
 	td->td_frame->tf_rdi = t->self;
 	td->td_frame->tf_rsi = ((uint32_t)t->tid << 8) | 0x03;
@@ -279,7 +286,10 @@ struct wq_start {
 	uint64_t	wqstart;
 	int		qos;
 	bool		mgr;			/* the event manager thread of libdispatch: it comes out with the KEVENT and EVENT_MANAGER flags and an empty list */
+	bool		park;			/* no request is behind it: it starts parked, in the kernel */
 };
+
+static void wq_parked_start(void *arg, struct trapframe *frame);
 
 static int
 wq_initthr(struct thread *td, void *thunk)
@@ -293,6 +303,11 @@ wq_initthr(struct thread *td, void *thunk)
 	if (error != 0)
 		return (error);
 	ws->t->td = td; ws->t->tid = td->td_tid;
+	if (ws->park) {
+		cpu_fork_kthread_handler(td, (void (*)(void *))wq_parked_start, ws->t);
+		return (0);
+	}
+	ws->t->fresh = 0;		/* the entry below is its first one */
 	if (ws->mgr)
 		wq_set_regs(td, ws->t, ws->wqstart, ws->t->self - (uint64_t)WQ_KEVENT_LIST_LEN * WQ_KEVENT_SIZE, WQ_FLAG_THREAD_NEWSPI | WQ_FLAG_THREAD_PRIO_QOS | WQ_FLAG_THREAD_TSD_BASE_SET | WQ_FLAG_THREAD_KEVENT | WQ_FLAG_THREAD_EVENT_MANAGER | (uint32_t)ws->qos, 0,
 		    (ws->t->self - (uint64_t)WQ_KEVENT_LIST_LEN * WQ_KEVENT_SIZE - 16 - WQ_KEVENT_DATA_SIZE) & ~0xfULL);
@@ -301,7 +316,10 @@ wq_initthr(struct thread *td, void *thunk)
 	return (0);
 }
 
-/* makes a thread of the pool (the lock is held on entry and on return) */
+/* makes a thread of the pool (the lock is held on entry and on return); with qos WQ_NO_REQUEST the thread starts parked.  As on XNU (workq_add_new_idle_thread) a thread never
+ * reaches the entry without a request, an event or the manager's role behind it: libdispatch takes each plain entry as the answer to a request of that root queue and counts it
+ * off (dgq_pending).  The spare threads went to user space at birth, the count of the default queue went below zero and its later requests were never made: a timer source on it
+ * waited until something else woke the queue (CFRunLoopRunInMode did not come back at its time-out). */
 static int
 wq_spawn(struct thread *td, struct wqp *w, int qos, bool mgr)
 {
@@ -317,6 +335,10 @@ wq_spawn(struct thread *td, struct wqp *w, int qos, bool mgr)
 		return (EAGAIN);
 	t->used = 1;
 	t->ismgr = mgr;
+	t->fresh = 1;
+	t->w = w;
+	t->bound = 0;
+	t->parked = qos == WQ_NO_REQUEST;	/* at once, so that it is counted as parked before it runs */
 	if (mgr) w->mgr = 1;
 	w->nthreads++;
 	mtx_unlock(&wq_mtx);
@@ -327,7 +349,7 @@ wq_spawn(struct thread *td, struct wqp *w, int qos, bool mgr)
 		base = td->td_retval[0];
 		t->stackaddr = base;
 		t->self = base + PAGE_SIZE + WQ_STACK_SIZE;
-		ws.t = t; ws.wqstart = w->wqstart; ws.qos = qos; ws.mgr = mgr;
+		ws.t = t; ws.wqstart = w->wqstart; ws.qos = qos; ws.mgr = mgr; ws.park = qos == WQ_NO_REQUEST;
 		error = thread_create(td, NULL, wq_initthr, &ws);
 		if (error != 0) {
 			struct munmap_args ua = { .addr = (void *)base, .len = size };
@@ -339,6 +361,7 @@ wq_spawn(struct thread *td, struct wqp *w, int qos, bool mgr)
 	if (error != 0) {
 		printf("darwinator: %s[%d]: cannot make a thread of the workqueue pool (%d)\n", td->td_proc->p_comm, td->td_proc->p_pid, error);
 		t->used = 0;
+		t->parked = 0;
 		w->nthreads--;
 	}
 	return (error);
@@ -442,7 +465,7 @@ wq_keep_spare(struct thread *td, struct wqp *w, struct wqthr *self)
 		if (&w->thr[i] != self && w->thr[i].used && w->thr[i].parked)
 			parked++;
 	if (parked == 0 && w->nthreads < WQ_MAX_THREADS && w->wqstart != 0) {
-		int error = wq_spawn(td, w, 5, false);
+		int error = wq_spawn(td, w, WQ_NO_REQUEST, false);
 
 		if (darwin_wq_trace)
 			printf("darwinator: %s[%d]: no parked thread left: a spare one (error %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, error);
@@ -749,6 +772,24 @@ wq_park(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, int ne
 	return (error);
 }
 
+/* the first run of a thread made without a request: it parks, and reaches user space when there is something for it (or never, when the process ends) */
+static void
+wq_parked_start(void *arg, struct trapframe *frame)
+{
+	struct thread *td = curthread;
+	struct wqthr *t = arg;
+	bool dying;
+
+	do {
+		if (wq_park(td, t->w, t, 0, 0, false) == EJUSTRETURN)
+			break;
+		PROC_LOCK(td->td_proc);
+		dying = (td->td_proc->p_flag & (P_WEXIT | P_SINGLE_EXIT | P_WKILLED)) != 0;
+		PROC_UNLOCK(td->td_proc);
+	} while (!dying && !curproc_sigkilled());
+	fork_return(td, frame);
+}
+
 int
 darwin_workq_open(struct thread *td, struct darwin_args *uap __unused)
 {
@@ -847,7 +888,7 @@ darwin_workq_kernreturn(struct thread *td, struct darwin_args *uap)
 				for (i = 0; i < WQ_MAX_THREADS; i++)
 					if (w->thr[i].used && w->thr[i].parked) parked++;
 				if (darwin_wq_spare && parked == 0 && w->nthreads < WQ_MAX_THREADS && w->nthreads > 0)
-					(void)wq_spawn(td, w, 5, false);
+					(void)wq_spawn(td, w, WQ_NO_REQUEST, false);
 			}
 		}
 		mtx_unlock(&wq_mtx);
@@ -910,7 +951,7 @@ darwin_wq_request(struct thread *td, int64_t id, uint64_t udata, uint32_t qos, b
 				if (w->thr[i].parked) parked++;
 			}
 		if (parked == 0 && w->nthreads < WQ_MAX_THREADS)
-			(void)wq_spawn(td, w, 5, false);
+			(void)wq_spawn(td, w, WQ_NO_REQUEST, false);
 	}
 	mtx_unlock(&wq_mtx);
 }
@@ -930,7 +971,7 @@ darwin_wq_note(struct thread *td)
 	w = wq_get(td->td_proc, true);
 	if (w != NULL && w->nthreads == 0) {
 		w->wqstart = wqstart; w->pthsize = pthsize;
-		(void)wq_spawn(td, w, 5, false);
+		(void)wq_spawn(td, w, WQ_NO_REQUEST, false);
 	} else if (w != NULL) {
 		int i;
 
