@@ -26,6 +26,8 @@
 #include <sys/signalvar.h>
 #include <sys/smp.h>
 #include <sys/socket.h>
+#include <sys/ucred.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscallsubr.h>
 #include <sys/sysctl.h>
@@ -874,12 +876,45 @@ darwin_setsockopt(struct thread *td, struct darwin_args *uap)
 	return (sys_setsockopt(td, (struct setsockopt_args *)&a));
 }
 
+/* SOL_LOCAL of Darwin: LOCAL_PEERCRED is FreeBSD's number too; LOCAL_PEERPID and LOCAL_PEEREPID are FreeBSD's LOCAL_CREDS options, so the process is taken from its xucred */
+#define	DARWIN_LOCAL_PEERPID	2
+#define	DARWIN_LOCAL_PEEREPID	3
+
+/* 1: the request was answered (*res), 0: not one of these */
+static int
+darwin_peer_pid(struct thread *td, struct darwin_args *uap, int *res)
+{
+	struct xucred xu;
+	socklen_t len, xl = sizeof(xu), dl = sizeof(int);
+	int domain, pid;
+
+	/* level 0 is IPPROTO_IP too */
+	if ((int)uap->a[1] != 0 || ((int)uap->a[2] != DARWIN_LOCAL_PEERPID && (int)uap->a[2] != DARWIN_LOCAL_PEEREPID) ||
+	    kern_getsockopt(td, (int)uap->a[0], SOL_SOCKET, SO_DOMAIN, &domain, UIO_SYSSPACE, &dl) != 0 || domain != AF_LOCAL)
+		return (0);
+	*res = copyin((void *)uap->a[4], &len, sizeof(len));
+	if (*res == 0 && len < sizeof(pid))
+		*res = EINVAL;
+	if (*res == 0)
+		*res = kern_getsockopt(td, (int)uap->a[0], 0, LOCAL_PEERCRED, &xu, UIO_SYSSPACE, &xl);
+	if (*res == 0) {
+		pid = xu.cr_pid;
+		len = sizeof(pid);
+		*res = copyout(&pid, (void *)uap->a[3], sizeof(pid));
+		if (*res == 0)
+			*res = copyout(&len, (void *)uap->a[4], sizeof(len));
+	}
+	return (1);
+}
+
 static int
 darwin_getsockopt(struct thread *td, struct darwin_args *uap)
 {
 	struct darwin_args a = *uap;
 	int res;
 
+	if (darwin_peer_pid(td, uap, &res))
+		return (res);
 	if (nxnu_sockopt(td, &a, false, &res) == 0)
 		return (res);
 	if ((int)a.a[1] == SOL_SOCKET && (int)a.a[2] == DARWIN_SO_NOSIGPIPE)
