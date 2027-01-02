@@ -20,11 +20,17 @@
 
 /* filter ids (libsandbox _filter_info) that the evaluator knows */
 enum {
-	SB_F_PATH = 1, SB_F_MOUNT_PATH = 2, SB_F_IPC_NAME = 5, SB_F_GLOBAL_NAME = 6, SB_F_LOCAL_NAME = 7, SB_F_LOCAL = 8, SB_F_REMOTE = 9,
+	SB_F_PATH = 1, SB_F_MOUNT_PATH = 2, SB_F_XATTR = 3, SB_F_IPC_NAME = 5, SB_F_GLOBAL_NAME = 6, SB_F_LOCAL_NAME = 7, SB_F_LOCAL = 8, SB_F_REMOTE = 9,
 	SB_F_CONTROL_NAME = 10, SB_F_SOCK_DOMAIN = 11, SB_F_SOCK_TYPE = 12, SB_F_SOCK_PROTOCOL = 13, SB_F_TARGET = 14,
 	SB_F_EXTENSION = 23, SB_F_EXTENSION_CLASS = 24, SB_F_PREFERENCE_DOMAIN = 28, SB_F_VNODE_TYPE = 29, SB_F_ENT_LOAD = 30,
 	SB_F_ENT_BOOL = 31, SB_F_ENT_STRING = 32, SB_F_SYSCTL_NAME = 38, SB_F_PROCESS_PATH = 39, SB_F_XPC_SERVICE_NAME = 50,
 	SB_F_SIGNING_ID = 51, SB_F_ENT_TRUE = 87, SB_F_ENT_PRESENT = 88,
+	/* matched against "name" when name_filter says so */
+	SB_F_IOKIT_ENTRY_CLASS = 17, SB_F_IOKIT_PROPERTY = 18, SB_F_IOKIT_CONNECTION = 19, SB_F_DEVICE_CONFORMS = 22,
+	SB_F_APPLEEVENT = 25, SB_F_RIGHT_NAME = 27, SB_F_FILESYSTEM_NAME = 48, SB_F_MAC_POLICY = 81,
+	/* facts of a Mac that no process or file has here: never true */
+	SB_F_SYSTEM_ATTRIBUTE = 26, SB_F_PROCESS_ATTRIBUTE = 43, SB_F_EXTENSION_ANCESTOR = 56, SB_F_FILE_ATTRIBUTE = 57,
+	SB_F_STORAGE_CLASS = 58,
 };
 
 /* who the target of a signal or of a process operation is, as (target ...) names it: a bit per value */
@@ -46,6 +52,8 @@ struct sb_request {
 	const char	*name;		/* the string of name_filter */
 	int		name_filter;	/* SB_F_GLOBAL_NAME, SB_F_IPC_NAME, SB_F_SYSCTL_NAME ... */
 	const char	*process_path;
+	const char	*xattr;		/* the name of the extended attribute */
+	const char	*ext_class;	/* the class of the extension being issued */
 	const char	*signing_id;
 	int		vnode_type;	/* vtype: 1 regular, 2 directory, 5 symlink, 6 socket, 7 fifo */
 	int		sock_domain, sock_type, sock_protocol;	/* -1: none */

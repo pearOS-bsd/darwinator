@@ -30,6 +30,7 @@
 #include <crypto/sha2/sha256.h>
 
 #include "darwinator.h"
+#include "sandbox.h"
 
 int darwin_sbx_issue(struct thread *td, const uint64_t a[7]);
 int darwin_sbx_consume(struct thread *td, const uint64_t a[3]);
@@ -120,6 +121,17 @@ darwin_sbx_issue(struct thread *td, const uint64_t a[7])
 	vput(nd.ni_vp);
 	if (error != 0)
 		goto out;
+	{
+		char *asked = tok;		/* not used yet: room for the name */
+
+		if (*leaf != '\0')
+			snprintf(asked, SBX_TOKEN_MAX, "%s/%s", strcmp(full, "/") == 0 ? "" : full, leaf);
+		else
+			strlcpy(asked, full, SBX_TOKEN_MAX);
+		if ((error = darwin_sbx_may_issue(td, cls, asked, 0)) != 0)
+			goto out;
+		memset(tok, 0, SBX_TOKEN_MAX);
+	}
 	for (p = full; *p != '\0'; p++)		/* the volume is case insensitive on a Mac: the path is lower case */
 		if (*p >= 'A' && *p <= 'Z')
 			*p += 'a' - 'A';

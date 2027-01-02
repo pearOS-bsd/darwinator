@@ -16,6 +16,7 @@ void	darwin_sbx_rele(struct darwin_sbx *);
 void	darwin_sbx_add_extension(struct darwin_sbx *, const char *cls, const char *path);
 
 /* sandbox_check(): args are those of the Sandbox call 2; true: *deny is the answer */
+int	darwin_sbx_may_issue(struct thread *td, const char *cls, const char *path, int vtype);
 bool	darwin_sbx_check_call(struct thread *, pid_t, const uint64_t a[7], bool *deny);
 /* wraps the system calls that a profile restricts; after every other table change */
 void	darwin_sbx_gate_init(void);

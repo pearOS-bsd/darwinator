@@ -11,6 +11,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/capsicum.h>
+#include <sys/conf.h>
 #include <sys/domain.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
@@ -31,6 +32,7 @@
 #include <sys/un.h>
 #include <sys/vnode.h>
 #include <netinet/in.h>
+#include <netinet/in_pcb.h>
 
 #include <machine/atomic.h>
 
@@ -41,7 +43,7 @@
 
 static MALLOC_DEFINE(M_SBX, "darwin_sandbox", "darwinator: sandbox profiles");
 
-#define	SBX_EXTENSIONS	32
+#define	SBX_EXTENSIONS	1024		/* a file picked in the Open panel is one */
 #define	SBX_CODE_MAX	(4 * 1024 * 1024)
 
 struct sbx_code {
@@ -51,6 +53,7 @@ struct sbx_code {
 };
 
 struct sbx_ext {
+	volatile u_int	refs;			/* a child shares its parent's */
 	char		cls[64];
 	char		path[MAXPATHLEN / 2];
 };
@@ -60,7 +63,7 @@ struct darwin_sbx {
 	struct sbx_code	*code;
 	char		home[256], tmpdir[256];
 	volatile u_int	next;			/* extensions in ext, which only grows */
-	struct sbx_ext	ext[SBX_EXTENSIONS];
+	struct sbx_ext	*ext[SBX_EXTENSIONS];
 };
 
 SYSCTL_DECL(_kern_darwinator);
@@ -126,6 +129,8 @@ darwin_sbx_dup(struct darwin_sbx *s)
 
 	memcpy(n, s, sizeof(*n));
 	n->next = atomic_load_acq_int(&s->next);
+	for (u_int i = 0; i < n->next; i++)
+		refcount_acquire(&n->ext[i]->refs);
 	refcount_init(&n->refs, 1);
 	refcount_acquire(&n->code->refs);
 	return (n);
@@ -144,6 +149,9 @@ darwin_sbx_rele(struct darwin_sbx *s)
 		return;
 	if (refcount_release(&s->code->refs))
 		free(s->code, M_SBX);
+	for (u_int i = 0; i < s->next; i++)
+		if (refcount_release(&s->ext[i]->refs))
+			free(s->ext[i], M_SBX);
 	free(s, M_SBX);
 }
 
@@ -153,10 +161,17 @@ darwin_sbx_add_extension(struct darwin_sbx *s, const char *cls, const char *path
 {
 	u_int n = s->next;
 
-	if (n >= SBX_EXTENSIONS)
+	struct sbx_ext *e;
+
+	for (u_int i = 0; i < n; i++)
+		if (strcmp(s->ext[i]->cls, cls) == 0 && strcmp(s->ext[i]->path, path) == 0)
+			return;
+	if (n >= SBX_EXTENSIONS || (e = malloc(sizeof(*e), M_SBX, M_NOWAIT)) == NULL)
 		return;
-	strlcpy(s->ext[n].cls, cls, sizeof(s->ext[n].cls));
-	strlcpy(s->ext[n].path, path, sizeof(s->ext[n].path));
+	refcount_init(&e->refs, 1);
+	strlcpy(e->cls, cls, sizeof(e->cls));
+	strlcpy(e->path, path, sizeof(e->path));
+	s->ext[n] = e;
 	atomic_store_rel_int(&s->next, n + 1);
 }
 
@@ -187,11 +202,11 @@ sbx_extension(void *ctx, const char *cls, const char *what)
 	size_t len;
 
 	for (i = 0; i < n; i++) {
-		if (strcmp(e->s->ext[i].cls, cls) != 0)
+		if (strcmp(e->s->ext[i]->cls, cls) != 0)
 			continue;
-		len = strlen(e->s->ext[i].path);
+		len = strlen(e->s->ext[i]->path);
 		/* the token has the path in lower case; it covers what is under it */
-		if (strncasecmp(what, e->s->ext[i].path, len) == 0 && (what[len] == 0 || what[len] == '/'))
+		if (strncasecmp(what, e->s->ext[i]->path, len) == 0 && (what[len] == 0 || what[len] == '/'))
 			return (true);
 	}
 	return (false);
@@ -263,10 +278,22 @@ sbx_dirfd(uint64_t a)
 	return ((int)a == DARWIN_AT_FDCWD_ ? AT_FDCWD : (int)a);
 }
 
+/* the type (vnode-type ...) names; a terminal is its own */
 static int
-sbx_vtype(int t)
+sbx_vtype(struct vnode *vp)
 {
-	switch (t) {
+	struct cdevsw *csw;
+	struct cdev *dev;
+	int ref;
+	bool tty;
+
+	if (vp->v_type == VCHR && (csw = devvn_refthread(vp, &dev, &ref)) != NULL) {
+		tty = (csw->d_flags & D_TTY) != 0;
+		dev_relthread(dev, ref);
+		if (tty)
+			return (0xffff);
+	}
+	switch (vp->v_type) {
 	case VREG:
 		return (1);
 	case VDIR:
@@ -330,7 +357,7 @@ sbx_canon(struct thread *td, int dirfd, const char *path, enum uio_seg seg, bool
 	NDFREE_PNBUF(&nd);
 	vp = nd.ni_vp;
 	if (leaf == NULL)
-		*type = sbx_vtype(vp->v_type);
+		*type = sbx_vtype(vp);
 	error = vn_fullpath_global(vp, &full, &freepath);
 	vrele(vp);
 	if (error != 0) {			/* no name is known (an unlinked file): judged as "/dev/null is not it" */
@@ -362,7 +389,7 @@ sbx_fdpath(struct thread *td, int fd, char *out, size_t size, int *type)
 	vp = fp->f_vnode;
 	if (fp->f_type == DTYPE_VNODE && vp != NULL) {
 		vref(vp);
-		*type = sbx_vtype(vp->v_type);
+		*type = sbx_vtype(vp);
 		if (vn_fullpath_global(vp, &full, &freepath) == 0) {
 			strlcpy(out, full, size);
 			ok = true;
@@ -435,6 +462,49 @@ sbx_open(struct darwin_sbx *s, struct thread *td, int dirfd, uint64_t upath, int
 		error = sbx_may(s, td, "file-write-data", &r, path);
 out:
 	free(path, M_TEMP);
+	return (error);
+}
+
+/* an extended attribute of a file: by path (xattr calls) or by descriptor */
+static int
+sbx_xattr(struct darwin_sbx *s, struct thread *td, const char *op, uint64_t file, bool byfd, bool follow, uint64_t uname)
+{
+	struct sb_request r;
+	char *path = malloc(SB_PATH_MAX, M_TEMP, M_WAITOK);
+	char name[128];
+	int error = 0, type = 0;
+
+	if (byfd ? sbx_fdpath(td, (int)file, path, SB_PATH_MAX, &type) :
+	    sbx_canon(td, AT_FDCWD, (const char *)(uintptr_t)file, UIO_USERSPACE, follow, path, SB_PATH_MAX, &type) == 0) {
+		sbx_request(&r);
+		r.path = path;
+		r.vnode_type = type;
+		if (uname != 0 && copyinstr((const void *)(uintptr_t)uname, name, sizeof(name), NULL) == 0)
+			r.xattr = name;
+		error = sbx_may(s, td, op, &r, path);
+	}
+	free(path, M_TEMP);
+	return (error);
+}
+
+/*
+ * sandbox_extension_issue_file by a sandboxed program: it may pass on only what its profile lets it issue.  0 or EPERM; sandbox_ext.c.
+ */
+int
+darwin_sbx_may_issue(struct thread *td, const char *cls, const char *path, int vtype)
+{
+	struct darwin_sbx *s;
+	struct sb_request r;
+	int error;
+
+	if (darwin_sandbox_mode == 0 || (s = darwin_macpol_sbx(td->td_proc->p_pid)) == NULL)
+		return (0);
+	sbx_request(&r);
+	r.path = path;
+	r.ext_class = cls;
+	r.vnode_type = vtype;
+	error = sbx_may(s, td, "file-issue-extension", &r, path);
+	darwin_sbx_rele(s);
 	return (error);
 }
 
@@ -520,6 +590,52 @@ sbx_socket_of(struct thread *td, int fd, int *domain, int *type, int *protocol)
 	}
 	fdrop(fp, td);
 	return (ok);
+}
+
+/*
+ * listen, and receiving on a datagram socket that has no peer: network-inbound on the socket's own address.  Measured on the Mac
+ * (2026): accept and receiving on a connected socket are not asked.
+ */
+static int
+sbx_inbound(struct darwin_sbx *s, struct thread *td, int fd, bool receive)
+{
+	struct file *fp;
+	struct socket *so;
+	struct inpcb *inp;
+	struct sb_request r;
+	char what[32];
+	bool ask = false;
+
+	sbx_request(&r);
+	if (fget(td, fd, &cap_no_rights, &fp) != 0)
+		return (0);
+	if (fp->f_type == DTYPE_SOCKET) {
+		so = fp->f_data;
+		r.sock_domain = so->so_proto->pr_domain->dom_family;
+		r.sock_type = so->so_type;
+		r.sock_protocol = so->so_proto->pr_protocol;
+		if ((r.sock_domain == AF_INET || r.sock_domain == AF_INET6) &&
+		    (r.sock_type == SOCK_DGRAM ? (so->so_state & SS_ISCONNECTED) == 0 : !receive && r.sock_type == SOCK_STREAM) &&
+		    (inp = sotoinpcb(so)) != NULL) {
+			ask = true;
+			r.local.valid = true;
+			r.local.family = r.sock_domain == AF_INET ? SB_NET_V4 : SB_NET_V6;
+			r.local.proto = r.sock_type == SOCK_STREAM ? SB_NET_TCP : SB_NET_UDP;
+			r.local.port = ntohs(inp->inp_lport);
+			if (r.sock_domain == AF_INET)
+				r.local.loopback = inp->inp_laddr.s_addr == INADDR_ANY ||
+				    (ntohl(inp->inp_laddr.s_addr) >> 24) == 127;
+			else
+				r.local.loopback = IN6_IS_ADDR_UNSPECIFIED(&inp->in6p_laddr) || IN6_IS_ADDR_LOOPBACK(&inp->in6p_laddr);
+			if (r.sock_domain == AF_INET6)
+				r.sock_domain = 30;
+		}
+	}
+	fdrop(fp, td);
+	if (!ask)
+		return (0);
+	snprintf(what, sizeof(what), "%s:%u", r.local.loopback ? "local" : "address", r.local.port);
+	return (sbx_may(s, td, "network-inbound", &r, what));
 }
 
 /* a Darwin sockaddr {u8 length, u8 family, ...} of the caller; local: the address is the socket's own (bind) */
@@ -627,7 +743,8 @@ sbx_simple(struct darwin_sbx *s, struct thread *td, const char *op)
 enum sbx_kind {
 	K_NONE, K_OPEN, K_OPENAT, K_OPEN_GUARDED, K_PATH, K_LPATH, K_AT, K_LAT, K_FD, K_RENAME, K_RENAMEAT, K_LINK, K_LINKAT,
 	K_SYMLINK, K_SYMLINKAT, K_CLONEAT, K_EXEC, K_SPAWN, K_FORK, K_SOCKET, K_BIND, K_CONNECT, K_CONNECTX, K_SENDTO, K_SHM_OPEN,
-	K_SHM_UNLINK, K_SEM_OPEN, K_SEM_UNLINK, K_KILL, K_SYSCTLBYNAME,
+	K_SHM_UNLINK, K_SEM_OPEN, K_SEM_UNLINK, K_KILL, K_SYSCTLBYNAME, K_XATTR, K_LXATTR, K_FXATTR, K_LISTEN, K_RECEIVE,
+	K_SENDMSG, K_EXCHANGE, K_FCLONE,
 };
 
 static const struct {
@@ -654,15 +771,18 @@ static const struct {
 	{ 34, K_PATH, "file-write-flags" }, { 35, K_FD, "file-write-flags" },
 	{ 138, K_PATH, "file-write-times" }, { 139, K_FD, "file-write-times" },
 	{ 200, K_PATH, "file-write-data" }, { 221, K_PATH, "file-write-mode" },
-	{ 234, K_PATH, "file-read-xattr" }, { 240, K_PATH, "file-read-xattr" },
-	{ 236, K_PATH, "file-write-xattr" }, { 238, K_PATH, "file-write-xattr" },
-	{ 237, K_FD, "file-write-xattr" }, { 239, K_FD, "file-write-xattr" },
+	{ 234, K_XATTR, "file-read-xattr" }, { 235, K_FXATTR, "file-read-xattr" }, { 240, K_PATH, "file-read-xattr" },
+	{ 236, K_XATTR, "file-write-xattr" }, { 238, K_LXATTR, "file-write-xattr" },
+	{ 237, K_FXATTR, "file-write-xattr" }, { 239, K_FXATTR, "file-write-xattr" },
+	{ 229, K_FD, "file-write-mode" }, { 524, K_AT, "file-write-mode" }, { 223, K_EXCHANGE }, { 517, K_FCLONE },
 	{ 61, K_PATH, "file-chroot" },
 	{ 59, K_EXEC }, { 380, K_EXEC }, { 244, K_SPAWN }, { 2, K_FORK }, { 66, K_FORK },
 	{ 97, K_SOCKET }, { 104, K_BIND }, { 98, K_CONNECT }, { 409, K_CONNECT }, { 447, K_CONNECTX },
 	{ 133, K_SENDTO }, { 413, K_SENDTO },
 	{ 266, K_SHM_OPEN }, { 267, K_SHM_UNLINK }, { 268, K_SEM_OPEN }, { 270, K_SEM_UNLINK },
 	{ 37, K_KILL }, { 274, K_SYSCTLBYNAME },
+	{ 106, K_LISTEN }, { 29, K_RECEIVE }, { 403, K_RECEIVE }, { 27, K_RECEIVE }, { 401, K_RECEIVE },
+	{ 28, K_SENDMSG }, { 402, K_SENDMSG },
 };
 
 #define	SBX_MAXCODE	600
@@ -748,6 +868,28 @@ sbx_judge(struct darwin_sbx *s, struct thread *td, u_int code, const struct darw
 		return (sbx_address(s, td, "network-outbound", (int)a[0], ep[3], (uint32_t)ep[4], false));
 	case K_SENDTO:			/* (fd, buffer, length, flags, address, address length) */
 		return (sbx_address(s, td, "network-outbound", (int)a[0], a[4], a[5], false));
+	case K_XATTR:			/* (path, name, value, size, position, options: 1 XATTR_NOFOLLOW) */
+		return (sbx_xattr(s, td, op, a[0], false, (a[5] & 1) == 0, a[1]));
+	case K_LXATTR:			/* removexattr (path, name, options) */
+		return (sbx_xattr(s, td, op, a[0], false, (a[2] & 1) == 0, a[1]));
+	case K_FXATTR:			/* (fd, name, ...) */
+		return (sbx_xattr(s, td, op, a[0], true, true, a[1]));
+	case K_EXCHANGE:		/* (path, path, options) */
+		if ((error = sbx_path(s, td, "file-write-data", AT_FDCWD, a[0], true)) != 0)
+			return (error);
+		return (sbx_path(s, td, "file-write-data", AT_FDCWD, a[1], true));
+	case K_FCLONE:			/* fclonefileat (source fd, to dirfd, to) */
+		if ((error = sbx_fd(s, td, "file-read-data", (int)a[0])) != 0)
+			return (error);
+		return (sbx_path(s, td, "file-write-create", sbx_dirfd(a[1]), a[2], false));
+	case K_LISTEN:
+		return (sbx_inbound(s, td, (int)a[0], false));
+	case K_RECEIVE:			/* recvfrom, recvmsg */
+		return (sbx_inbound(s, td, (int)a[0], true));
+	case K_SENDMSG:			/* (fd, msghdr {name, namelen, ...}, flags) */
+		if (copyin((const void *)(uintptr_t)a[1], ep, 2 * sizeof(ep[0])) != 0)
+			return (0);
+		return (sbx_address(s, td, "network-outbound", (int)a[0], ep[0], (uint32_t)ep[1], false));
 	case K_SHM_OPEN:
 		if ((a[1] & 0x200 /* O_CREAT */) != 0 &&
 		    (error = sbx_name(s, td, "ipc-posix-shm-write-create", SB_F_IPC_NAME, a[0])) != 0)

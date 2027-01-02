@@ -16,6 +16,7 @@
 #include <sys/systm.h>
 #else
 #include <string.h>
+#include <strings.h>
 #endif
 
 #include "sb_eval.h"
@@ -113,8 +114,16 @@ sb_variable(const struct sb_prof *p, const struct sb_request *r, unsigned idx, c
 	const char *name, *v;
 	size_t n, i;
 
-	if (idx >= p->nvars || r->variable == NULL || (name = sb_string(p, u16(p->vars + 2 * idx))) == NULL ||
-	    (v = r->variable(r->ctx, name)) == NULL || (n = strlen(v)) == 0 || n > len)
+	if (idx >= p->nvars || (name = sb_string(p, u16(p->vars + 2 * idx))) == NULL)
+		return (0);
+	if (strcasecmp(name, "ANY_UUID") == 0) {	/* any UUID, 8-4-4-4-12 hex digits; in a path pattern the name is in lower case */
+		for (i = 0; i < 36 && i < len; i++)
+			if (i == 8 || i == 13 || i == 18 || i == 23 ? s[i] != '-' :
+			    !((s[i] >= '0' && s[i] <= '9') || (sb_lower(s[i]) >= 'a' && sb_lower(s[i]) <= 'f')))
+				break;
+		return (i == 36 ? 36 : 0);
+	}
+	if (r->variable == NULL || (v = r->variable(r->ctx, name)) == NULL || (n = strlen(v)) == 0 || n > len)
 		return (0);
 	for (i = 0; i < n; i++)
 		if (s[i] != (fold ? sb_lower(v[i]) : v[i]))
@@ -420,9 +429,27 @@ sb_filter(const struct sb_prof *p, const struct sb_request *r, unsigned filter, 
 	case SB_F_CONTROL_NAME:
 	case SB_F_SYSCTL_NAME:
 	case SB_F_XPC_SERVICE_NAME:
+	case SB_F_IOKIT_ENTRY_CLASS:
+	case SB_F_IOKIT_PROPERTY:
+	case SB_F_IOKIT_CONNECTION:
+	case SB_F_DEVICE_CONFORMS:
+	case SB_F_APPLEEVENT:
+	case SB_F_RIGHT_NAME:
+	case SB_F_FILESYSTEM_NAME:
+	case SB_F_MAC_POLICY:
 		return (r->name != NULL && r->name_filter == (int)filter && sb_match(p, r, re, arg, r->name, false));
 	case SB_F_PREFERENCE_DOMAIN:		/* libsandbox writes the pattern in lower case, the kernel folds the name */
 		return (r->name != NULL && r->name_filter == (int)filter && sb_match(p, r, re, arg, r->name, true));
+	case SB_F_XATTR:
+		return (r->xattr != NULL && sb_match(p, r, re, arg, r->xattr, false));
+	case SB_F_EXTENSION_CLASS:
+		return (r->ext_class != NULL && sb_match(p, r, re, arg, r->ext_class, false));
+	case SB_F_SYSTEM_ATTRIBUTE:
+	case SB_F_PROCESS_ATTRIBUTE:
+	case SB_F_EXTENSION_ANCESTOR:
+	case SB_F_FILE_ATTRIBUTE:
+	case SB_F_STORAGE_CLASS:
+		return (false);
 	case SB_F_SIGNING_ID:
 		return (r->signing_id != NULL && sb_match(p, r, re, arg, r->signing_id, false));
 	case SB_F_LOCAL:
