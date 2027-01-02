@@ -1945,11 +1945,11 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 		if (al.dirattr & 0x20)		PUT64(sb.st_size);			/* DIR_DATALENGTH */
 		if (file & DA_FILE_LINKCOUNT)	PUT32(sb.st_nlink);
 		if (file & DA_FILE_TOTALSIZE)	PUT64(sb.st_size);
-		if (file & DA_FILE_ALLOCSIZE)	PUT64(sb.st_blocks * 512);
+		if (file & DA_FILE_ALLOCSIZE)	PUT64((sb.st_blocks + darwin_prealloc_blocks(sb.st_dev, sb.st_ino)) * 512);
 		if (file & DA_FILE_IOBLOCKSIZE)	PUT32(sb.st_blksize);
 		if (file & DA_FILE_DEVTYPE)	PUT32((S_ISCHR(sb.st_mode) || S_ISBLK(sb.st_mode)) ? darwin_from_dev(sb.st_rdev) : 0);	/* returned for every file (macOS 26.7.2); fts(3) reads a fixed record, without it ls -l prints garbage sizes */
 		if (file & DA_FILE_DATALENGTH)	PUT64(sb.st_size);
-		if (file & DA_FILE_DATAALLOCSIZE) PUT64(sb.st_blocks * 512);
+		if (file & DA_FILE_DATAALLOCSIZE) PUT64((sb.st_blocks + darwin_prealloc_blocks(sb.st_dev, sb.st_ino)) * 512);
 		if (al.forkattr & 0x4)		{ relref = p; p += 8; }			/* RELPATH, NOFIRMLINKPATH: attrrefs (the strings follow the fixed part) */
 		if (al.forkattr & 0x8)		PUT64(sb.st_size);			/* PRIVATESIZE */
 		if (al.forkattr & 0x10)		PUT64(darwin_file_id(&sb));	/* LINKID: CarbonCore's FSGetCatalogInfo takes the node id from it (a hard link's own id is not kept): the root is 2 as in FILEID */

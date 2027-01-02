@@ -81,7 +81,7 @@ stat32_out(const struct stat *sb, void *ubuf)
 	d.st_atimespec.tv_sec = sb->st_atim.tv_sec; d.st_atimespec.tv_nsec = sb->st_atim.tv_nsec;
 	d.st_mtimespec.tv_sec = sb->st_mtim.tv_sec; d.st_mtimespec.tv_nsec = sb->st_mtim.tv_nsec;
 	d.st_ctimespec.tv_sec = sb->st_ctim.tv_sec; d.st_ctimespec.tv_nsec = sb->st_ctim.tv_nsec;
-	d.st_size = sb->st_size; d.st_blocks = sb->st_blocks; d.st_blksize = sb->st_blksize;
+	d.st_size = sb->st_size; d.st_blocks = sb->st_blocks + darwin_prealloc_blocks(sb->st_dev, sb->st_ino); d.st_blksize = sb->st_blksize;
 	d.st_flags = sb->st_flags | darwin_nspace_flags(sb); d.st_gen = (uint32_t)sb->st_gen;
 	return (copyout(&d, ubuf, sizeof(d)));
 }
@@ -514,7 +514,7 @@ darwin_guarded_write(struct thread *td, struct darwin_args *uap)	/* (fd, guard, 
 {
 	struct write_args wa = { .fd = (int)uap->a[0], .buf = (const void *)uap->a[2], .nbyte = (size_t)uap->a[3] };
 
-	return (sys_write(td, &wa));
+	return (darwin_sys_write(td, &wa));
 }
 
 static int
@@ -522,7 +522,7 @@ darwin_guarded_pwrite(struct thread *td, struct darwin_args *uap)	/* (fd, guard,
 {
 	struct pwrite_args wa = { .fd = (int)uap->a[0], .buf = (const void *)uap->a[2], .nbyte = (size_t)uap->a[3], .offset = (off_t)uap->a[4] };
 
-	return (sys_pwrite(td, &wa));
+	return (darwin_sys_pwrite(td, &wa));
 }
 
 static int
@@ -530,7 +530,7 @@ darwin_guarded_writev(struct thread *td, struct darwin_args *uap)	/* (fd, guard,
 {
 	struct writev_args wa = { .fd = (int)uap->a[0], .iovp = (struct iovec *)uap->a[2], .iovcnt = (u_int)uap->a[3] };
 
-	return (sys_writev(td, &wa));
+	return (darwin_sys_writev(td, &wa));
 }
 
 /* ---- small ones ---- */
@@ -1119,9 +1119,9 @@ static const struct {
 	E(325, 0, sys_munlockall,	"munlockall"),
 	E(364, 3, sys_lchown,		"lchown"),
 	E(540, 4, sys_preadv,		"preadv"),
-	E(541, 4, sys_pwritev,		"pwritev"),
+	E(541, 4, darwin_sys_pwritev,		"pwritev"),
 	E(542, 4, sys_preadv,		"preadv_nocancel"),
-	E(543, 4, sys_pwritev,		"pwritev_nocancel"),
+	E(543, 4, darwin_sys_pwritev,		"pwritev_nocancel"),
 	E(255, 3, sys_semget,		"semget"),
 	E(256, 3, sys_semop,		"semop"),
 	E(259, 2, sys_msgget,		"msgget"),

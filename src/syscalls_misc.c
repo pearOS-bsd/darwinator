@@ -97,7 +97,7 @@ aio_do(struct thread *td, uint64_t ptr, int op)		/* op: 1 read, 2 write, 3 fsync
 		if (error == ESPIPE) {
 			struct write_args wa = { .fd = fd, .buf = (const void *)(uintptr_t)buf, .nbyte = nbytes };
 
-			error = sys_write(td, &wa);
+			error = darwin_sys_write(td, &wa);
 		}
 		break;
 	case 3: {

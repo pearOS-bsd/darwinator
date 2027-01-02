@@ -180,7 +180,7 @@ darwin_stat_out(struct thread *td, const struct stat *sb, void *ubuf)
 	d.st_ctimespec.tv_sec = sb->st_ctim.tv_sec;	d.st_ctimespec.tv_nsec = sb->st_ctim.tv_nsec;
 	d.st_birthtimespec.tv_sec = sb->st_birthtim.tv_sec; d.st_birthtimespec.tv_nsec = sb->st_birthtim.tv_nsec;
 	d.st_size = sb->st_size;
-	d.st_blocks = sb->st_blocks;
+	d.st_blocks = sb->st_blocks + darwin_prealloc_blocks(sb->st_dev, sb->st_ino);
 	d.st_blksize = sb->st_blksize;
 	d.st_flags = sb->st_flags | darwin_nspace_flags(sb);
 	d.st_gen = (uint32_t)sb->st_gen;
@@ -283,7 +283,7 @@ darwin_lseek(struct thread *td, struct lseek_args *uap)
 struct sysent darwin_sysent[DARWIN_NSYSCALLS] = {
 	ENTRY(1,   1, sys_exit,		AUE_EXIT),
 	ENTRY(3,   3, sys_read,		AUE_READ),
-	ENTRY(4,   3, sys_write,	AUE_WRITE),
+	ENTRY(4,   3, darwin_sys_write,	AUE_WRITE),
 	ENTRY(5,   3, darwin_open,	AUE_OPEN_RWTC),
 	ENTRY(6,   1, sys_close,	AUE_CLOSE),
 	ENTRY(10,  1, sys_unlink,	AUE_UNLINK),
@@ -303,14 +303,14 @@ struct sysent darwin_sysent[DARWIN_NSYSCALLS] = {
 	ENTRY(90,  2, sys_dup2,		AUE_DUP2),
 	ENTRY(95,  1, sys_fsync,	AUE_FSYNC),
 	ENTRY(120, 3, sys_readv,	AUE_READV),
-	ENTRY(121, 3, sys_writev,	AUE_WRITEV),
+	ENTRY(121, 3, darwin_sys_writev,	AUE_WRITEV),
 	ENTRY(136, 2, darwin_qtn_mkdir,	AUE_MKDIR),
 	ENTRY(137, 1, sys_rmdir,	AUE_RMDIR),
 	ENTRY(153, 4, sys_pread,	AUE_PREAD),
-	ENTRY(154, 4, sys_pwrite,	AUE_PWRITE),
+	ENTRY(154, 4, darwin_sys_pwrite,	AUE_PWRITE),
 	ENTRY(197, 6, darwin_mmap,	AUE_MMAP),
 	ENTRY(199, 3, darwin_lseek,	AUE_LSEEK),
-	ENTRY(201, 2, sys_ftruncate,	AUE_FTRUNCATE),
+	ENTRY(201, 2, darwin_sys_ftruncate,	AUE_FTRUNCATE),
 	ENTRY(327, 0, sys_issetugid,	AUE_ISSETUGID),
 	ENTRY(338, 2, darwin_stat64,	AUE_STAT),
 	ENTRY(339, 2, darwin_fstat64,	AUE_FSTAT),

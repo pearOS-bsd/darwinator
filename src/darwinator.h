@@ -187,6 +187,21 @@ void	darwin_dyld_syscalls_init(void);		/* syscalls_dyld.c */
 void	darwin_proc_syscalls_init(void);		/* syscalls_proc.c */
 int	darwin_sysctl(struct thread *, struct darwin_args *);	/* syscalls_sysctl.c */
 int	darwin_sysctlbyname(struct thread *, struct darwin_args *);
+/* syscalls_prealloc.c */
+extern volatile u_int darwin_vstate_count;
+int	darwin_prealloc_add(struct vnode *, off_t, struct ucred *);
+int	darwin_prealloc_transfer(struct vnode *, struct vnode *, struct ucred *);
+void	darwin_prealloc_write(struct vnode *, off_t, off_t);
+void	darwin_prealloc_resized(struct vnode *);
+int64_t	darwin_prealloc_blocks(dev_t, ino_t);
+int	darwin_global_nocache(struct vnode *, bool, struct ucred *, bool *);
+/* syscalls_fcntl.c: the writes and ftruncate of a program */
+struct write_args; struct writev_args; struct pwrite_args; struct pwritev_args; struct ftruncate_args;
+int	darwin_sys_write(struct thread *, struct write_args *);
+int	darwin_sys_writev(struct thread *, struct writev_args *);
+int	darwin_sys_pwrite(struct thread *, struct pwrite_args *);
+int	darwin_sys_pwritev(struct thread *, struct pwritev_args *);
+int	darwin_sys_ftruncate(struct thread *, struct ftruncate_args *);
 int	darwin_fcntl(struct thread *, struct darwin_args *);	/* syscalls_fcntl.c */
 int	darwin_sysctl_proc(struct thread *, int *, u_int, void *, void *, bool);
 int	darwin_sysctl_procargs2(struct thread *, int, void *, void *);

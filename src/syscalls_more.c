@@ -952,7 +952,7 @@ static const struct {
 	E(274, 6, darwin_sysctlbyname,	AUE_SYSCTL,		"sysctlbyname"),
 	/* what libSystem calls under the *_nocancel names (the same calls, a cancellation point less) */
 	E(396, 3, sys_read,		AUE_READ,		"read_nocancel"),
-	E(397, 3, sys_write,		AUE_WRITE,		"write_nocancel"),
+	E(397, 3, darwin_sys_write,		AUE_WRITE,		"write_nocancel"),
 	E(399, 1, sys_close,		AUE_CLOSE,		"close_nocancel"),
 	E(400, 4, sys_wait4,		AUE_WAIT4,		"wait4_nocancel"),
 	E(403, 6, sys_recvfrom,		AUE_RECVFROM,		"recvfrom_nocancel"),
@@ -963,10 +963,10 @@ static const struct {
 	E(408, 1, sys_fsync,		AUE_FSYNC,		"fsync_nocancel"),
 	E(409, 3, sys_connect,		AUE_CONNECT,		"connect_nocancel"),
 	E(411, 3, sys_readv,		AUE_READV,		"readv_nocancel"),
-	E(412, 3, sys_writev,		AUE_WRITEV,		"writev_nocancel"),
+	E(412, 3, darwin_sys_writev,		AUE_WRITEV,		"writev_nocancel"),
 	E(413, 6, darwin_sendto,	AUE_SENDTO,		"sendto_nocancel"),
 	E(414, 4, sys_pread,		AUE_PREAD,		"pread_nocancel"),
-	E(415, 4, sys_pwrite,		AUE_PWRITE,		"pwrite_nocancel"),
+	E(415, 4, darwin_sys_pwrite,		AUE_PWRITE,		"pwrite_nocancel"),
 	E(417, 3, sys_poll,		AUE_POLL,		"poll_nocancel"),
 #undef E
 };

@@ -11,6 +11,7 @@ typedef long long i64_;
 #ifdef __APPLE__
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -29,6 +30,10 @@ static i64_ sc_open(const char *p, int f) { return R(open(p, f, 0644)); }
 #define	sc_socket()	socket(1, 1, 0)
 #define	sc_getuid	getuid
 static i64_ sc_size(int fd) { struct stat s; return fstat(fd, &s) == 0 ? s.st_size : -1; }
+static i64_ sc_blocks(int fd) { struct stat s; return fstat(fd, &s) == 0 ? s.st_blocks : -1; }
+#define	sc_ftruncate(fd, n)	R(ftruncate(fd, n))
+#define	sc_mkfifo(p)	R(mkfifo(p, 0600))
+#define	sc_getpid	getpid
 static void finish(int n) { _exit(n); }
 #else
 #include "dsys.h"
@@ -44,6 +49,10 @@ static i64_ sc_sysctl(int *mib, int n, void *old, u64_ *len) { return dsys(202, 
 #define	sc_socket()	dsys(97, 1, 1, 0, 0, 0, 0)
 #define	sc_getuid()	dsys(SYS_getuid, 0, 0, 0, 0, 0, 0)
 static i64_ sc_size(int fd) { struct dstat64 s; return dsys(339 /* fstat64 */, fd, (i64)&s, 0, 0, 0, 0) == 0 ? s.st_size : -1; }
+static i64_ sc_blocks(int fd) { struct dstat64 s; return dsys(339, fd, (i64)&s, 0, 0, 0, 0) == 0 ? s.st_blocks : -1; }
+#define	sc_ftruncate(fd, n)	dsys(201, fd, n, 0, 0, 0, 0)
+#define	sc_mkfifo(p)	dsys(132, (i64)(p), 0600, 0, 0, 0, 0)
+#define	sc_getpid()	dsys(20, 0, 0, 0, 0, 0, 0)
 static void finish(int n) { dsys(SYS_exit, n, 0, 0, 0, 0, 0); }
 #endif
 
@@ -166,6 +175,56 @@ numeric(const char *what, int a, int b, u64_ size)
 }
 
 #ifdef __x86_64__
+static int
+nametomib(const char *name, int *mib)
+{
+#ifdef __APPLE__
+	size_t l = 10;
+
+	return sysctlnametomib(name, mib, &l) == 0 ? (int)l : 0;
+#else
+	int nm[2] = { 0, 3 };
+	u64_ n = 10 * sizeof(int);
+
+	return dsys(202, (i64)nm, 2, (i64)mib, (i64)&n, (i64)name, slen(name)) == 0 ? (int)(n / sizeof(int)) : 0;
+#endif
+}
+
+/* list a node as sysctl(8) does: { 0, 2 } the next number, { 0, 1 } its name */
+static void
+walk(const char *node, int atleast)
+{
+	int q[14], next[12], n, count = 0, inside = 1, i;
+	char name[128];
+	u64_ len;
+
+	n = node != 0 ? nametomib(node, q + 2) : 1;
+	if (node == 0)
+		q[2] = 1;		/* sysctl -a starts at kern */
+	check("sysctlnametomib of the node ", node != 0 ? node : "(all)", n > 0, n);
+	while (n > 0 && count < 5000) {
+		q[0] = 0; q[1] = 2;
+		len = sizeof(next);
+		if (sc_sysctl(q, n + 2, next, &len) != 0)
+			break;
+		n = (int)(len / sizeof(int));
+		for (i = 0; i < n; i++)
+			q[i + 2] = next[i];
+		q[1] = 1;
+		len = sizeof(name);
+		if (sc_sysctl(q, n + 2, name, &len) != 0)
+			break;
+		if (node != 0) {
+			for (i = 0; node[i] != 0 && name[i] == node[i]; i++)
+				;
+			if (node[i] != 0 || name[i] != '.')
+				break;
+		}
+		count++;
+	}
+	check("listing ", node != 0 ? node : "(all)", inside && count >= atleast && count < 5000, count);
+}
+
 static const struct { const char *name; int type; const char *fmt; } formats[] = { { "hw.cputype", 2, "I" }, { "hw.memsize", 4, "Q" },
     { "hw.machine", 3, "A" }, { "machdep.cpu.brand_string", 3, "A" }, { "machdep.cpu.feature_bits", 4, "IU" }, { "vm.loadavg", 5, "S,loadavg" },
     { "vm.swapusage", 5, "S,xsw_usage" }, { "kern.boottime", 5, "S,timeval" }, { "kern.clockrate", 5, "S,clockinfo" },
@@ -296,6 +355,40 @@ sysctls(void)
 		    r ? r : u.i[0]);
 	}
 
+	walk("hw", 60);
+	walk("machdep.cpu", 40);
+	walk("kern", 50);
+	walk(0, 150);
+
+	{	/* the comm page says the same as the sysctls */
+		const volatile unsigned char *cp = (const unsigned char *)0x7fffffe00000ULL;
+
+		get("hw.cpufamily", &len);
+		check("comm page ", "CPU family", *(const volatile unsigned *)(cp + 0x40) == (unsigned)u.i[0], *(const volatile unsigned *)(cp + 0x40));
+		get("hw.cachelinesize", &len);
+		check("comm page ", "cache line", *(const volatile unsigned short *)(cp + 0x26) == u.q[0], *(const volatile unsigned short *)(cp + 0x26));
+		get("hw.memsize", &len);
+		check("comm page ", "memory size", *(const volatile u64_ *)(cp + 0x38) == u.q[0], *(const volatile u64_ *)(cp + 0x38));
+		get("hw.ncpu", &len);
+		check("comm page ", "processors", cp[0x22] == u.i[0] && cp[0x36] == u.i[0], cp[0x22]);
+		get("hw.physicalcpu", &len);
+		check("comm page ", "physical processors", cp[0x35] == u.i[0], cp[0x35]);
+		get("hw.optional.avx2_0", &len);
+		check("comm page ", "AVX2 capability", !!(*(const volatile unsigned *)(cp + 0x20) & 0x20000000) == u.i[0], *(const volatile unsigned *)(cp + 0x20));
+	}
+#ifdef __APPLE__
+	{
+		host_basic_info_data_t hb;
+		mach_msg_type_number_t n = HOST_BASIC_INFO_COUNT;
+
+		r = host_info(mach_host_self(), HOST_BASIC_INFO, (host_info_t)&hb, &n);
+		get("hw.cpusubtype", &len);
+		check("host_info ", "CPU type and subtype", r == 0 && hb.cpu_type == 7 && hb.cpu_subtype == u.i[0], hb.cpu_subtype);
+		get("hw.physicalcpu", &len);
+		check("host_info ", "physical processors", hb.physical_cpu == u.i[0], hb.physical_cpu);
+	}
+#endif
+
 	numeric("HW_MACHINE", 6, 1, 7);
 	numeric("HW_MODEL", 6, 2, 0);
 	numeric("HW_PHYSMEM", 6, 5, 4);
@@ -379,6 +472,81 @@ fc(const char *what, i64_ r, i64_ want)
 	check("fcntl ", what, r == want, r);
 }
 
+/* F_SETNOSIGPIPE on a pipe (a named one here): the write is EPIPE and no signal, which would end the test */
+static void
+nosigpipe(void)
+{
+	const char *path = "/var/tmp/sysctlfcntl.fifo";
+	int r_, w, d;
+	i64_ r;
+
+	sc_unlink(path);
+	sc_mkfifo(path);
+	r_ = sc_open(path, 0 | 4);		/* O_RDONLY | O_NONBLOCK */
+	w = sc_open(path, 1);
+	check("", "a named pipe", r_ >= 0 && w >= 0, r_);
+	fc("F_GETNOSIGPIPE of a pipe: not set", sc_fcntl(w, 74, 0), 0);
+	fc("F_SETNOSIGPIPE of a pipe", sc_fcntl(w, 73, 1), 0);
+	fc("F_GETNOSIGPIPE of a pipe", sc_fcntl(w, 74, 0), 1);
+	d = (int)sc_fcntl(w, 0, 0);		/* F_DUPFD: the flag is the open file's */
+	fc("F_GETNOSIGPIPE of a duplicate", sc_fcntl(d, 74, 0), 1);
+	sc_close(r_);
+	r = sc_write(d, "x", 1);
+	check("", "write to a pipe without a reader is EPIPE, without a signal", r == -32, r);
+	sc_close(d);
+	sc_close(w);
+	sc_unlink(path);
+}
+
+/* F_PREALLOCATE and F_TRANSFEREXTENTS by st_blocks */
+static void
+reserved(void)
+{
+	const char *path = "/var/tmp/sysctlfcntl.res", *path2 = "/var/tmp/sysctlfcntl.res2";
+	struct fstore_ f = { 0, 3, 0, 1 << 20, -7 };
+	i64_ r, before;
+	int fd, fd2, i;
+
+	sc_unlink(path);
+	sc_unlink(path2);
+	fd = sc_open(path, 2 | 0x200);
+	r = sc_fcntl(fd, 42, &f);
+	if (r == -E_NOTSUP) {
+		out("skip F_PREALLOCATE: this file system cannot (not UFS)\n");
+		sc_close(fd);
+		sc_unlink(path);
+		return;
+	}
+	check("preallocate ", "answer", r == 0 && f.bytesalloc == 1 << 20, r);
+	check("preallocate ", "size stays 0", sc_size(fd) == 0, sc_size(fd));
+	check("preallocate ", "st_blocks counts it", sc_blocks(fd) >= 2048 && sc_blocks(fd) < 2200, sc_blocks(fd));
+	sc_fcntl(fd, 42, &f);
+	check("preallocate ", "adds up", sc_blocks(fd) >= 4096 && sc_blocks(fd) < 4400, sc_blocks(fd));
+	before = sc_blocks(fd);
+	for (i = 0; i < 8; i++)
+		sc_write(fd, data, sizeof(data));
+	check("preallocate ", "a write uses it up", sc_blocks(fd) >= before - 8 && sc_blocks(fd) <= before + 8, sc_blocks(fd));
+	sc_close(fd);
+	fd = sc_open(path, 2);
+	check("preallocate ", "stays after close", sc_blocks(fd) >= before - 8, sc_blocks(fd));
+	sc_ftruncate(fd, 65536);
+	check("preallocate ", "the same size keeps it", sc_blocks(fd) >= before - 8, sc_blocks(fd));
+	sc_ftruncate(fd, 100);
+	check("preallocate ", "a shorter size frees it", sc_blocks(fd) <= 64, sc_blocks(fd));
+	sc_fcntl(fd, 42, &f);
+	fd2 = sc_open(path2, 2 | 0x200);
+	fc("F_TRANSFEREXTENTS", sc_fcntl(fd, 110, fd2), 0);
+	check("transfer ", "the source has no more", sc_blocks(fd) <= 64, sc_blocks(fd));
+	check("transfer ", "the other file has it", sc_blocks(fd2) >= 2048 && sc_size(fd2) == 0, sc_blocks(fd2));
+	fc("F_TRANSFEREXTENTS to the same file is EINVAL", sc_fcntl(fd, 110, fd), -E_INVAL);
+	fc("F_TRANSFEREXTENTS to -1 is EINVAL", sc_fcntl(fd, 110, -1), -E_INVAL);
+	sc_unlink(path2);
+	check("preallocate ", "a removed file that is open keeps it", sc_blocks(fd2) >= 2048, sc_blocks(fd2));
+	sc_close(fd2);
+	sc_close(fd);
+	sc_unlink(path);
+}
+
 static void
 fcntls(void)
 {
@@ -451,10 +619,36 @@ fcntls(void)
 	fc("F_GETNOSIGPIPE of a socket", sc_fcntl(s, 74, 0), 1);
 	fc("an unknown command on a file is ENOTTY", sc_fcntl(fd, 200, 0), -E_NOTTY);
 	fc("an unknown command on a socket is EBADF", sc_fcntl(s, 200, 0), -E_BADF);
+	fc("F_SETPROTECTIONCLASS of class 1 is EINVAL", sc_fcntl(fd, 64, 1), -E_INVAL);
+	fc("F_GETPROTECTIONLEVEL", sc_fcntl(fd, 77, 0), 5);
+	{
+		struct { unsigned flags, reserved; i64_ offset, length; } sr = { 0, 0, 0, 4096 };
+
+		fc("F_SPECULATIVE_READ", sc_fcntl(fd, 101, &sr), 0);
+		sr.offset = -1;
+		fc("F_SPECULATIVE_READ with a negative offset", sc_fcntl(fd, 101, &sr), -E_INVAL);
+	}
+	fc("F_GLOBAL_NOCACHE answers what it was: off", sc_fcntl(fd, 55, 1), 0);
+	fc("F_GLOBAL_NOCACHE answers what it was: on", sc_fcntl(fd, 55, 1), 1);
+	fc("F_GLOBAL_NOCACHE off", sc_fcntl(fd, 55, 0), 1);
+	fc("F_GLOBAL_NOCACHE is off", sc_fcntl(fd, 55, 0), 0);
+	{	/* struct flock: start, len, pid, type, whence */
+		struct { i64_ start, len; int pid; short type, whence; } fl = { 0, 0, 0, 3 /* F_WRLCK */, 0 };
+
+		fl.pid = (int)sc_getpid();
+		fc("F_SETLK", sc_fcntl(fd, 8, &fl), 0);
+		r = sc_fcntl(fd, 66, &fl);
+		check("fcntl ", "F_GETLKPID: a process's own lock does not stop it", r == 0 && fl.type == 2, r ? r : fl.type);
+		fl.type = 3; fl.pid = 1;
+		r = sc_fcntl(fd, 66, &fl);
+		check("fcntl ", "F_GETLKPID of a process without locks", r == 0 && fl.type == 2, r ? r : fl.type);
+	}
 	sc_close(fd);
 	sc_close(ro);
 	sc_close(s);
 	sc_unlink(path);
+	nosigpipe();
+	reserved();
 }
 
 #ifdef __APPLE__

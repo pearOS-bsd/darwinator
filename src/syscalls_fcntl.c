@@ -8,6 +8,14 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/limits.h>
+#include <sys/unistd.h>
+#include <vm/vm.h>
+#include <sys/signal.h>
+#include <sys/uio.h>
+#include <sys/stat.h>
+#include <sys/signalvar.h>
+#include <sys/lockf.h>
 #include <sys/capsicum.h>
 #include <sys/fcntl.h>
 #include <sys/file.h>
@@ -28,6 +36,9 @@
 #include "darwin_abi.h"
 
 #define	DARWIN_PAGE_ALIGN	4096		/* the block of an APFS volume */
+#define	DARWIN_FNOSIGPIPE	0x40000000	/* in f_flag, where FreeBSD has nothing: F_SETNOSIGPIPE of a pipe or a file */
+
+static volatile int darwin_nosigpipe_used;
 
 /* a descriptor of a file of a file system, else EBADF (XNU: f_type != DTYPE_VNODE); the file is returned held if asked for */
 static int
@@ -49,17 +60,12 @@ darwin_fcntl_vnode(struct thread *td, int fd, struct file **fpp)
 	return (0);
 }
 
-/*
- * F_PREALLOCATE: APFS reserves blocks beyond the end of the file and leaves its size.  UFS cannot keep blocks beyond the end, so nothing is
- * reserved: the free space is checked and the answer is the one of the Mac (a later write can still find the volume full).
- */
+/* F_PREALLOCATE: blocks beyond the end of the file, its size left as it is (syscalls_prealloc.c) */
 static int
 darwin_f_preallocate(struct thread *td, int fd, void *uarg)
 {
 	struct darwin_fstore fs;
-	struct statfs *sf;
 	struct file *fp;
-	uint64_t avail;
 	int error, error2;
 
 	if ((error = darwin_fcntl_vnode(td, fd, &fp)) != 0)
@@ -74,34 +80,301 @@ darwin_f_preallocate(struct thread *td, int fd, void *uarg)
 	if (fs.fst_posmode == DARWIN_F_PEOFPOSMODE) {
 		if (fs.fst_offset != 0)
 			error = EINVAL;
-	} else if (fs.fst_posmode != DARWIN_F_VOLPOSMODE || fs.fst_offset <= 0)
-		error = EINVAL;
-	else
-		error = EINVAL;		/* a place on the volume cannot be chosen (APFS answers the same) */
+	} else
+		error = EINVAL;		/* F_VOLPOSMODE: a place on the volume cannot be chosen (APFS answers the same) */
 	if (error != 0)
 		goto out;		/* nothing is copied out */
 	if (fs.fst_length < 0)
 		error = EINVAL;
-	else if (fs.fst_length > 0) {
-		sf = malloc(sizeof(*sf), M_TEMP, M_WAITOK);
-		vfs_ref(fp->f_vnode->v_mount);
-		error = VFS_STATFS(fp->f_vnode->v_mount, sf);
-		vfs_rel(fp->f_vnode->v_mount);
-		if (error == 0) {
-			avail = td->td_ucred->cr_uid == 0 ? sf->f_bfree : (uint64_t)MAX(sf->f_bavail, 0);
-			if ((uint64_t)fs.fst_length / sf->f_bsize > avail)
-				error = ENOSPC;
-			else
-				fs.fst_bytesalloc = fs.fst_length;
-		}
-		free(sf, M_TEMP);
-	}
+	else if (fs.fst_length > 0 && (error = darwin_prealloc_add(fp->f_vnode, fs.fst_length, td->td_ucred)) == 0)
+		fs.fst_bytesalloc = fs.fst_length;
 	error2 = copyout(&fs, uarg, sizeof(fs));
 	if (error == 0)
 		error = error2;
 out:
 	fdrop(fp, td);
 	return (error);
+}
+
+/* F_TRANSFEREXTENTS(fd2): what was preallocated for one file becomes the other's */
+static int
+darwin_f_transferextents(struct thread *td, int fd, int fd2)
+{
+	struct file *fp, *fp2;
+	int error;
+
+	if (fd2 < 0)
+		return (EINVAL);
+	if ((error = darwin_fcntl_vnode(td, fd, &fp)) != 0)
+		return (error);
+	if ((error = darwin_fcntl_vnode(td, fd2, &fp2)) != 0)
+		goto out;
+	if (fp->f_vnode == fp2->f_vnode)
+		error = EINVAL;
+	else if ((fp->f_flag & FWRITE) == 0 || (fp2->f_flag & FWRITE) == 0)
+		error = EBADF;
+	else if (fp->f_vnode->v_mount != fp2->f_vnode->v_mount ||
+	    strcmp(fp->f_vnode->v_mount->mnt_vfc->vfc_name, "ufs") != 0)
+		error = ENOTSUP;
+	else
+		error = darwin_prealloc_transfer(fp->f_vnode, fp2->f_vnode, td->td_ucred);
+	fdrop(fp2, td);
+out:
+	fdrop(fp, td);
+	return (error);
+}
+
+/* F_SPECULATIVE_READ(fspecread_t *): read ahead, as F_RDADVISE; whole pages */
+static int
+darwin_f_speculative_read(struct thread *td, int fd, void *uarg)
+{
+	struct { uint32_t flags, reserved; off_t offset, length; } s;
+	int error;
+
+	if ((error = darwin_fcntl_vnode(td, fd, NULL)) != 0)
+		return (error);
+	if ((error = copyin(uarg, &s, sizeof(s))) != 0)
+		return (error);
+	if (s.offset < 0 || s.length < 0)
+		return (EINVAL);
+	if (s.length > OFF_MAX - s.offset - PAGE_SIZE)
+		return (EOVERFLOW);
+	if (s.length > 0)
+		(void)kern_posix_fadvise(td, fd, s.offset & ~(off_t)PAGE_MASK, s.length + (s.offset & PAGE_MASK), POSIX_FADV_WILLNEED);
+	return (0);
+}
+
+static int
+darwin_f_global_nocache(struct thread *td, int fd, bool on)
+{
+	struct file *fp;
+	bool was;
+	int error;
+
+	if ((error = darwin_fcntl_vnode(td, fd, &fp)) != 0)
+		return (error);
+	error = darwin_global_nocache(fp->f_vnode, on, td->td_ucred, &was);
+	if (error == 0)
+		td->td_retval[0] = was;
+	fdrop(fp, td);
+	return (error);
+}
+
+/*
+ * F_GETLKPID: the first lock of the process l_pid that would stop the described one, else l_type F_UNLCK.  lf_iteratelocks_vnode() gives the
+ * ranges of the locks (not their types): the kernel's F_GETLK on each range of that process says whether it stops the request.
+ */
+struct darwin_lkpid {
+	pid_t		pid;
+	int		n;
+	struct flock	range[32];
+};
+
+static int
+darwin_lkpid_collect(struct vnode *vp __unused, struct flock *fl, void *arg)
+{
+	struct darwin_lkpid *l = arg;
+
+	if (fl->l_sysid == 0 && fl->l_pid == l->pid && l->n < (int)nitems(l->range))
+		l->range[l->n++] = *fl;
+	return (0);
+}
+
+static int
+darwin_f_getlkpid(struct thread *td, int fd, void *uarg)
+{
+	struct darwin_lkpid *l;
+	struct darwin_flock df;
+	struct flock want, fl;
+	struct file *fp;
+	off_t end, rend, from;
+	int error, i;
+
+	if ((error = darwin_fcntl_vnode(td, fd, &fp)) != 0)
+		return (error);
+	l = malloc(sizeof(*l), M_TEMP, M_WAITOK | M_ZERO);
+	if ((error = copyin(uarg, &df, sizeof(df))) != 0)
+		goto out;
+	if ((df.l_type != F_RDLCK && df.l_type != F_WRLCK && df.l_type != F_UNLCK) || df.l_whence < SEEK_SET || df.l_whence > SEEK_END ||
+	    (df.l_whence == SEEK_SET && df.l_start < 0)) {
+		error = EINVAL;
+		goto out;
+	}
+	from = df.l_start;
+	if (df.l_whence == SEEK_CUR)
+		from += fp->f_offset;
+	else if (df.l_whence == SEEK_END) {
+		struct stat sb;
+
+		if ((error = kern_fstat(td, fd, &sb)) != 0)
+			goto out;
+		from += sb.st_size;
+	}
+	end = df.l_len == 0 ? OFF_MAX : from + df.l_len;
+	l->pid = df.l_pid;
+	if (l->pid != td->td_proc->p_pid)	/* the locks of the caller never stop it */
+		(void)lf_iteratelocks_vnode(fp->f_vnode, darwin_lkpid_collect, l);
+	for (i = 0; i < l->n; i++) {
+		rend = l->range[i].l_len == 0 ? OFF_MAX : l->range[i].l_start + l->range[i].l_len;
+		if (l->range[i].l_start >= end || rend <= from)
+			continue;
+		memset(&want, 0, sizeof(want));
+		want.l_whence = SEEK_SET;
+		want.l_type = df.l_type == F_UNLCK ? F_WRLCK : df.l_type;
+		want.l_start = MAX(from, l->range[i].l_start);
+		want.l_len = MIN(end, rend) == OFF_MAX ? 0 : MIN(end, rend) - want.l_start;
+		fl = want;
+		if (kern_fcntl(td, fd, F_GETLK, (intptr_t)&fl) == 0 && fl.l_type != F_UNLCK && fl.l_pid == l->pid) {
+			df.l_start = fl.l_start;
+			df.l_len = fl.l_len;
+			df.l_type = fl.l_type;
+			df.l_whence = SEEK_SET;
+			goto answer;
+		}
+	}
+	df.l_type = F_UNLCK;
+answer:
+	error = copyout(&df, uarg, sizeof(df));
+out:
+	free(l, M_TEMP);
+	fdrop(fp, td);
+	return (error);
+}
+
+/* F_SETNOSIGPIPE, F_GETNOSIGPIPE: a socket has SO_NOSIGPIPE; on a pipe or a file the open file gets a flag that the writes look at */
+static int
+darwin_f_nosigpipe(struct thread *td, int fd, bool set, bool on)
+{
+	struct file *fp;
+	cap_rights_t rights;
+	int error, v = on;
+	socklen_t len = sizeof(v);
+
+	if (fget(td, fd, cap_rights_init_one(&rights, CAP_FCNTL), &fp) != 0)
+		return (EBADF);
+	if (fp->f_type == DTYPE_SOCKET) {
+		if (set)
+			error = kern_setsockopt(td, fd, SOL_SOCKET, SO_NOSIGPIPE, &v, UIO_SYSSPACE, len);
+		else if ((error = kern_getsockopt(td, fd, SOL_SOCKET, SO_NOSIGPIPE, &v, UIO_SYSSPACE, &len)) == 0)
+			td->td_retval[0] = v != 0;
+	} else if (fp->f_type == DTYPE_PIPE || fp->f_type == DTYPE_FIFO || fp->f_type == DTYPE_VNODE) {
+		error = 0;
+		if (set && on) {
+			atomic_set_int(&fp->f_flag, DARWIN_FNOSIGPIPE);
+			darwin_nosigpipe_used = 1;
+		} else if (set)
+			atomic_clear_int(&fp->f_flag, DARWIN_FNOSIGPIPE);
+		else
+			td->td_retval[0] = (fp->f_flag & DARWIN_FNOSIGPIPE) != 0;
+	} else
+		error = ENOTSUP;
+	fdrop(fp, td);
+	return (error);
+}
+
+/* ---- the writes: a program's write() goes through here, for the two things that depend on the file ---- */
+
+/* off -1: at the file's place (or its end) */
+static void
+darwin_write_before(struct thread *td, int fd, off_t off, off_t len, bool *quiet)
+{
+	struct file *fp;
+
+	*quiet = false;
+	if (fget_unlocked(td, fd, &cap_no_rights, &fp) != 0)
+		return;
+	*quiet = (fp->f_flag & DARWIN_FNOSIGPIPE) != 0;
+	if (darwin_vstate_count != 0 && fp->f_type == DTYPE_VNODE && fp->f_vnode->v_type == VREG && len > 0) {
+		if (off < 0 && (fp->f_flag & O_APPEND) == 0)
+			off = foffset_get(fp);
+		darwin_prealloc_write(fp->f_vnode, off, len);
+	}
+	fdrop(fp, td);
+}
+
+static off_t
+darwin_iov_len(const struct iovec *uiov, u_int cnt)
+{
+	struct iovec iov;
+	off_t n = 0;
+	u_int i;
+
+	for (i = 0; i < cnt && i < UIO_MAXIOV; i++) {
+		if (copyin(uiov + i, &iov, sizeof(iov)) != 0 || iov.iov_len > INT32_MAX)
+			break;
+		n += iov.iov_len;
+	}
+	return (n);
+}
+
+/* run a write with SIGPIPE held back and taken away again if the write raised it: EPIPE is all the program hears */
+#define	DARWIN_WRITE(td, fd, off, len, call)	do {						\
+	sigset_t set, old;										\
+	bool quiet, pending;										\
+	int error;											\
+													\
+	if (__predict_true(!darwin_nosigpipe_used && darwin_vstate_count == 0))				\
+		return (call);										\
+	darwin_write_before(td, fd, off, len, &quiet);							\
+	if (!quiet)											\
+		return (call);										\
+	SIGEMPTYSET(set);										\
+	SIGADDSET(set, SIGPIPE);									\
+	(void)kern_sigprocmask(td, SIG_BLOCK, &set, &old, 0);						\
+	PROC_LOCK(td->td_proc);										\
+	pending = SIGISMEMBER(td->td_siglist, SIGPIPE);							\
+	PROC_UNLOCK(td->td_proc);									\
+	error = (call);											\
+	if (error == EPIPE && !pending) {								\
+		PROC_LOCK(td->td_proc);									\
+		sigqueue_delete(&td->td_sigqueue, SIGPIPE);						\
+		PROC_UNLOCK(td->td_proc);								\
+	}												\
+	(void)kern_sigprocmask(td, SIG_SETMASK, &old, NULL, 0);						\
+	return (error);											\
+} while (0)
+
+int
+darwin_sys_write(struct thread *td, struct write_args *uap)
+{
+	DARWIN_WRITE(td, uap->fd, -1, uap->nbyte, sys_write(td, uap));
+}
+
+int
+darwin_sys_writev(struct thread *td, struct writev_args *uap)
+{
+	DARWIN_WRITE(td, uap->fd, -1, darwin_iov_len(uap->iovp, uap->iovcnt), sys_writev(td, uap));
+}
+
+int
+darwin_sys_pwrite(struct thread *td, struct pwrite_args *uap)
+{
+	DARWIN_WRITE(td, uap->fd, uap->offset, uap->nbyte, sys_pwrite(td, uap));
+}
+
+int
+darwin_sys_pwritev(struct thread *td, struct pwritev_args *uap)
+{
+	DARWIN_WRITE(td, uap->fd, uap->offset, darwin_iov_len(uap->iovp, uap->iovcnt), sys_pwritev(td, uap));
+}
+
+/* ftruncate and truncate: what was preallocated goes when the file gets shorter */
+int
+darwin_sys_ftruncate(struct thread *td, struct ftruncate_args *uap)
+{
+	struct file *fp;
+	int error;
+
+	if (darwin_vstate_count != 0 && fget_unlocked(td, uap->fd, &cap_no_rights, &fp) == 0) {
+		if (fp->f_type == DTYPE_VNODE)
+			darwin_prealloc_resized(fp->f_vnode);	/* what it is before */
+		error = sys_ftruncate(td, uap);
+		if (error == 0 && fp->f_type == DTYPE_VNODE)
+			darwin_prealloc_resized(fp->f_vnode);
+		fdrop(fp, td);
+		return (error);
+	}
+	return (sys_ftruncate(td, uap));
 }
 
 static int
@@ -314,24 +587,20 @@ darwin_fcntl(struct thread *td, struct darwin_args *uap)
 		if ((error = darwin_fcntl_vnode(td, fd, NULL)) == 0)
 			td->td_retval[0] = 3;
 		return (error);
-	case DARWIN_F_SETPROTECTIONCLASS:
+	case DARWIN_F_SETPROTECTIONCLASS:	/* classes C, D and F are taken and C stays the answer, as on that Mac */
 		if ((error = darwin_fcntl_vnode(td, fd, NULL)) != 0)
 			return (error);
-		return ((int)arg >= 1 && (int)arg <= 7 ? 0 : EINVAL);
+		return ((int)arg >= 3 && (int)arg <= 5 ? 0 : EINVAL);
 	case DARWIN_F_SETNOSIGPIPE:
-	case DARWIN_F_GETNOSIGPIPE: {	/* sockets only: FreeBSD has no such flag on other files */
-		int on = (int)arg != 0;
-		socklen_t len = sizeof(on);
-
-		if (cmd == DARWIN_F_SETNOSIGPIPE)
-			error = kern_setsockopt(td, fd, SOL_SOCKET, SO_NOSIGPIPE, &on, UIO_SYSSPACE, len);
-		else {
-			error = kern_getsockopt(td, fd, SOL_SOCKET, SO_NOSIGPIPE, &on, UIO_SYSSPACE, &len);
-			if (error == 0)
-				td->td_retval[0] = on != 0;
-		}
-		return (error == ENOTSOCK ? ENOTSUP : error);
-	}
+	case DARWIN_F_GETNOSIGPIPE:	return (darwin_f_nosigpipe(td, fd, cmd == DARWIN_F_SETNOSIGPIPE, (int)arg != 0));
+	case DARWIN_F_TRANSFEREXTENTS:	return (darwin_f_transferextents(td, fd, (int)arg));
+	case DARWIN_F_SPECULATIVE_READ:	return (darwin_f_speculative_read(td, fd, (void *)uap->a[2]));
+	case DARWIN_F_GETLKPID:		return (darwin_f_getlkpid(td, fd, (void *)uap->a[2]));
+	case DARWIN_F_GLOBAL_NOCACHE:	return (darwin_f_global_nocache(td, fd, arg != 0));
+	case DARWIN_F_GETPROTECTIONLEVEL:	/* what a Mac without data protection answers */
+		if ((error = darwin_fcntl_vnode(td, fd, NULL)) == 0)
+			td->td_retval[0] = 5;
+		return (error);
 	case 59: case 61: case 98:	/* F_ADDSIGS, F_ADDFILESIGS, F_CHECK_LV: code signatures are not checked */
 		return (0);
 	case 97: {			/* F_ADDFILESIGS_RETURN(fsignatures_t *): fs_file_start comes back as the end of the signed part of the file (where the signature starts) */
@@ -346,7 +615,6 @@ darwin_fcntl(struct thread *td, struct darwin_args *uap)
 	case DARWIN_F_NOCACHE:		/* hints for the cache of the file system: nothing to do, on a file */
 	case DARWIN_F_NOCACHE_EXT:
 	case DARWIN_F_RDAHEAD:
-	case DARWIN_F_GLOBAL_NOCACHE:
 	case DARWIN_F_NODIRECT:
 	case DARWIN_F_SINGLE_WRITER:
 		return (darwin_fcntl_vnode(td, fd, NULL));
