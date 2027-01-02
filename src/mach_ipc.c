@@ -61,6 +61,7 @@
 
 #include "mach_suspend.h"
 #include "darwinator.h"
+#include "darwin_cpuid.h"
 #include "iosurface.h"
 #include "ioreg.h"
 #include "net_xnu.h"
@@ -3422,12 +3423,13 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			buf[0] = 12; buf[1] = (uint32_t)mp_ncpus; buf[2] = (uint32_t)mp_ncpus; buf[3] = (uint32_t)MIN(mem, (uint64_t)INT32_MAX + 1);
 #if defined(__amd64__)
 			buf[4] = 7;			/* CPU_TYPE_X86: what host_info says on an Intel Mac (not the 64 bit type) */
-			buf[5] = 8;			/* CPU_SUBTYPE_X86_64_H (Haswell): dyld chooses the x86_64h cache when this is 8 */
+			buf[5] = darwin_cpuinfo()->cpuid_cpu_subtype;	/* as hw.cpusubtype: 8, CPU_SUBTYPE_X86_64_H (Haswell), makes dyld choose the x86_64h cache */
 #else
 			buf[4] = 0x0100000c;		/* CPU_TYPE_ARM64 */
 #endif
 			buf[6] = 1;			/* cpu_threadtype */
-			buf[7] = (uint32_t)mp_ncpus; buf[8] = (uint32_t)mp_ncpus; buf[9] = (uint32_t)mp_ncpus; buf[10] = (uint32_t)mp_ncpus;
+			buf[7] = buf[8] = (uint32_t)(mp_ncores > 0 ? mp_ncores : mp_ncpus);	/* physical, logical */
+			buf[9] = buf[10] = (uint32_t)mp_ncpus;
 			memcpy(&buf[11], &mem, 8);
 			mig_reply_data(m, id, 0, buf, sizeof(buf));
 		}

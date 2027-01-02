@@ -35,6 +35,7 @@ extern uint64_t tsc_freq;
 #include <machine/trap.h>
 #include "darwinator.h"
 #include "mach_state.h"
+#include "darwin_cpuid.h"
 
 #define	NARGREGS_DARWIN	6
 
@@ -445,17 +446,46 @@ darwin_cpu_optional(const char *name)
 	return (-1);
 }
 
+/* _cpu_capabilities as XNU's commpage_init_cpu_capabilities makes it (cpu_capabilities.h): what the processor and the kernel really have */
+static uint64_t
+darwin_commpage_caps(void)
+{
+	static const struct { const char *name; int bit; } opt[] = {	/* hw.optional.<name> and its bit */
+		{ "mmx", 0 }, { "sse", 1 }, { "sse2", 2 }, { "sse3", 3 }, { "supplementalsse3", 8 }, { "sse4_1", 10 }, { "sse4_2", 11 },
+		{ "aes", 12 }, { "avx1_0", 24 }, { "rdrand", 25 }, { "f16c", 26 }, { "enfstrg", 27 }, { "fma", 28 }, { "avx2_0", 29 },
+		{ "bmi1", 30 }, { "bmi2", 31 }, { "rtm", 32 }, { "hle", 33 }, { "adx", 34 }, { "avx512f", 38 }, { "avx512cd", 39 },
+		{ "avx512dq", 40 }, { "avx512bw", 41 }, { "avx512ifma", 42 }, { "avx512vl", 44 } };
+	u_int r[4] = { 0, 0, 0, 0 };
+	uint64_t bits = 0x80;			/* kFastThreadLocalStorage */
+	u_int i;
+
+	if (mp_ncpus == 1)
+		bits |= 0x8000;				/* kUP */
+	bits |= (uint64_t)MIN(mp_ncpus, 255) << 16;	/* kNumCPUs */
+	bits |= cpu_clflush_line_size == 128 ? 0x40 : cpu_clflush_line_size == 32 ? 0x10 : 0x20;
+	for (i = 0; i < nitems(opt); i++)
+		if (darwin_cpu_optional(opt[i].name) == 1)
+			bits |= 1ULL << opt[i].bit;
+	if (cpu_high >= 7)
+		cpuid_count(7, 0, r);
+	if (r[1] & (1u << 18))
+		bits |= 1ULL << 35;			/* kHasRDSEED */
+	if (darwin_cpu_optional("avx512f") == 1) {
+		static const struct { u_int bit; int to; } z[] = { { 1, 43 }, { 9, 45 }, { 10, 46 }, { 11, 47 }, { 12, 48 }, { 14, 49 } };	/* of ECX */
+
+		for (i = 0; i < nitems(z); i++)
+			if (r[2] & (1u << z[i].bit))
+				bits |= 1ULL << z[i].to;
+	}
+	return (bits);
+}
+
 void
 darwin_commpage_init(void)
 {
 	/* the CPU part of the page, from a Mac, at its offsets (0x4d and 0x4e are the kernel page shift and the page shift: 12) */
 	static const struct { int off; uint8_t v[8]; } head[] = {
-		{ 0x10, { 0xaf, 0x1f, 0x04, 0xff, 0x0c, 0, 0, 0 } },		/* capabilities (64 bit) */
 		{ 0x18, { 0, 0, 0, 0, 0, 0, 0x0e, 0 } },			/* the version (14) is at 0x1e */
-		{ 0x20, { 0xaf, 0x1f, 0x04, 0xff, 0, 0, 0x40, 0 } },
-		{ 0x30, { 0, 0, 0, 0, 0x04, 0x02, 0x04, 0x01 } },
-		{ 0x38, { 0, 0, 0, 0, 0x02, 0, 0, 0 } },
-		{ 0x40, { 0x9f, 0x21, 0xfc, 0x37, 0, 0, 0, 0 } },
 		{ 0x48, { 0x01, 0, 0, 0, 0x01, 0x0c, 0x0c, 0 } },
 	};
 	int hi;
@@ -473,7 +503,20 @@ darwin_commpage_init(void)
 	memcpy(darwin_commpage, "commpage 64-bit", 16);
 	for (hi = 0; hi < (int)nitems(head); hi++)
 		memcpy(darwin_commpage + head[hi].off, head[hi].v, 8);
-	darwin_commpage[0x22] = n; darwin_commpage[0x34] = n; darwin_commpage[0x35] = n; darwin_commpage[0x36] = n;
+	{	/* the processor: the same values sysctl and host_info give */
+		uint64_t caps = darwin_commpage_caps(), mem = ptoa((uint64_t)physmem);
+		uint32_t caps32 = (uint32_t)caps, family = darwin_cpuinfo()->cpuid_cpufamily;
+		uint16_t line = (uint16_t)cpu_clflush_line_size;
+
+		memcpy(darwin_commpage + 0x10, &caps, 8);
+		memcpy(darwin_commpage + 0x20, &caps32, 4);
+		memcpy(darwin_commpage + 0x26, &line, 2);
+		memcpy(darwin_commpage + 0x38, &mem, 8);
+		memcpy(darwin_commpage + 0x40, &family, 4);
+	}
+	darwin_commpage[0x22] = n; darwin_commpage[0x34] = n; darwin_commpage[0x36] = n;
+	darwin_commpage[0x35] = (uint8_t)(mp_ncores > 0 ? mp_ncores : mp_ncpus);
+	darwin_commpage[0x37] = 1;		/* one cluster */
 	memcpy(darwin_commpage + 0x50, &base, 8);
 	memcpy(darwin_commpage + 0x58, &scale, 4);
 	memcpy(darwin_commpage + 0x5c, &shift, 4);

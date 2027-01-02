@@ -10,6 +10,9 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/jail.h>
+#include <sys/ucred.h>
 #include <sys/kernel.h>
 #include <sys/libkern.h>
 #include <sys/md5.h>
@@ -23,12 +26,14 @@
 #include <sys/filedesc.h>
 #include <sys/vmmeter.h>
 #include <sys/vnode.h>
+#include <net/vnet.h>
 #include <vm/vm.h>
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
 #include <vm/swap_pager.h>
 #ifdef __amd64__
 #include <machine/clock.h>
+#include <machine/cpufunc.h>
 #endif
 
 #include "darwinator.h"
@@ -48,7 +53,7 @@
 #define	DARWIN_OSVERSION	"25G332"
 #define	DARWIN_OSPRODUCTVERSION	"26.7.2"
 #define	DARWIN_IOSSUPPORTVERSION "26.7"
-#define	DARWIN_MODEL		"pearOS"
+#define	DARWIN_MODEL		"pearOS"	/* hw.model and hw.product where the machine is not Apple's */
 
 /* security.mac.sandbox.sentinel: the per-boot name part that libsystem_sandbox's _amkrtemp() puts in temporary file names ("<path>.sb-1892896f-XXXXXX", observed on macOS 26.7.2:
  * ".sb-" and eight hex digits).  XNU's Sandbox policy makes it at boot; here darwinator makes it when it is loaded.  Without it _amkrtemp() fails with ENOENT and every
@@ -69,7 +74,8 @@ enum {
 	V_STR, V_HOSTNAME, V_BOOTTIME, V_ZERO_TIMEVAL, V_CLOCKRATE, V_UUID, V_BOOTARGS, V_CONST, V_ARGMAX, V_MAXPROC, V_MAXFILES,
 	V_MAXFILESPERPROC, V_MAXPROCPERUID, V_MAXVNODES, V_SINGLEUSER, V_USRSTACK, V_MEMLEVEL, V_MEMPRESSURE, V_OSVARIANT, V_VMM,
 	V_NCPU, V_NCORES, V_PACKAGES, V_MEMSIZE, V_PHYSMEM, V_USERMEM, V_PAGESIZE, V_LOADAVG, V_SWAPUSAGE, V_FREEPAGES,
-	V_FREETARGET, V_TSCFREQ,
+	V_FREETARGET, V_TSCFREQ, V_BUSFREQ, V_MODEL, V_SECURELEVEL, V_PROCNAME, V_SWAPENABLED,
+	V_FBSD,		/* a number or a string of FreeBSD's tree: str is its name there */
 #ifdef __amd64__
 	V_CPU_OPTIONAL, V_VBMI, V_CPUTYPE, V_CPUSUBTYPE, V_CPUFAMILY, V_L1I, V_L1D, V_L2, V_L3, V_L2SHARE, V_L3SHARE, V_CACHECONFIG, V_CACHESIZE,
 	V_CPU_STR, V_CPU_U32, V_CPU_U64, V_CPU_XSAVE, V_CPU_THREADS, V_CPU_CORES,
@@ -80,7 +86,7 @@ enum {
 
 static const struct darwin_sysctl {
 	const char	*name;		/* NULL: only a number (a masked OID of XNU) */
-	int		mib0, mib1;	/* XNU's number, or -1: { DARWIN_CTL_NAMED, place in the table } */
+	int		mib0, mib1;	/* XNU's number, or -1: one is given at load (darwin_sysctl_number), as XNU's OID_AUTO */
 	int		how, value;
 	const char	*str;
 	uint64_t	arg;		/* V_CONST: the number; V_CPU_*: the offset in struct darwin_cpuinfo */
@@ -91,6 +97,7 @@ static const struct darwin_sysctl {
 #define	INTV(n, a, b, v)	{ n, a, b, S_INT, v, NULL, 0 }
 #define	NUMV(n, a, b, v)	{ n, a, b, S_NUM, v, NULL, 0 }
 #define	RAWV(n, a, b, v)	{ n, a, b, S_RAW, v, NULL, 0 }
+#define	FBSDI(n, o)		{ n, -1, -1, S_INT, V_FBSD, o, 0 }
 	STR("kern.ostype", 1, 1, "Darwin"),
 	STR("kern.osrelease", 1, 2, DARWIN_OSRELEASE),
 	CONSTI("kern.osrevision", 1, 3, 199506),
@@ -99,9 +106,9 @@ static const struct darwin_sysctl {
 	INTV("kern.maxproc", 1, 6, V_MAXPROC),
 	INTV("kern.maxfiles", 1, 7, V_MAXFILES),
 	INTV("kern.argmax", 1, 8, V_ARGMAX),
-	CONSTI("kern.securelevel", 1, 9, 0),
+	INTV("kern.securelevel", 1, 9, V_SECURELEVEL),
 	RAWV("kern.hostname", 1, 10, V_HOSTNAME),
-	CONSTI("kern.hostid", 1, 11, 0),
+	{ "kern.hostid", 1, 11, S_INT, V_FBSD, "kern.hostid", 0 },
 	RAWV("kern.clockrate", 1, 12, V_CLOCKRATE),
 	CONSTI("kern.posix1version", 1, 17, 200112),
 	CONSTI("kern.ngroups", 1, 18, 16),
@@ -117,6 +124,23 @@ static const struct darwin_sysctl {
 	STR("kern.osversion", 1, 65, DARWIN_OSVERSION),
 	CONSTI("kern.safeboot", 1, 66, 0),
 	INTV("kern.singleuser", -1, -1, V_SINGLEUSER),
+	FBSDI("kern.aiomax", "vfs.aio.max_aio_queue"),
+	FBSDI("kern.aioprocmax", "vfs.aio.max_aio_queue_per_proc"),
+	FBSDI("kern.aiothreads", "vfs.aio.max_aio_procs"),
+	{ "kern.corefile", -1, -1, S_RAW, V_FBSD, "kern.corefile", 0 },
+	FBSDI("kern.coredump", "kern.coredump"),
+	FBSDI("kern.sugid_coredump", "kern.sugid_coredump"),
+	FBSDI("kern.num_files", "kern.openfiles"),
+	FBSDI("kern.num_vnodes", "vfs.numvnodes"),
+	FBSDI("kern.num_tasks", "kern.maxproc"),
+	FBSDI("kern.num_taskthreads", "kern.threads.max_threads_per_proc"),
+	FBSDI("kern.msgbuf", "kern.msgbufsize"),
+	FBSDI("kern.nbuf", "kern.nbuf"),
+	FBSDI("kern.ipc.maxsockbuf", "kern.ipc.maxsockbuf"),
+	FBSDI("kern.ipc.somaxconn", "kern.ipc.soacceptqueue"),
+	FBSDI("kern.ipc.nmbclusters", "kern.ipc.nmbclusters"),
+	RAWV("kern.procname", -1, -1, V_PROCNAME),
+	INTV("vm.swap_enabled", -1, -1, V_SWAPENABLED),
 	STR("kern.bootsessionuuid", -1, -1, darwin_bootsession_uuid),
 	RAWV("kern.uuid", -1, -1, V_UUID),
 	RAWV("kern.kernelcacheuuid", -1, -1, V_UUID),
@@ -150,7 +174,7 @@ static const struct darwin_sysctl {
 	CONSTI("vm.page_reusable_count", -1, -1, 0),
 
 	STR("hw.machine", 6, 1, DARWIN_MACHINE),
-	STR("hw.model", 6, 2, DARWIN_MODEL),
+	RAWV("hw.model", 6, 2, V_MODEL),
 	INTV("hw.ncpu", 6, 3, V_NCPU),
 	CONSTI("hw.byteorder", 6, 4, 1234),
 	INTV("hw.physmem", 6, 5, V_PHYSMEM),
@@ -161,7 +185,7 @@ static const struct darwin_sysctl {
 	NUMV("hw.memsize", 6, 24, V_MEMSIZE),
 	INTV("hw.activecpu", 6, 25, V_NCPU),
 	STR("hw.target", 6, 26, ""),
-	STR("hw.product", 6, 27, DARWIN_MODEL),
+	RAWV("hw.product", 6, 27, V_MODEL),
 	NUMV("hw.pagesize", -1, -1, V_PAGESIZE),	/* ... their names answer 64 bits */
 	NUMV("hw.pagesize32", -1, -1, V_PAGESIZE),
 	NUMV("hw.memsize_usable", -1, -1, V_MEMSIZE),
@@ -200,8 +224,8 @@ static const struct darwin_sysctl {
 	/* the frequency of the time stamp counter; the front side bus of an Intel Mac is a 100 MHz clock */
 	{ "hw.cpufrequency", -1, -1, S_RAW, V_TSCFREQ, NULL, 8 }, { "hw.cpufrequency_min", -1, -1, S_RAW, V_TSCFREQ, NULL, 8 },
 	{ "hw.cpufrequency_max", -1, -1, S_RAW, V_TSCFREQ, NULL, 8 }, { NULL, 6, 15, S_RAW, V_TSCFREQ, NULL, 4 },
-	{ "hw.busfrequency", -1, -1, S_RAW, V_CONST, NULL, 100000000 }, { "hw.busfrequency_min", -1, -1, S_RAW, V_CONST, NULL, 100000000 },
-	{ "hw.busfrequency_max", -1, -1, S_RAW, V_CONST, NULL, 100000000 }, CONSTI(NULL, 6, 14, 100000000),
+	NUMV("hw.busfrequency", -1, -1, V_BUSFREQ), NUMV("hw.busfrequency_min", -1, -1, V_BUSFREQ), NUMV("hw.busfrequency_max", -1, -1, V_BUSFREQ),
+	INTV(NULL, 6, 14, V_BUSFREQ),
 	{ "hw.cachelinesize", -1, -1, S_RAW, V_CONST, NULL, 64 }, CONSTI(NULL, 6, 16, 64),
 	RAWV("hw.l1icachesize", -1, -1, V_L1I), INTV(NULL, 6, 17, V_L1I),
 	RAWV("hw.l1dcachesize", -1, -1, V_L1D), INTV(NULL, 6, 18, V_L1D),
@@ -294,18 +318,63 @@ darwin_sysctl_get(struct thread *td, const struct darwin_sysctl *e, void *buf, c
 		*sizep = sizeof(clockinfo);
 		return (0);
 	}
-	case V_UUID: {			/* the UUID of this kernel build: from FreeBSD's version string, which has the build's date */
-		MD5_CTX ctx;
+	case V_UUID: {			/* the UUID of this kernel image: its build id (XNU: LC_UUID), else from the version string, which has the build's date */
 		uint8_t d[16];
+		char id[64];
+		size_t len = sizeof(id) - 1, ret = 0;
+		u_int i;
 
-		MD5Init(&ctx);
-		MD5Update(&ctx, version, strlen(version));
-		MD5Final(d, &ctx);
+		memset(id, 0, sizeof(id));
+		memset(d, 0, sizeof(d));
+		if (kernel_sysctlbyname(td, __DECONST(char *, "kern.build_id"), id, &len, NULL, 0, &ret, 0) == 0 && strlen(id) >= 32) {
+			for (i = 0; i < 32; i++)
+				d[i / 2] = (d[i / 2] << 4) | (id[i] <= '9' ? id[i] - '0' : (id[i] | 0x20) - 'a' + 10);
+		} else {
+			MD5_CTX ctx;
+
+			MD5Init(&ctx);
+			MD5Update(&ctx, version, strlen(version));
+			MD5Final(d, &ctx);
+		}
 		d[6] = (d[6] & 0x0f) | 0x30;
 		d[8] = (d[8] & 0x3f) | 0x80;
 		snprintf(buf, DARWIN_VALUE_MAX, "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
 		    d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]);
 		*sizep = 37;
+		return (0);
+	}
+	case V_MODEL: {			/* a Mac's model identifier where the firmware is Apple's */
+		char *maker = kern_getenv("smbios.system.maker"), *product = kern_getenv("smbios.system.product");
+
+		strlcpy(buf, maker != NULL && product != NULL && strncmp(maker, "Apple", 5) == 0 ? product : DARWIN_MODEL, DARWIN_VALUE_MAX);
+		if (maker != NULL)
+			freeenv(maker);
+		if (product != NULL)
+			freeenv(product);
+		*sizep = strlen(buf) + 1;
+		return (0);
+	}
+	case V_PROCNAME:
+		strlcpy(buf, td->td_proc->p_comm, DARWIN_VALUE_MAX);
+		*sizep = strlen(buf) + 1;
+		return (0);
+	case V_FBSD: {
+		size_t len = DARWIN_VALUE_MAX - 1, ret = 0;
+		int64_t value = 0;
+
+		CURVNET_SET(TD_TO_VNET(td));		/* some of the handlers are of the network stack (kern.ipc.somaxconn) */
+		error = kernel_sysctlbyname(td, __DECONST(char *, e->str), buf, &len, NULL, 0, &ret, 0);
+		CURVNET_RESTORE();
+		if (error != 0)
+			return (error);
+		if (e->how == S_RAW) {		/* a string */
+			*sizep = strlen(buf) + 1;
+			return (0);
+		}
+		memcpy(&value, buf, MIN(len, sizeof(value)));
+		memset(buf, 0, 8);
+		v->q = len == 4 ? (int64_t)(int32_t)value : value;
+		*sizep = 4;
 		return (0);
 	}
 	case V_BOOTARGS: {		/* the boot-args of the firmware's variables: the loader's variable of that name */
@@ -353,6 +422,14 @@ darwin_sysctl_get(struct thread *td, const struct darwin_sysctl *e, void *buf, c
 	 * boot mode "none" (1) in bits 48-51.  Only pid 1 can work out full logging: without this word os_variant_copy_description() crashes. */
 	case V_OSVARIANT: n = 0x70010000F388828AULL; break;
 	case V_VMM:	n = vm_guest != VM_GUEST_NO; break;
+	case V_SECURELEVEL: n = MAX(td->td_ucred->cr_prison->pr_securelevel, 0); break;	/* FreeBSD's -1 is what a Mac calls 0 */
+	case V_SWAPENABLED: {
+		int total, used;
+
+		swap_pager_status(&total, &used);
+		n = total > 0;
+		break;
+	}
 	case V_NCPU:	n = mp_ncpus; break;
 	case V_NCORES:	n = mp_ncores > 0 ? mp_ncores : mp_ncpus; break;
 	case V_MEMSIZE:	n = mem; break;
@@ -365,6 +442,14 @@ darwin_sysctl_get(struct thread *td, const struct darwin_sysctl *e, void *buf, c
 	case V_TSCFREQ:
 		n = tsc_freq;
 		break;
+	case V_BUSFREQ: {		/* the reference clock: CPUID 0x16 ECX in MHz where the processor says it, else the 100 MHz of Intel's front side bus */
+		u_int r[4] = { 0, 0, 0, 0 };
+
+		if (cpu->cpuid_max_basic >= 0x16)
+			cpuid_count(0x16, 0, r);
+		n = ((r[2] & 0xffff) != 0 ? (r[2] & 0xffff) : 100) * 1000000ULL;
+		break;
+	}
 	case V_PACKAGES: n = MAX(mp_ncpus / MAX(cpu->thread_count, 1), 1); break;
 	case V_CPU_OPTIONAL: n = darwin_cpu_optional(e->str); break;
 	case V_VBMI:	n = darwin_cpu_optional("avx512f") == 1 && (cpu->cpuid_leaf7_features & (1ULL << 33)) != 0; break;
@@ -410,6 +495,7 @@ darwin_sysctl_get(struct thread *td, const struct darwin_sysctl *e, void *buf, c
 #else
 	case V_PACKAGES: n = 1; break;
 	case V_TSCFREQ:	n = 0; break;
+	case V_BUSFREQ:	n = 0; break;
 	case V_CPUTYPE:	n = 0x0100000c; break;	/* CPU_TYPE_ARM64 */
 	case V_CPUSUBTYPE: n = 0; break;
 #endif
@@ -460,9 +546,71 @@ darwin_sysctl_value(struct thread *td, const struct darwin_sysctl *e, void *uold
 	return (copyout(&size, uoldlenp, sizeof(size)));
 }
 
-#define	DARWIN_CTL_NAMED	110	/* a first level that neither system uses: the entries of the table that have no number of their own */
 #define	DARWIN_CTL_NSPACE	112	/* vfs.nspace.* (111 is net.*, net_xnu.h) */
 #define	DARWIN_CTL_SYSVIPC	113	/* kern.sysv.ipcs.* */
+#define	DARWIN_CTL_DEPTH	5
+
+/*
+ * The numbers of the named entries, made at load: a tree as XNU's, so that sysctlnametomib("hw") is a prefix of every hw.* number and
+ * { 0, 2 } (next) walks it in order, which is how sysctl(8) lists.
+ */
+static struct darwin_oid {
+	int	n[DARWIN_CTL_DEPTH];
+	int	len;			/* 0: the entry is only a legacy number */
+} darwin_oids[nitems(darwin_sysctls)];
+
+/* the length of the first level + 1 components of a name, or 0 if it has fewer */
+static size_t
+darwin_name_prefix(const char *name, int level)
+{
+	size_t i;
+
+	for (i = 0; ; i++)
+		if (name[i] == '.' || name[i] == '\0') {
+			if (level-- == 0)
+				return (i);
+			if (name[i] == '\0')
+				return (0);
+		}
+}
+
+static void
+darwin_sysctl_number(void *arg __unused)
+{
+	static const struct { const char *name; int n; } top[] = {
+		{ "sysctl", 0 }, { "kern", 1 }, { "vm", 2 }, { "hw", 6 }, { "machdep", 7 }, { "security", 103 } };
+	int auto_n = 100, level;
+	u_int i, j;
+	size_t len;
+
+	for (i = 0; i < nitems(darwin_sysctls); i++) {
+		const char *name = darwin_sysctls[i].name;
+
+		if (name == NULL)
+			continue;
+		for (level = 0; level < DARWIN_CTL_DEPTH && (len = darwin_name_prefix(name, level)) != 0; level++) {
+			int number = -1;
+
+			for (j = 0; j < i && number < 0; j++)		/* the same node as an earlier entry */
+				if (darwin_oids[j].len > level && strncmp(darwin_sysctls[j].name, name, len) == 0 &&
+				    (darwin_sysctls[j].name[len] == '.' || darwin_sysctls[j].name[len] == '\0'))
+					number = darwin_oids[j].n[level];
+			if (number < 0 && level == 0)
+				for (j = 0; j < nitems(top); j++)
+					if (strlen(top[j].name) == len && strncmp(top[j].name, name, len) == 0)
+						number = top[j].n;
+			if (number < 0 && level == 1 && name[len] == '\0')
+				number = darwin_sysctls[i].mib1;	/* XNU's own number of a leaf */
+			if (number < 0)
+				number = auto_n++;
+			darwin_oids[i].n[level] = number;
+			darwin_oids[i].len = level + 1;
+			if (name[len] == '\0')
+				break;
+		}
+	}
+}
+SYSINIT(darwin_sysctl_number, SI_SUB_KLD, SI_ORDER_ANY, darwin_sysctl_number, NULL);
 
 static int
 darwin_sysctl_find(const char *name)
@@ -475,80 +623,38 @@ darwin_sysctl_find(const char *name)
 	return (-1);
 }
 
-static int
-darwin_sysctl_oid(struct darwin_args *uap, int first, int second)
+/* the entry of a number: a leaf of the tree, or one of XNU's legacy numbers */
+static const struct darwin_sysctl *
+darwin_sysctl_by_oid(const int *mib, u_int len)
 {
-	int oid[2] = { first, second }, error;
-	size_t room;
+	u_int i;
 
-	if ((error = copyin((void *)uap->a[3], &room, sizeof(room))) != 0)
-		return (error);
-	if (room < sizeof(oid))
-		return (ENOMEM);
-	room = sizeof(oid);
-	if ((error = copyout(oid, (void *)uap->a[2], sizeof(oid))) != 0)
-		return (error);
-	return (copyout(&room, (void *)uap->a[3], sizeof(room)));
+	for (i = 0; i < nitems(darwin_sysctls); i++) {
+		if ((u_int)darwin_oids[i].len == len && memcmp(darwin_oids[i].n, mib, len * sizeof(int)) == 0)
+			return (&darwin_sysctls[i]);
+		if (len == 2 && darwin_sysctls[i].mib0 == mib[0] && darwin_sysctls[i].mib1 == mib[1])
+			return (&darwin_sysctls[i]);
+	}
+	return (NULL);
 }
 
-/*
- * { 0, 1, oid... } the name and { 0, 4, oid... } the kind and format of an entry of the table: sysctl(8) asks both before it prints a value.
- * The kind is CTLTYPE_* in the low four bits; the format is XNU's.
- */
 static int
-darwin_sysctl_info(struct thread *td, struct darwin_args *uap, int what, const int *mib, u_int namelen)
+darwin_oid_cmp(const int *a, u_int alen, const int *b, u_int blen)
 {
-	char buf[DARWIN_VALUE_MAX] __aligned(8);
-	struct { uint32_t kind; char fmt[32]; } f;
-	const struct darwin_sysctl *e = NULL;
-	const char *fmt, *data;
-	const void *vp;
-	size_t size, room, len;
-	uint32_t type;
 	u_int i;
+
+	for (i = 0; i < alen && i < blen; i++)
+		if (a[i] != b[i])
+			return (a[i] < b[i] ? -1 : 1);
+	return (alen == blen ? 0 : alen < blen ? -1 : 1);
+}
+
+static int
+darwin_sysctl_out(struct darwin_args *uap, const void *data, size_t len)
+{
+	size_t room;
 	int error;
 
-	if (namelen != 2)
-		return (ENOENT);
-	if (mib[0] == DARWIN_CTL_NAMED && mib[1] >= 0 && (u_int)mib[1] < nitems(darwin_sysctls))
-		e = &darwin_sysctls[mib[1]];
-	else
-		for (i = 0; i < nitems(darwin_sysctls) && e == NULL; i++)
-			if (darwin_sysctls[i].mib0 == mib[0] && darwin_sysctls[i].mib1 == mib[1] && darwin_sysctls[i].name != NULL)
-				e = &darwin_sysctls[i];
-	if (e == NULL || e->name == NULL)
-		return (ENOENT);
-	if (what == 1) {
-		data = e->name;
-		len = strlen(e->name) + 1;
-	} else {
-		error = darwin_sysctl_get(td, e, buf, &vp, &size);
-		if (error != 0)
-			return (error);
-		switch (e->value) {
-		case V_STR: case V_HOSTNAME: case V_UUID: case V_BOOTARGS:
-			type = CTLTYPE_STRING; fmt = "A"; break;
-		case V_LOADAVG:		type = CTLTYPE_OPAQUE; fmt = "S,loadavg"; break;
-		case V_SWAPUSAGE:	type = CTLTYPE_OPAQUE; fmt = "S,xsw_usage"; break;
-		case V_BOOTTIME: case V_ZERO_TIMEVAL: type = CTLTYPE_OPAQUE; fmt = "S,timeval"; break;
-		case V_CLOCKRATE:	type = CTLTYPE_OPAQUE; fmt = "S,clockinfo"; break;
-		default:
-			type = size == 4 ? CTLTYPE_INT : size == 8 ? CTLTYPE_S64 : CTLTYPE_OPAQUE;
-			fmt = size == 4 ? "I" : "Q";
-#ifdef __amd64__
-			if (e->value == V_CPU_STR) {
-				type = CTLTYPE_STRING; fmt = "A";
-			} else if (e->value == V_CPU_U64 || e->value == V_CPU_XSAVE) {
-				type = e->value == V_CPU_U64 ? CTLTYPE_S64 : CTLTYPE_INT; fmt = "IU";
-			}
-#endif
-		}
-		memset(&f, 0, sizeof(f));
-		f.kind = CTLFLAG_RD | 0x00800000 /* CTLFLAG_LOCKED */ | type;
-		strlcpy(f.fmt, fmt, sizeof(f.fmt));
-		data = (const char *)&f;
-		len = sizeof(f.kind) + strlen(f.fmt) + 1;
-	}
 	if (uap->a[3] == 0)
 		return (0);
 	if ((error = copyin((void *)uap->a[3], &room, sizeof(room))) != 0)
@@ -563,10 +669,102 @@ darwin_sysctl_info(struct thread *td, struct darwin_args *uap, int what, const i
 }
 
 static int
+darwin_sysctl_oid(struct darwin_args *uap, int first, int second)
+{
+	int oid[2] = { first, second };
+
+	return (darwin_sysctl_out(uap, oid, sizeof(oid)));
+}
+
+/* { 0, 2, number... }: the number of the first entry after it */
+static int
+darwin_sysctl_next(struct darwin_args *uap, const int *mib, u_int len)
+{
+	const struct darwin_oid *best = NULL;
+	u_int i;
+
+	for (i = 0; i < nitems(darwin_sysctls); i++) {
+		const struct darwin_oid *o = &darwin_oids[i];
+
+		if (o->len != 0 && darwin_oid_cmp(o->n, o->len, mib, len) > 0 &&
+		    (best == NULL || darwin_oid_cmp(o->n, o->len, best->n, best->len) < 0))
+			best = o;
+	}
+	if (best == NULL)
+		return (ENOENT);
+	return (darwin_sysctl_out(uap, best->n, best->len * sizeof(int)));
+}
+
+/*
+ * { 0, 1, number... } the name and { 0, 4, number... } the kind and format of an entry or a node: sysctl(8) asks both before it prints.
+ * The kind is CTLTYPE_* in the low four bits; the format is XNU's.
+ */
+static int
+darwin_sysctl_info(struct thread *td, struct darwin_args *uap, int what, const int *mib, u_int len)
+{
+	char buf[DARWIN_VALUE_MAX] __aligned(8), node[128];
+	struct { uint32_t kind; char fmt[32]; } f;
+	const struct darwin_sysctl *e;
+	const char *fmt = "N";
+	const void *vp;
+	size_t size, plen = 0;
+	uint32_t type = CTLTYPE_NODE;
+	u_int i;
+	int error;
+
+	e = darwin_sysctl_by_oid(mib, len);
+	if (e != NULL && e->name == NULL)
+		e = NULL;
+	if (e == NULL) {		/* a node: the start of a longer number */
+		for (i = 0; i < nitems(darwin_sysctls) && plen == 0; i++)
+			if ((u_int)darwin_oids[i].len > len && memcmp(darwin_oids[i].n, mib, len * sizeof(int)) == 0)
+				plen = darwin_name_prefix(darwin_sysctls[i].name, len - 1), strlcpy(node, darwin_sysctls[i].name, MIN(plen + 1, sizeof(node)));
+		if (plen == 0)
+			return (ENOENT);
+	}
+	if (what == 1) {
+		const char *name = e != NULL ? e->name : node;
+
+		return (darwin_sysctl_out(uap, name, strlen(name) + 1));
+	}
+	if (e != NULL) {
+		error = darwin_sysctl_get(td, e, buf, &vp, &size);
+		if (error != 0)
+			return (error);
+		switch (e->value) {
+		case V_STR: case V_HOSTNAME: case V_UUID: case V_BOOTARGS: case V_MODEL: case V_PROCNAME:
+			type = CTLTYPE_STRING; fmt = "A"; break;
+		case V_LOADAVG:		type = CTLTYPE_OPAQUE; fmt = "S,loadavg"; break;
+		case V_SWAPUSAGE:	type = CTLTYPE_OPAQUE; fmt = "S,xsw_usage"; break;
+		case V_BOOTTIME: case V_ZERO_TIMEVAL: type = CTLTYPE_OPAQUE; fmt = "S,timeval"; break;
+		case V_CLOCKRATE:	type = CTLTYPE_OPAQUE; fmt = "S,clockinfo"; break;
+		default:
+			type = size == 4 ? CTLTYPE_INT : size == 8 ? CTLTYPE_S64 : CTLTYPE_OPAQUE;
+			fmt = size == 4 ? "I" : "Q";
+			if (e->value == V_FBSD && e->how == S_RAW) {
+				type = CTLTYPE_STRING; fmt = "A";
+			}
+#ifdef __amd64__
+			if (e->value == V_CPU_STR) {
+				type = CTLTYPE_STRING; fmt = "A";
+			} else if (e->value == V_CPU_U64 || e->value == V_CPU_XSAVE) {
+				type = e->value == V_CPU_U64 ? CTLTYPE_S64 : CTLTYPE_INT; fmt = "IU";
+			}
+#endif
+		}
+	}
+	memset(&f, 0, sizeof(f));
+	f.kind = CTLFLAG_RD | 0x00800000 /* CTLFLAG_LOCKED */ | type;
+	strlcpy(f.fmt, fmt, sizeof(f.fmt));
+	return (darwin_sysctl_out(uap, &f, sizeof(f.kind) + strlen(f.fmt) + 1));
+}
+
+static int
 darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
 {
 	char name[128];
 	size_t len = (size_t)uap->a[5], room;
+	u_int j;
 	int i, error;
 
 	if (len == 0 || len >= sizeof(name))
@@ -579,12 +777,22 @@ darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
 	if (darwin_sysvipc_index(name) >= 0)		/* kern.sysv.ipcs.* (syscalls_sysvipc.c) */
 		return (darwin_sysctl_oid(uap, DARWIN_CTL_SYSVIPC, darwin_sysvipc_index(name)));
 	i = darwin_sysctl_find(name);
-	if (i < 0) {		/* net.*: the routing sysctls have numbers of XNU, the rest of the tree is FreeBSD's (net_xnu_route.c) */
+	if (i >= 0)
+		return (darwin_sysctl_out(uap, darwin_oids[i].n, darwin_oids[i].len * sizeof(int)));
+	for (j = 0; j < nitems(darwin_sysctls); j++)		/* a node: "hw", "machdep.cpu" */
+		if (darwin_sysctls[j].name != NULL && strncmp(darwin_sysctls[j].name, name, len = strlen(name)) == 0 &&
+		    darwin_sysctls[j].name[len] == '.') {
+			int level = 0;
+			const char *c;
+
+			for (c = name; *c != '\0'; c++)
+				level += *c == '.';
+			return (darwin_sysctl_out(uap, darwin_oids[j].n, (level + 1) * sizeof(int)));
+		}
+	if (strncmp(name, "net.", 4) == 0) {	/* the routing sysctls have numbers of XNU, the rest of the tree is FreeBSD's (net_xnu_route.c) */
 		int noid[CTL_MAXNAME];
 		u_int noidlen = 0;
 
-		if (strncmp(name, "net.", 4) != 0)
-			return (ENOENT);
 		if ((error = nxnu_sysctl_name2oid(td, name, noid, &noidlen)) != 0)
 			return (error);
 		if ((error = copyin((void *)uap->a[3], &room, sizeof(room))) != 0)
@@ -596,14 +804,13 @@ darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
 			return (error);
 		return (copyout(&room, (void *)uap->a[3], sizeof(room)));
 	}
-	if (darwin_sysctls[i].mib0 >= 0)
-		return (darwin_sysctl_oid(uap, darwin_sysctls[i].mib0, darwin_sysctls[i].mib1));
-	return (darwin_sysctl_oid(uap, DARWIN_CTL_NAMED, i));
+	return (ENOENT);
 }
 
 int
 darwin_sysctl(struct thread *td, struct darwin_args *uap)
 {
+	const struct darwin_sysctl *e;
 	int mib[CTL_MAXNAME], error;
 	u_int namelen = (u_int)uap->a[1], i;
 
@@ -619,9 +826,11 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 	if (mib[0] == 1 && mib[1] == 49 && namelen == 3)	/* KERN_PROCARGS2 */
 		return (darwin_sysctl_procargs2(td, mib[2], (void *)uap->a[2], (void *)uap->a[3]));
 	/* name to number (sysctlnametomib: what the sysctlbyname of libc does first).  The name arrives as the "new" value, so this comes before the check for writes: with the order the other way
-	 * round every sysctlbyname of a Mac program failed with EPERM (tests/c/sysctlname.c).  A name without a number of its own gets { DARWIN_CTL_NAMED, its place in the table }. */
+	 * round every sysctlbyname of a Mac program failed with EPERM (tests/c/sysctlname.c).  Every name and node has a number (darwin_sysctl_number). */
 	if (mib[0] == 0 && mib[1] == 3 && namelen == 2)
 		return (darwin_sysctl_name2oid(td, uap));
+	if (mib[0] == 0 && mib[1] == 2)
+		return (darwin_sysctl_next(uap, mib + 2, namelen - 2));
 	if (mib[0] == 0 && (mib[1] == 1 || mib[1] == 4) && namelen > 2)
 		return (darwin_sysctl_info(td, uap, mib[1], mib + 2, namelen - 2));
 	if (mib[0] == CTL_NET || mib[0] == NXNU_CTL_NET_NAMED)	/* net.*: net_xnu_route.c */
@@ -643,11 +852,8 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 		return (darwin_sysvipc_sysctl(td, mib[1], (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (uap->a[4] != 0 && uap->a[5] != 0)
 		return (EPERM);			/* read-only */
-	if (mib[0] == DARWIN_CTL_NAMED && namelen == 2 && mib[1] >= 0 && (u_int)mib[1] < nitems(darwin_sysctls))
-		return (darwin_sysctl_value(td, &darwin_sysctls[mib[1]], (void *)uap->a[2], (void *)uap->a[3]));
-	for (i = 0; i < nitems(darwin_sysctls); i++)
-		if (darwin_sysctls[i].mib0 == mib[0] && darwin_sysctls[i].mib1 == mib[1] && namelen == 2)
-			return (darwin_sysctl_value(td, &darwin_sysctls[i], (void *)uap->a[2], (void *)uap->a[3]));
+	if ((e = darwin_sysctl_by_oid(mib, namelen)) != NULL)
+		return (darwin_sysctl_value(td, e, (void *)uap->a[2], (void *)uap->a[3]));
 	return (ENOENT);
 }
 
