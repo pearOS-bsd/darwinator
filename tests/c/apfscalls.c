@@ -286,7 +286,7 @@ clone_tests(unsigned cap)
 	i64_ tv[4] = { 1000, 0, 2000, 0 };
 	struct st a, c;
 
-	SETXATTR("src", "user.k", "v", 1);
+	check("setxattr on the source", SETXATTR("src", "test.k", "v", 1), 0);
 	CHMOD("src", 04751);
 	UTIMES("src", tv);
 	CHFLAGS("src", 0x8000 /* UF_HIDDEN */);
@@ -303,7 +303,7 @@ clone_tests(unsigned cap)
 	{
 		char v[4] = { 0 };
 
-		check("clone extended attribute", GETXATTR("cl", "user.k", v, 4) == 1 && v[0] == 'v', 1);
+		check("clone extended attribute", GETXATTR("cl", "test.k", v, 4) == 1 && v[0] == 'v', 1);
 	}
 	make("cl", "T");
 	check("writing the clone leaves the source", first("src"), 'S');

@@ -15,6 +15,7 @@
 #include <sys/file.h>
 #include <sys/filedesc.h>
 #include <sys/libkern.h>
+#include <sys/limits.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
@@ -72,20 +73,29 @@ static int
 darwin_renameatx(struct thread *td, struct darwin_args *uap)	/* (fromfd, from, tofd, to, flags) */
 {
 	uint32_t flags = (uint32_t)uap->a[4];
-	int from = darwin_dfd(uap->a[0]), to = darwin_dfd(uap->a[2]);
+	int from = darwin_dfd(uap->a[0]), to = darwin_dfd(uap->a[2]), error;
 
 	/* SECLUDE, NOFOLLOW_ANY and RESOLVE_BENEATH only restrict: they are accepted and not enforced */
 	if ((flags & ~(DARWIN_RENAME_SECLUDE | DARWIN_RENAME_SWAP | DARWIN_RENAME_EXCL | DARWIN_RENAME_NOFOLLOW_ANY | DARWIN_RENAME_RESOLVE_BENEATH)) != 0 ||
 	    (flags & (DARWIN_RENAME_SWAP | DARWIN_RENAME_EXCL)) == (DARWIN_RENAME_SWAP | DARWIN_RENAME_EXCL))
 		return (EINVAL);
 #ifdef AT_RENAME_EXCHANGE
-	return (kern_renameat_flags(td, from, (const char *)uap->a[1], to, (const char *)uap->a[3], UIO_USERSPACE,
-	    (flags & DARWIN_RENAME_SWAP) != 0 ? AT_RENAME_EXCHANGE : (flags & DARWIN_RENAME_EXCL) != 0 ? AT_RENAME_NOREPLACE : 0));
+	error = kern_renameat_flags(td, from, (const char *)uap->a[1], to, (const char *)uap->a[3], UIO_USERSPACE,
+	    (flags & DARWIN_RENAME_SWAP) != 0 ? AT_RENAME_EXCHANGE : (flags & DARWIN_RENAME_EXCL) != 0 ? AT_RENAME_NOREPLACE : 0);
 #else
 	if ((flags & (DARWIN_RENAME_SWAP | DARWIN_RENAME_EXCL)) != 0)
 		return (ENOTSUP);
-	return (kern_renameat(td, from, (const char *)uap->a[1], to, (const char *)uap->a[3], UIO_USERSPACE));
+	error = kern_renameat(td, from, (const char *)uap->a[1], to, (const char *)uap->a[3], UIO_USERSPACE);
 #endif
+	/* devfs refuses the lookup of a rename target (ENOTSUP) before anyone compares the volumes: XNU says EXDEV */
+	if (error == EOPNOTSUPP) {
+		struct stat a, b;
+
+		if (kern_statat(td, AT_SYMLINK_NOFOLLOW, from, (const char *)uap->a[1], UIO_USERSPACE, &a) == 0 &&
+		    kern_statat(td, AT_SYMLINK_NOFOLLOW, to, (const char *)uap->a[3], UIO_USERSPACE, &b) == 0 && a.st_dev != b.st_dev)
+			error = EXDEV;
+	}
+	return (error);
 }
 
 /* ---- clonefileat, fclonefileat ---- */
@@ -117,7 +127,7 @@ clone_xattrs(struct thread *td, int sfd, int dfd, uint32_t flags)
 	struct uio uio;
 	struct iovec iov;
 	char *list, *data = NULL, name[256];
-	size_t size = 0, i, listlen;
+	size_t i, listlen;
 	int error, n;
 
 	list = malloc(16 * 1024, M_DARWIN, M_WAITOK);
@@ -130,7 +140,7 @@ clone_xattrs(struct thread *td, int sfd, int dfd, uint32_t flags)
 	iov.iov_len = 16 * 1024;
 	uio = (struct uio){ .uio_iov = &iov, .uio_iovcnt = 1, .uio_resid = 16 * 1024, .uio_segflg = UIO_SYSSPACE, .uio_rw = UIO_READ, .uio_td = td };
 	vn_lock(svp, LK_SHARED | LK_RETRY);
-	error = VOP_LISTEXTATTR(svp, EXTATTR_NAMESPACE_USER, &uio, &size, td->td_ucred, td);
+	error = VOP_LISTEXTATTR(svp, EXTATTR_NAMESPACE_USER, &uio, NULL, td->td_ucred, td);	/* with a size pointer only the size comes back */
 	VOP_UNLOCK(svp);
 	if (error != 0) {
 		if (error == EOPNOTSUPP)
@@ -221,8 +231,11 @@ clone_regular(struct thread *td, int sfd, const struct stat *sb, int dstfd, cons
 	(void)kern_funlinkat(td, dstfd, tmp, FD_NONE, UIO_SYSSPACE, 0, 0);
 	/* the flags last: an immutable file can neither be linked nor renamed */
 	bits = sb->st_flags & (UF_NODUMP | UF_HIDDEN | UF_IMMUTABLE | UF_APPEND | UF_NOUNLINK | UF_READONLY | UF_SYSTEM | UF_OFFLINE);
-	if (bits != 0)
-		(void)kern_chflagsat(td, dstfd, dst, UIO_SYSSPACE, bits, AT_SYMLINK_NOFOLLOW);
+	if (bits != 0) {
+		struct fchflags_args fa = { .fd = dfd, .flags = bits };
+
+		(void)sys_fchflags(td, &fa);
+	}
 	goto out;
 remove:
 	(void)kern_funlinkat(td, dstfd, tmp, FD_NONE, UIO_SYSSPACE, 0, 0);
