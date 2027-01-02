@@ -36,6 +36,10 @@ failures.
 `sleepnotify.c` registers for system power messages; `sleepnotify sleep` (root) suspends the machine with IOPMSleepSystem and expects WillSleep,
 WillPowerOn and HasPoweredOn (tried on a FreeBSD 14.5 VM with ACPI S3, woken from the QEMU monitor; not run with `sleep` on a Mac).
 
+`mempressure.c` (as root) forces pressure levels with `kern.memorypressure_manual_trigger` and hears them through
+`EVFILT_MEMORYSTATUS` and libdispatch; `memorystatus_control.c` prints every answer of `memorystatus_control` (run as a user and
+as root). macOS 26.7.2 and darwinator agree except the priority list (command 1), which darwinator does not serve.
+
 `thrstate.c` skips `thread_suspend2` / `thread_resume2` where libSystem does not export them (macOS 15).
 
 `msgx.c` (`recvmsg_x` / `sendmsg_x`), `procinfo.c` (libproc: process lists, BSD and task information, open files, current

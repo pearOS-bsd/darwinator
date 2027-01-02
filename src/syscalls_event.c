@@ -47,6 +47,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
+#include "memorystatus.h"
 #include "net_xnu.h"
 #include "darwin_abi.h"
 
@@ -333,7 +334,7 @@ filter_from_darwin(int f)
 	case -8:
 		return (EVFILT_EMPTY);		/* EVFILT_MACHPORT: the slot is taken by mach_ipc.c */
 	case -12: case -14:
-		return (EVFILT_USER);		/* EVFILT_VM, EVFILT_MEMORYSTATUS: memory pressure never comes here; see darwin_kev_copyin */
+		return (EVFILT_SENDFILE);	/* EVFILT_VM, EVFILT_MEMORYSTATUS: memorystatus.c has the slot; see darwin_kev_copyin */
 	default:
 		if (darwin_debug >= 1)
 			printf("darwinator: %s[%d]: kevent filter %d is not implemented\n", curthread->td_proc->p_comm, curthread->td_proc->p_pid, f);
@@ -346,7 +347,7 @@ filter_from_darwin(int f)
 static int
 filter_to_darwin(int f)
 {
-	return (f == EVFILT_USER ? -10 : f == EVFILT_EMPTY ? -8 : f);
+	return (f == EVFILT_USER ? -10 : f == EVFILT_EMPTY ? -8 : f == EVFILT_SENDFILE ? -14 : f);
 }
 
 static uint32_t
@@ -610,13 +611,10 @@ darwin_kev_copyin(void *argp, struct kevent *kevp, int count)
 			kevp[i].fflags = 0;
 			kevp[i].data = 0;
 		}
-		if (d.filter == -12 || d.filter == -14) {	/* accepted and silent: a disabled EVFILT_USER takes the place (libdispatch crashes on the error of a memory pressure source) */
-			kevp[i].filter = EVFILT_USER;
-			kevp[i].ident = 0x57ffffff00000000ULL;
-			kevp[i].flags = EV_ADD | EV_DISABLE | (a->errors_only ? EV_RECEIPT : 0);
-			kevp[i].fflags = 0;
-			kevp[i].data = 0;
-		}
+		if (d.filter == -12)		/* EVFILT_VM: its knote tells itself from EVFILT_MEMORYSTATUS's */
+			kevp[i].ext[3] = DARWIN_EVFILT_VM_TAG;
+		if (d.filter == -14)
+			kevp[i].ext[3] = 0;
 		if (d.filter == -13) {			/* EVFILT_SOCK (connection events; Network.framework registers it on every socket and waits for NOTE_CONNECTED): done with an EVFILT_WRITE that fires once, tagged in ext[3] so that darwin_kev_copyout turns it back (NOTE_CONNECTED); NOTE_CONNRESET, READCLOSED, DISCONNECTED... are seen by the EVFILT_READ the program has as well */
 			kevp[i].filter = EVFILT_WRITE;
 			kevp[i].ident = d.ident;
@@ -674,6 +672,8 @@ darwin_kev_copyout(void *argp, struct kevent *kevp, int count)
 		if (kevp[i].filter == EVFILT_WRITE && kevp[i].ext[3] == DARWIN_EVFILT_SOCK_TAG && (kevp[i].flags & EV_ERROR) == 0) {	/* the socket is connected (or has failed to: the next read says so) */
 			d.filter = -13; d.fflags = 0x800 /* NOTE_CONNECTED */; d.data = 0; d.ext[0] = d.ext[1] = 0;
 		}
+		if (kevp[i].filter == EVFILT_SENDFILE && kevp[i].ext[3] == DARWIN_EVFILT_VM_TAG)
+			d.filter = -12;
 		if ((kevp[i].flags & EV_ERROR) != 0 && kevp[i].filter == EVFILT_USER && (kevp[i].ident >> 32) == 0x57fffffdULL) {	/* a stale thread request of a workloop: ESTALE on the change as it was given */
 			int q;
 

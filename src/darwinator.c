@@ -18,6 +18,7 @@
 #include <sys/errno.h>
 
 #include "darwinator.h"
+#include "memorystatus.h"
 #include "codesign.h"
 #include "net_xnu.h"
 #include "darwin_fsevents.h"
@@ -242,6 +243,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 		darwin_mach_init();
 		darwin_susp_init();
 		darwin_sigmask_init();
+		darwin_memorystatus_init();
 		darwin_cs_init();
 		iosurface_dev_init();
 		darwin_voltime_init();
@@ -269,6 +271,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			iosurface_dev_fini();
 			darwin_voltime_fini();
 			darwin_mach_fini();
+			darwin_memorystatus_fini();
 			darwin_sigmask_fini();
 			darwin_susp_fini();
 			darwin_cs_fini();

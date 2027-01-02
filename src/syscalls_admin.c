@@ -24,6 +24,7 @@
 
 #include "darwin_abi.h"
 #include "darwinator.h"
+#include "memorystatus.h"
 
 /* the MNT_ flags that mean the same on both systems: rdonly, synchronous, noexec, nosuid, union, async, update, noatime */
 #define	DARWIN_MNT_SAME		(0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x40 | 0x10000 | 0x10000000)
@@ -87,7 +88,7 @@ darwin_memorystatus_level(void)
 
 /* kern.memorystatus_vm_pressure_level: 1 normal, 2 warning, 4 critical */
 int
-darwin_memorystatus_pressure(void)
+darwin_memorystatus_pressure_real(void)
 {
 	return (vm_page_count_severe() ? 4 : vm_page_count_min() ? 2 : 1);
 }

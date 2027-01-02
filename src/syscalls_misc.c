@@ -24,6 +24,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
+#include "memorystatus.h"
 
 /* ---- POSIX AIO ---- */
 
@@ -313,6 +314,7 @@ static const struct {
 	E(164, 2, darwin_m_eperm,		"funmount"),
 	E(165, 4, darwin_m_eperm,		"quotactl"),
 	E(167, 4, darwin_mount,		"mount"),
+	E(440, 5, darwin_memorystatus_control, "memorystatus_control"),
 	E(453, 1, darwin_memorystatus_get_level, "memorystatus_get_level"),
 	E(526, 4, darwin_m_eperm,		"fmount"),
 	E(537, 2, darwin_m_eperm,		"pivot_root"),

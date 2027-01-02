@@ -39,6 +39,7 @@
 #include "darwinator.h"
 #include "darwin_abi.h"
 #include "darwin_cpuid.h"
+#include "memorystatus.h"
 #include "net_xnu.h"
 
 #if defined(__amd64__)
@@ -163,6 +164,7 @@ static const struct darwin_sysctl {
 	RAWV("kern.sleeptime", -1, -1, V_ZERO_TIMEVAL),
 	RAWV("kern.waketime", -1, -1, V_ZERO_TIMEVAL),
 	INTV("kern.memorystatus_level", -1, -1, V_MEMLEVEL),
+	CONSTI("kern.memorypressure_manual_trigger", -1, -1, 0),	/* written: darwin_memorypressure_write */
 	INTV("kern.memorystatus_vm_pressure_level", -1, -1, V_MEMPRESSURE),
 	NUMV("kern.osvariant_status", -1, -1, V_OSVARIANT),
 	STR("security.mac.sandbox.sentinel", -1, -1, darwin_sandbox_sentinel),
@@ -811,6 +813,21 @@ darwin_sysctl_name2oid(struct thread *td, struct darwin_args *uap)
 	return (ENOENT);
 }
 
+#define	MEMPRESSURE_TRIGGER	"kern.memorypressure_manual_trigger"
+
+/* the one written by root to force a pressure level (memorystatus.c) */
+static int
+darwin_memorypressure_write(struct thread *td, const void *new, size_t newlen)
+{
+	int value;
+
+	if (td->td_ucred->cr_uid != 0)
+		return (EPERM);
+	if (newlen != sizeof(value) || copyin(new, &value, sizeof(value)) != 0)
+		return (EINVAL);
+	return (darwin_memorypressure_trigger(value));
+}
+
 int
 darwin_sysctl(struct thread *td, struct darwin_args *uap)
 {
@@ -854,9 +871,13 @@ darwin_sysctl(struct thread *td, struct darwin_args *uap)
 		return (darwin_nspace_sysctl(td, mib[1], (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (mib[0] == DARWIN_CTL_SYSVIPC && namelen == 2)	/* the "new" value is the command, not a write */
 		return (darwin_sysvipc_sysctl(td, mib[1], (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
-	if (uap->a[4] != 0 && uap->a[5] != 0)
+	e = darwin_sysctl_by_oid(mib, namelen);
+	if (uap->a[4] != 0 && uap->a[5] != 0) {
+		if (e != NULL && strcmp(e->name, MEMPRESSURE_TRIGGER) == 0)	/* libc's sysctlbyname writes by number */
+			return (darwin_memorypressure_write(td, (const void *)uap->a[4], (size_t)uap->a[5]));
 		return (EPERM);			/* read-only */
-	if ((e = darwin_sysctl_by_oid(mib, namelen)) != NULL)
+	}
+	if (e != NULL)
 		return (darwin_sysctl_value(td, e, (void *)uap->a[2], (void *)uap->a[3]));
 	return (ENOENT);
 }
@@ -886,6 +907,8 @@ darwin_sysctlbyname(struct thread *td, struct darwin_args *uap)
 	if (darwin_nspace_sysctl_index(name) >= 0)
 		return (darwin_nspace_sysctl(td, darwin_nspace_sysctl_index(name), (void *)uap->a[2], (size_t *)uap->a[3], (const void *)uap->a[4], (size_t)uap->a[5]));
 	if (uap->a[4] != 0 && uap->a[5] != 0) {
+		if (strcmp(name, MEMPRESSURE_TRIGGER) == 0)
+			return (darwin_memorypressure_write(td, (const void *)uap->a[4], (size_t)uap->a[5]));
 		if (strncmp(name, "kern.wq_", 8) == 0)	/* the limits of the workqueue (libdispatch sets kern.wq_limit_cooperative_threads at its start): accepted, there is no workqueue to limit */
 			return (0);
 		return (EPERM);
