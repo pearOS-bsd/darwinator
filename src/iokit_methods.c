@@ -3,11 +3,13 @@
  *
  * IOPMrootDomain's user client (xnu-12377.121.6 iokit/Kernel/RootDomainUserClient.cpp) and IOHIDSystem's parameter
  * client (IOHIDFamily IOHIDUserClient.cpp, IOHIDSystem.cpp; the methods IOKitUser's IOPMLib.c and IOHIDLib.c call).
- * The answers are those of macOS 26.7.2 (tests/mac/iokit_pm.c).  There is no sleep, no display power and no way
- * from the kernel into the window server's events here: the calls that need them say kIOReturnUnsupported.
+ * The answers are those of macOS 26.7.2 (tests/mac/iokit_pm.c).  There is no display power and no way from the
+ * kernel into the window server's events here: the calls that need them say kIOReturnUnsupported.  kPMSleepSystem
+ * suspends the machine (ACPI); programs are told (mach_ipc.c, "Sleep and wake").
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/power.h>
 #include <sys/proc.h>
 #include <sys/ucred.h>
 
@@ -55,9 +57,21 @@ darwin_rootdomain_method(struct thread *td, struct iom *a)
 	case 2:					/* kPMSleepSystem: the result is in the scalar */
 		if (!SHAPE(0, 0, 1, 0))
 			return (IO_BADARG);
-		a->out[0] = (uint32_t)IO_UNSUPPORTED; a->nout = 1;
+		a->nout = 1;
+		if (!root && td->td_ucred->cr_uid < 501)	/* XNU: root, an administrator or the user at the console */
+			a->out[0] = (uint32_t)IO_NOTPRIVILEGED;
+		else if (power_pm_get_type() == POWER_PM_TYPE_NONE)
+			a->out[0] = (uint32_t)IO_UNSUPPORTED;
+		else {
+			power_pm_suspend(POWER_SLEEP_STATE_SUSPEND);
+			a->out[0] = IO_SUCCESS;
+		}
 		return (IO_SUCCESS);
-	case 3: case 4:				/* kPMAllowPowerChange, kPMCancelPowerChange: no change is pending */
+	case 3: case 4:				/* kPMAllowPowerChange, kPMCancelPowerChange */
+		if (!SHAPE(1, 0, 0, 0))
+			return (IO_BADARG);
+		darwin_power_ack(a->in[0]);
+		return (IO_SUCCESS);
 	case 12:				/* kPMSetClamshellSleepState */
 	case 18:				/* kPMSetLDMHibernationDisable */
 		return (SHAPE(1, 0, 0, 0) ? IO_SUCCESS : IO_BADARG);

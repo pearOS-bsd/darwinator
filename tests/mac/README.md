@@ -33,6 +33,9 @@ no arm64 runtime to run it on darwinator yet: the arm64 thread states are only c
 `utun.c` (as root) makes a tunnel as WireGuard does and carries a UDP datagram both ways; macOS 26.7.2 and darwinator: 0
 failures.
 
+`sleepnotify.c` registers for system power messages; `sleepnotify sleep` (root) suspends the machine with IOPMSleepSystem and expects WillSleep,
+WillPowerOn and HasPoweredOn (tried on a FreeBSD 14.5 VM with ACPI S3, woken from the QEMU monitor; not run with `sleep` on a Mac).
+
 `thrstate.c` skips `thread_suspend2` / `thread_resume2` where libSystem does not export them (macOS 15).
 
 `msgx.c` (`recvmsg_x` / `sendmsg_x`), `procinfo.c` (libproc: process lists, BSD and task information, open files, current

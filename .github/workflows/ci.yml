@@ -92,6 +92,8 @@ jobs:
           sudo ./ptrace
           cc -O1 -o utun tests/mac/utun.c
           sudo ./utun
+          cc -O1 -o sleepnotify tests/mac/sleepnotify.c -framework IOKit -framework CoreFoundation
+          ./sleepnotify
 
   # the module preloaded by the boot loader: needs a reboot and the serial console, so it runs in QEMU on the runner
   preload:

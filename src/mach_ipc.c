@@ -3810,6 +3810,8 @@ struct ioobj {
 	bool			armed, general;
 	struct kport		*wake, *self;
 	uint64_t		ref[8];
+	uint64_t		power_ref;		/* IO_INTEREST in the root domain's power state: the id that IOAllowPowerChange gives back */
+	bool			power_wait;		/* ... and has not yet */
 	LIST_ENTRY(ioobj)	link;			/* IO_NOTE and IO_INTEREST: who is told */
 };
 static LIST_HEAD(, ioobj) io_watchers = LIST_HEAD_INITIALIZER(io_watchers);
@@ -3938,6 +3940,80 @@ io_interest(uint64_t id, uint32_t msg, uint64_t arg)
 		io_ping(o, prov, 160 /* kIOServiceMessageNotificationType */, c, sizeof(c));
 		kp_unref(prov);
 	}
+}
+
+/*
+ * Sleep and wake (IOKit/POWER.md).  A program that called IORegisterForSystemPower has an interest in "IOAppPowerStateInterest" of IOPMrootDomain.  Before FreeBSD
+ * suspends (power_suspend_early: userland still runs) each one gets kIOMessageSystemWillSleep and the suspend waits for IOAllowPowerChange, 30 s at most, as XNU;
+ * after the resume they get WillPowerOn and HasPoweredOn.  There is no idle sleep, so kIOMessageCanSystemSleep is never asked.
+ */
+#define	IOPM_WILL_SLEEP		0xe0000280u
+#define	IOPM_WILL_POWER_ON	0xe0000320u
+#define	IOPM_HAS_POWERED_ON	0xe0000300u
+static uint64_t io_power_seq;
+static eventhandler_tag io_suspend_tag, io_resume_tag;
+
+static void
+io_power_send(uint32_t msg, bool wait)
+{
+	struct ioobj *o;
+	uint8_t c[12];
+
+	memcpy(c, &msg, 4);
+	LIST_FOREACH(o, &io_watchers, link) {
+		struct kport *prov;
+
+		if (o->type != IO_INTEREST || o->power_ref == 0 || o->wake == NULL || o->wake->dead)
+			continue;
+		memcpy(c + 4, &o->power_ref, 8);
+		o->power_wait = wait;
+		prov = io_new_obj(IO_ENTRY, o->node);
+		io_ping(o, prov, 160 /* kIOServiceMessageNotificationType */, c, sizeof(c));
+		kp_unref(prov);
+	}
+}
+
+static void
+io_power_suspend(void *arg __unused)
+{
+	struct ioobj *o;
+	time_t end = time_uptime + 30;
+	int pending;
+
+	sx_xlock(&km_sx);
+	io_power_send(IOPM_WILL_SLEEP, true);
+	do {
+		pending = 0;
+		LIST_FOREACH(o, &io_watchers, link)
+			if (o->type == IO_INTEREST && o->power_wait && o->wake != NULL && !o->wake->dead)
+				pending++;
+		if (pending != 0)
+			sx_sleep(&io_power_seq, &km_sx, 0, "iopmslp", hz / 2);
+	} while (pending != 0 && time_uptime < end);
+	if (pending != 0)
+		printf("darwinator: IOPMrootDomain: sleep: %d program(s) did not answer in 30 s\n", pending);
+	sx_xunlock(&km_sx);
+}
+
+static void
+io_power_resume(void *arg __unused)
+{
+	sx_xlock(&km_sx);
+	io_power_send(IOPM_WILL_POWER_ON, false);
+	io_power_send(IOPM_HAS_POWERED_ON, false);
+	sx_xunlock(&km_sx);
+}
+
+/* kPMAllowPowerChange, kPMCancelPowerChange of the root domain's user client (km_sx is held) */
+void
+darwin_power_ack(uint64_t ref)
+{
+	struct ioobj *o;
+
+	LIST_FOREACH(o, &io_watchers, link)
+		if (o->type == IO_INTEREST && o->power_ref == ref)
+			o->power_wait = false;
+	wakeup(&io_power_seq);
 }
 
 static void
@@ -5054,6 +5130,8 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		w = np->io;
 		LIST_INSERT_HEAD(&io_watchers, w, link);
 		w->general = strcmp(str, "IOGeneralInterest") == 0;
+		if (strcmp(node->cls, "IOPMrootDomain") == 0 && (strcmp(str, "IOAppPowerStateInterest") == 0 || strcmp(str, "IOPriorityPowerStateInterest") == 0))
+			w->power_ref = ++io_power_seq;
 		io_req_ref(m, at, w->ref);
 		w->wake = m->carry[0].port; w->wake->refs++;
 		io_reply_port(t, m, id, np);
@@ -6385,6 +6463,8 @@ darwin_mach_init(void)
 		printf("darwinator: EVFILT_MACHPORT is not available\n");
 	fork_tag = EVENTHANDLER_REGISTER(process_fork, darwin_mach_fork, NULL, EVENTHANDLER_PRI_ANY);
 	exit_tag = EVENTHANDLER_REGISTER(process_exit, darwin_mach_exit, NULL, EVENTHANDLER_PRI_ANY);
+	io_suspend_tag = EVENTHANDLER_REGISTER(power_suspend_early, io_power_suspend, NULL, EVENTHANDLER_PRI_ANY);
+	io_resume_tag = EVENTHANDLER_REGISTER(power_resume, io_power_resume, NULL, EVENTHANDLER_PRI_ANY);
 }
 
 void
@@ -6395,6 +6475,8 @@ darwin_mach_fini(void)
 	(void)kqueue_del_filteropts(EVFILT_MACHPORT_SLOT);
 	EVENTHANDLER_DEREGISTER(process_fork, fork_tag);
 	EVENTHANDLER_DEREGISTER(process_exit, exit_tag);
+	EVENTHANDLER_DEREGISTER(power_suspend_early, io_suspend_tag);
+	EVENTHANDLER_DEREGISTER(power_resume, io_resume_tag);
 	sx_xlock(&km_sx);
 	for (i = 0; i < HOST_SPECIAL_MAX; i++) {	/* the host special ports still hold their references */
 		kp_unref(host_ports[i]);
