@@ -5488,6 +5488,17 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		host_special(td, t, dest, m, id);
 		return;
 	}
+	/* host_set_atm_diagnostic_flag(host, flag): diagnosticd and `log` set the word of the comm page that libsystem_trace reads (streaming).  XNU wants the
+	 * entitlement com.apple.private.set-atm-diagnostic-flag (KERN_NO_ACCESS without it); a program of pearOS has no signature, so one without a signature
+	 * is allowed when it runs as root */
+	if (dest->kind == KP_HOST && id == 225) {
+		bool ok = darwin_has_signature(td) ? darwin_entitled(td, "com.apple.private.set-atm-diagnostic-flag") : td->td_ucred->cr_uid == 0;
+
+		if (ok && m->size >= 36)
+			darwin_commpage_set_atm_config(rd32(d, 32));
+		mig_reply(t, m, id, !ok ? 8 /* KERN_NO_ACCESS */ : m->size < 36 ? -304 /* MIG_BAD_ARGUMENTS */ : 0, NULL, NULL, 0, NULL, 0);
+		return;
+	}
 	if (dest->kind == KP_HOST && id == 205) {			/* host_get_io_main(host, *io_main): the port of IOKit (the programs that look for a display, a HID device or a GPU ask for it first) */
 		struct kport *ip = kp_new(KP_IOKIT);
 

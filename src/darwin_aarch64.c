@@ -69,6 +69,8 @@ darwin_machdep_syscalls_init(void)
 
 void darwin_commpage_init(void) { }
 int darwin_commpage_map(struct vmspace *vms __unused) { return (0); }
+void darwin_commpage_fini(void) { }
+void darwin_commpage_set_atm_config(uint32_t flags __unused) { }
 
 uint64_t
 darwin_mach_abs(void)

@@ -24,6 +24,11 @@
 #include <sys/smp.h>
 #include <sys/exec.h>
 #include <vm/vm_extern.h>
+#include <sys/lock.h>
+#include <sys/rwlock.h>
+#include <vm/vm_object.h>
+#include <vm/vm_page.h>
+#include <vm/vm_pager.h>
 
 extern uint64_t tsc_freq;
 
@@ -494,7 +499,9 @@ darwin_sigmask_fini(void)
  * mach_absolute_time is ((tsc - nt_tsc_base) << nt_shift) * nt_scale >> 32 + nt_ns_base (in nanoseconds: the timebase of an Intel Mac is 1/1).
  */
 #define	DARWIN_COMMPAGE_ADDR	0x7fffffe00000UL
-static uint8_t darwin_commpage[PAGE_SIZE];
+/* one wired page that every Darwin process maps read only (as XNU): what the kernel writes in it later (the ATM diagnostic flag) is seen by programs that already run */
+static vm_object_t darwin_commpage_obj;
+static uint8_t *darwin_commpage;
 
 /*
  * hw.optional.<name>: what XNU answers from CPUID.  Apple's code asks it which vector unit it may use (CAVectorUnit_Examine in libAudioToolboxUtility asks for avx512f, avx2_0,
@@ -591,7 +598,17 @@ darwin_commpage_init(void)
 	nanouptime(&upts);			/* mach_absolute_time starts at the uptime of the kernel (it started at the load of the module): the deadlines that a program gives (timers, mach_wait_until) are compared with the uptime in the kernel */
 	nsbase = (uint64_t)upts.tv_sec * 1000000000ULL + (uint64_t)upts.tv_nsec;
 
-	memset(darwin_commpage, 0, sizeof(darwin_commpage));
+	{
+		vm_page_t m;
+
+		darwin_commpage_obj = vm_pager_allocate(OBJT_PHYS, NULL, PAGE_SIZE, VM_PROT_ALL, 0, NULL);
+		VM_OBJECT_WLOCK(darwin_commpage_obj);
+		m = vm_page_grab(darwin_commpage_obj, 0, VM_ALLOC_WIRED | VM_ALLOC_ZERO);
+		vm_page_valid(m);
+		vm_page_xunbusy(m);
+		VM_OBJECT_WUNLOCK(darwin_commpage_obj);
+		darwin_commpage = (uint8_t *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(m));
+	}
 	memcpy(darwin_commpage, "commpage 64-bit", 16);
 	for (hi = 0; hi < (int)nitems(head); hi++)
 		memcpy(darwin_commpage + head[hi].off, head[hi].v, 8);
@@ -637,16 +654,40 @@ int
 darwin_commpage_map(struct vmspace *vms)
 {
 	vm_map_t map = &vms->vm_map;
-	int rv, error;
+	int rv;
 
-	rv = vm_map_fixed(map, NULL, 0, DARWIN_COMMPAGE_ADDR, PAGE_SIZE, VM_PROT_RW, VM_PROT_ALL, MAP_CHECK_EXCL);
-	if (rv != KERN_SUCCESS)
+	vm_object_reference(darwin_commpage_obj);
+	rv = vm_map_fixed(map, darwin_commpage_obj, 0, DARWIN_COMMPAGE_ADDR, PAGE_SIZE, VM_PROT_READ, VM_PROT_READ,
+	    MAP_CHECK_EXCL | MAP_INHERIT_SHARE | MAP_ACC_NO_CHARGE | MAP_DISABLE_COREDUMP);
+	if (rv != KERN_SUCCESS) {
+		vm_object_deallocate(darwin_commpage_obj);
 		return (vm_mmap_to_errno(rv));
-	error = copyout(darwin_commpage, (void *)DARWIN_COMMPAGE_ADDR, PAGE_SIZE);
-	if (error != 0)
-		return (error);
-	rv = vm_map_protect(map, DARWIN_COMMPAGE_ADDR, DARWIN_COMMPAGE_ADDR + PAGE_SIZE, VM_PROT_READ, 0, VM_MAP_PROTECT_SET_PROT);
-	return (rv == KERN_SUCCESS ? 0 : vm_mmap_to_errno(rv));
+	}
+	return (0);
+}
+
+/* at unload (no Darwin process is left: the mappings keep their own references) */
+void
+darwin_commpage_fini(void)
+{
+	vm_page_t m;
+
+	if (darwin_commpage_obj == NULL)
+		return;
+	VM_OBJECT_WLOCK(darwin_commpage_obj);
+	m = vm_page_lookup(darwin_commpage_obj, 0);
+	if (m != NULL)
+		vm_page_unwire(m, PQ_INACTIVE);
+	VM_OBJECT_WUNLOCK(darwin_commpage_obj);
+	vm_object_deallocate(darwin_commpage_obj);
+	darwin_commpage_obj = NULL;
+}
+
+/* host_set_atm_diagnostic_flag: the word libsystem_trace reads at _COMM_PAGE_ATM_DIAGNOSTIC_CONFIG (0x48): 1 info, 2 debug, 8 stream, ... */
+void
+darwin_commpage_set_atm_config(uint32_t flags)
+{
+	atomic_store_rel_32((volatile uint32_t *)(darwin_commpage + 0x48), flags);
 }
 
 /* the stack of a Mac program is near 0x7ff7bfeff000 (the shared region of the dyld cache starts at 0x7ff800000000 and the comm page is at 0x7fffffe00000) */
