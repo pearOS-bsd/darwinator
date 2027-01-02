@@ -169,8 +169,9 @@ debugregs(void)
 	printf("info dr6 after a hit %#llx\n", uds.uds.ds64.__dr6);
 	uds.uds.ds64.__dr7 = 0;
 	CHECK(thread_set_state(t, x86_DEBUG_STATE, (thread_state_t)&uds, x86_DEBUG_STATE_COUNT) == 0, "the watchpoint is cleared");
-	before = traps;
 	thread_resume(t);
+	usleep(50000);		/* a hit from before the suspension may still be on its way */
+	before = traps;
 	usleep(50000);
 	CHECK(traps == before, "a cleared watchpoint does not trap");
 	stop = 1;
