@@ -95,6 +95,11 @@ darwin_renameatx(struct thread *td, struct darwin_args *uap)	/* (fromfd, from, t
 		    kern_statat(td, AT_SYMLINK_NOFOLLOW, to, (const char *)uap->a[3], UIO_USERSPACE, &b) == 0 && a.st_dev != b.st_dev)
 			error = EXDEV;
 	}
+	if (error == 0) {	/* F_GETPATH of the renamed files: see darwin_name_prime */
+		darwin_name_prime(td, to, (const char *)uap->a[3]);
+		if ((flags & DARWIN_RENAME_SWAP) != 0)
+			darwin_name_prime(td, from, (const char *)uap->a[1]);
+	}
 	return (error);
 }
 
@@ -299,6 +304,8 @@ clone_to(struct thread *td, int sfd, const char *spath, int sdfd, const struct s
 		error = kern_symlinkat(td, link, dstfd, dst, UIO_SYSSPACE);
 	} else
 		error = clone_regular(td, sfd, sb, dstfd, parent, dst, flags);
+	if (error == 0)
+		darwin_name_prime(td, dstfd, udst);
 out:
 	free(link, M_DARWIN);
 	free(fs, M_DARWIN);
