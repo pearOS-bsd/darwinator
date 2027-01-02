@@ -8,6 +8,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/limits.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/ptrace.h>
@@ -31,6 +32,7 @@
 #include <x86/x86_var.h>
 #elif defined(__aarch64__)
 #include <machine/armreg.h>
+#include <machine/debug_monitor.h>
 #include <machine/vfp.h>
 #endif
 
@@ -437,30 +439,261 @@ darwin_state_set(struct thread *td, uint32_t flavor, const uint32_t *state, uint
 #undef HEADER
 }
 
-#else	/* !__amd64__ */
+#elif defined(__aarch64__)
+/*
+ * arm64: osfmk/arm64/status.c machine_thread_get_state / set_state, the layouts of osfmk/mach/arm/_structs.h.  A 64-bit
+ * process only (there are no 32-bit ones); no pointer authentication, so the thread state says NO_PTRAUTH.
+ */
+enum {
+	LIST = 0, UNIFIED = 1, THREAD64 = 6, EXC64 = 7, EXC64_V2 = 10, DEBUG64 = 15, NEON64 = 17, PAGEIN = 27,
+	LIST_NEW = 128, LIST_10_15 = 131
+};
+
+#define	THREAD64_COUNT		68
+#define	UNIFIED_COUNT		70		/* a flavor and count header, then the thread state */
+#define	EXC64_COUNT		4
+#define	EXC64_V2_COUNT		4
+#define	DEBUG64_COUNT		130		/* bvr, bcr, wvr, wcr (16 each), mdscr_el1 */
+#define	NEON64_COUNT		132		/* 32 128-bit registers, fpsr, fpcr, padding */
+#define	NBRK			16
+
+#define	NO_PTRAUTH		1u		/* __DARWIN_ARM_THREAD_STATE64_FLAGS_NO_PTRAUTH */
+#define	KR_PROTECTION_FAILURE	2
+#define	XNU_BCR_KEEP		0x1e1u		/* byte address select, enable */
+#define	XNU_WCR_KEEP		0x1f001ff9u	/* address mask, byte address select, access control, enable */
+#define	CR_MODE_USER		0x4u
+#define	CR_LINKED		0x00100000u
+#define	BCR_TYPE		0x00f00000u
+#define	CR_ENABLE		0x1u
+#define	MDSCR_SS_BIT		0x1ull
+
+struct thread64 {
+	uint64_t	x[29], fp, lr, sp, pc;
+	uint32_t	cpsr, flags;
+};
+CTASSERT(sizeof(struct thread64) == 4 * THREAD64_COUNT);
+
+union statebuf {
+	struct fpreg	fp;
+	struct dbreg	db;
+};
 
 void *
 darwin_state_buf_alloc(void)
 {
-	return (NULL);
+	return (malloc(sizeof(union statebuf), M_DSTATE, M_WAITOK | M_ZERO));
 }
 
 void
-darwin_state_newthread(struct thread *newtd __unused)
+darwin_state_newthread(struct thread *newtd)
 {
+	memset(&newtd->td_pcb->pcb_dbg_regs, 0, sizeof(newtd->td_pcb->pcb_dbg_regs));
+}
+
+static void
+thread64_get(const struct trapframe *tf, uint32_t *state)
+{
+	struct thread64 t;
+
+	memcpy(t.x, tf->tf_x, sizeof(t.x));
+	t.fp = tf->tf_x[29];
+	t.lr = tf->tf_lr;
+	t.sp = tf->tf_sp;
+	t.pc = tf->tf_elr;
+	t.cpsr = (uint32_t)tf->tf_spsr;
+	t.flags = NO_PTRAUTH;
+	memcpy(state, &t, sizeof(t));
+}
+
+static void
+thread64_set(struct trapframe *tf, const uint32_t *state)
+{
+	struct thread64 t;
+
+	memcpy(&t, state, sizeof(t));
+	memcpy(tf->tf_x, t.x, sizeof(t.x));
+	tf->tf_x[29] = t.fp;
+	tf->tf_lr = t.lr;
+	tf->tf_sp = t.sp;
+	tf->tf_elr = t.pc;
+	/* only the condition flags are the program's */
+	tf->tf_spsr = (tf->tf_spsr & ~(uint64_t)PSR_FLAGS) | (t.cpsr & PSR_FLAGS);
+}
+
+static void
+debug_get(struct thread *td, uint32_t *state, struct dbreg *db)
+{
+	uint64_t v[4 * NBRK + 1];
+	int i;
+
+	memset(v, 0, sizeof(v));
+	fill_dbregs(td, db);
+	for (i = 0; i < NBRK; i++) {
+		v[i] = db->db_breakregs[i].dbr_addr;
+		v[NBRK + i] = db->db_breakregs[i].dbr_ctrl;
+		v[2 * NBRK + i] = db->db_watchregs[i].dbw_addr;
+		v[3 * NBRK + i] = db->db_watchregs[i].dbw_ctrl;
+	}
+	if ((td->td_pcb->pcb_flags & PCB_SINGLE_STEP) != 0)
+		v[4 * NBRK] = MDSCR_SS_BIT;
+	memcpy(state, v, sizeof(v));
+}
+
+static int
+debug_set(struct thread *td, const uint32_t *state, struct dbreg *db)
+{
+	uint64_t v[4 * NBRK + 1], bcr, wcr;
+	int i;
+
+	memcpy(v, state, sizeof(v));
+	memset(db, 0, sizeof(*db));
+	for (i = 0; i < NBRK; i++) {
+		bcr = v[NBRK + i];
+		wcr = v[3 * NBRK + i];
+		if ((bcr & (BCR_TYPE | CR_LINKED)) != 0 || (wcr & CR_LINKED) != 0)
+			return (KR_PROTECTION_FAILURE);
+		if ((bcr & CR_ENABLE) != 0) {
+			if (v[i] >= VM_MAXUSER_ADDRESS)
+				return (KR_INVALID_ARGUMENT);
+			db->db_breakregs[i].dbr_addr = v[i] & ~3ull;
+			db->db_breakregs[i].dbr_ctrl = (uint32_t)(bcr & XNU_BCR_KEEP) | CR_MODE_USER;
+		}
+		if ((wcr & CR_ENABLE) != 0) {
+			if (v[2 * NBRK + i] >= VM_MAXUSER_ADDRESS)
+				return (KR_INVALID_ARGUMENT);
+			db->db_watchregs[i].dbw_addr = v[2 * NBRK + i] & ~3ull;
+			db->db_watchregs[i].dbw_ctrl = (uint32_t)(wcr & XNU_WCR_KEEP) | CR_MODE_USER;
+		}
+	}
+	if (set_dbregs(td, db) != 0)
+		return (KR_INVALID_ARGUMENT);
+	if ((v[4 * NBRK] & MDSCR_SS_BIT) != 0)
+		ptrace_single_step(td);
+	else if ((td->td_pcb->pcb_flags & PCB_SINGLE_STEP) != 0)
+		ptrace_clear_single_step(td);
+	if (td == curthread) {
+		critical_enter();
+		dbg_register_sync(&td->td_pcb->pcb_dbg_regs);
+		critical_exit();
+	}
+	return (KR_SUCCESS);
 }
 
 int
-darwin_state_get(struct thread *td __unused, uint32_t flavor __unused, uint32_t *state __unused,
-    uint32_t *count __unused, void *buf __unused)
+darwin_state_get(struct thread *td, uint32_t flavor, uint32_t *state, uint32_t *count, void *buf)
 {
+	union statebuf *b = buf;
+	struct trapframe *tf = td->td_frame;
+	uint64_t u[2];
+
+	switch (flavor) {
+	case LIST:
+	case LIST_NEW:
+		if (*count < 4)
+			return (KR_INVALID_ARGUMENT);
+		state[0] = UNIFIED;
+		state[1] = 2;				/* ARM_VFP_STATE */
+		state[2] = flavor == LIST ? 3 : EXC64;	/* ARM_EXCEPTION_STATE */
+		state[3] = flavor == LIST ? 4 : DEBUG64;	/* ARM_DEBUG_STATE */
+		*count = 4;
+		return (KR_SUCCESS);
+	case LIST_10_15:
+		if (*count < 5)
+			return (KR_INVALID_ARGUMENT);
+		state[0] = UNIFIED; state[1] = 2; state[2] = EXC64; state[3] = DEBUG64; state[4] = PAGEIN;
+		*count = 5;
+		return (KR_SUCCESS);
+	case UNIFIED:
+		if (*count < UNIFIED_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		state[0] = THREAD64;
+		state[1] = THREAD64_COUNT;
+		thread64_get(tf, state + 2);
+		*count = UNIFIED_COUNT;
+		return (KR_SUCCESS);
+	case THREAD64:
+		if (*count < THREAD64_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		thread64_get(tf, state);
+		*count = THREAD64_COUNT;
+		return (KR_SUCCESS);
+	case EXC64:
+	case EXC64_V2:
+		if (*count < EXC64_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		u[0] = tf->tf_far;
+		u[1] = flavor == EXC64 ? (uint32_t)tf->tf_esr : tf->tf_esr;	/* esr32 and exception 0, or esr64 */
+		memcpy(state, u, sizeof(u));
+		*count = flavor == EXC64 ? EXC64_COUNT : EXC64_V2_COUNT;
+		return (KR_SUCCESS);
+	case DEBUG64:
+		if (*count < DEBUG64_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		debug_get(td, state, &b->db);
+		*count = DEBUG64_COUNT;
+		return (KR_SUCCESS);
+	case NEON64:
+		if (*count < NEON64_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		/* not fill_fpregs: a parked thread is in a kernel FPU section, the user state is here */
+		if (td == curthread)
+			vfp_save_state(td, td->td_pcb);
+		memset(&b->fp, 0, sizeof(b->fp));
+		memcpy(b->fp.fp_q, td->td_pcb->pcb_fpustate.vfp_regs, sizeof(b->fp.fp_q));
+		b->fp.fp_sr = td->td_pcb->pcb_fpustate.vfp_fpsr;
+		b->fp.fp_cr = td->td_pcb->pcb_fpustate.vfp_fpcr;
+		memcpy(state, &b->fp, 4 * NEON64_COUNT);
+		*count = NEON64_COUNT;
+		return (KR_SUCCESS);
+	case PAGEIN:
+		if (*count < 1)
+			return (KR_INVALID_ARGUMENT);
+		state[0] = 0;
+		*count = 1;
+		return (KR_SUCCESS);
+	}
 	return (KR_INVALID_ARGUMENT);
 }
 
 int
-darwin_state_set(struct thread *td __unused, uint32_t flavor __unused, const uint32_t *state __unused,
-    uint32_t count __unused, void *buf __unused)
+darwin_state_set(struct thread *td, uint32_t flavor, const uint32_t *state, uint32_t count, void *buf)
 {
+	union statebuf *b = buf;
+	struct trapframe *tf = td->td_frame;
+
+	switch (flavor) {
+	case UNIFIED:
+		if (count < UNIFIED_COUNT || state[0] != THREAD64)
+			return (KR_INVALID_ARGUMENT);
+		thread64_set(tf, state + 2);
+		return (KR_SUCCESS);
+	case THREAD64:
+		if (count != THREAD64_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		thread64_set(tf, state);
+		return (KR_SUCCESS);
+	case EXC64:				/* accepted and not applied */
+	case EXC64_V2:
+		return (count == EXC64_COUNT ? KR_SUCCESS : KR_INVALID_ARGUMENT);
+	case DEBUG64:
+		if (count != DEBUG64_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		return (debug_set(td, state, &b->db));
+	case NEON64:
+		if (count != NEON64_COUNT)
+			return (KR_INVALID_ARGUMENT);
+		if (td == curthread)
+			vfp_discard(td);	/* what the processor holds is replaced */
+		memcpy(&b->fp, state, 4 * NEON64_COUNT);
+		memcpy(td->td_pcb->pcb_fpustate.vfp_regs, b->fp.fp_q, sizeof(b->fp.fp_q));
+		td->td_pcb->pcb_fpustate.vfp_fpsr = b->fp.fp_sr;
+		td->td_pcb->pcb_fpustate.vfp_fpcr = b->fp.fp_cr;
+		td->td_pcb->pcb_fpflags |= PCB_FP_STARTED;
+		td->td_pcb->pcb_vfpcpu = UINT_MAX;	/* restore from the pcb on the next use */
+		return (KR_SUCCESS);
+	}
 	return (KR_INVALID_ARGUMENT);
 }
+#else
+#error "thread states: amd64 and arm64"
 #endif

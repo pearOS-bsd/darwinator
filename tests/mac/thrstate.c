@@ -3,6 +3,7 @@
  *   clang -O1 -o thrstate thrstate.c && sudo ./thrstate        (task_for_pid needs root)
  * "ok"/"FAIL" lines are the checks; "info" lines print what the system answers (compare with macOS by diff). */
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <mach/mach.h>
 #include <mach/thread_status.h>
 #include <pthread.h>
@@ -14,8 +15,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern kern_return_t thread_suspend2(thread_t, mach_port_t *);
-extern kern_return_t thread_resume2(mach_port_t);
+/* looked up at run time: the libSystem of macOS 15 does not export them */
+static kern_return_t (*thread_suspend2_p)(thread_t, mach_port_t *);
+static kern_return_t (*thread_resume2_p)(mach_port_t);
 
 static int fails;
 static char *self_path;
@@ -335,22 +337,28 @@ suspend2(void)
 	uint64_t v;
 	kern_return_t kr;
 
+	thread_suspend2_p = (kern_return_t (*)(thread_t, mach_port_t *))dlsym(RTLD_DEFAULT, "thread_suspend2");
+	thread_resume2_p = (kern_return_t (*)(mach_port_t))dlsym(RTLD_DEFAULT, "thread_resume2");
+	if (thread_suspend2_p == NULL || thread_resume2_p == NULL) {
+		printf("info no thread_suspend2 in this system\n");
+		return;
+	}
 	stop = 0;
 	pthread_create(&th, NULL, spin, NULL);
 	t = pthread_mach_thread_np(th);
 	usleep(10000);
-	kr = thread_suspend2(t, &tok);
+	kr = thread_suspend2_p(t, &tok);
 	CHECK(kr == 0 && MACH_PORT_VALID(tok), "thread_suspend2 gives a token");
 	mach_port_type(mach_task_self(), tok, &type);
 	printf("info token right %#x\n", type);
 	v = spins; usleep(50000);
 	CHECK(spins == v, "the thread is stopped");
-	CHECK(thread_resume2(tok) == 0, "thread_resume2");
+	CHECK(thread_resume2_p(tok) == 0, "thread_resume2");
 	v = spins; usleep(50000);
 	CHECK(spins != v, "the thread runs again");
-	printf("info thread_resume2 of the used token %#x\n", thread_resume2(tok));
-	kr = thread_suspend2(t, &tok);
-	thread_suspend2(t, &tok2);
+	printf("info thread_resume2 of the used token %#x\n", thread_resume2_p(tok));
+	kr = thread_suspend2_p(t, &tok);
+	thread_suspend2_p(t, &tok2);
 	printf("info two tokens have %s name\n", tok == tok2 ? "one" : "their own");
 	CHECK(mach_port_deallocate(mach_task_self(), tok) == 0, "a token is dropped");
 	usleep(20000);

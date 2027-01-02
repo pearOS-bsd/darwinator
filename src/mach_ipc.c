@@ -60,6 +60,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "mach_suspend.h"
+#include "iokit_methods.h"
 #include "darwinator.h"
 #include "darwin_cpuid.h"
 #include "iosurface.h"
@@ -3888,6 +3889,34 @@ io_net_sync(void)
 	io_nnetif = n;
 }
 
+/* IOHIDSystem: the parameters that IOHIDGetParameter reads (IOKitUser IOEventStatusAPI.c), with the values of a Mac nobody has changed */
+static void
+io_hidsystem(char *buf, size_t cap)
+{
+	static const struct { const char *key; uint32_t v; int bits; } par[] = {
+		{ "HIDClickTime", 500000000, 64 }, { "HIDKeyRepeat", 83333333, 64 }, { "HIDInitialKeyRepeat", 500000000, 64 },
+		{ "HIDMouseAcceleration", 45056, 64 }, { "HIDPointerAcceleration", 45056, 64 }, { "HIDTrackpadAcceleration", 45056, 64 },
+		{ "HIDScrollAcceleration", 20480, 32 }, { "HIDMouseScrollAcceleration", 20480, 32 }, { "HIDTrackpadScrollAcceleration", 20480, 32 },
+		{ "HIDPointerButtonMode", 2, 32 }, { "HIDFKeyMode", 0, 32 }, { "HIDF12EjectDelay", 250, 32 }, { "EjectDelay", 0, 32 },
+		{ "HIDSlowKeysDelay", 0, 32 }, { "HIDStickyKeysDisabled", 0, 32 }, { "HIDStickyKeysOn", 0, 32 },
+		{ "HIDStickyKeysShiftToggles", 0, 32 }, { "HIDMouseKeysOptionToggles", 0, 32 },
+	};
+	struct iob b;
+	u_int i;
+
+	iob_init(&b, buf, cap);
+	iob_dict(&b, 2, true);
+	iob_key(&b, "IOClass"); iob_str(&b, "IOHIDSystem", false);
+	iob_key(&b, "HIDParameters"); iob_dict(&b, nitems(par) + 2, true);
+	iob_key(&b, "HIDDefaultParameters"); iob_bool(&b, true, false);
+	iob_key(&b, "HIDClickSpace"); iob_array(&b, 2, false); iob_num(&b, 0, 32, false); iob_num(&b, 0, 32, true);
+	for (i = 0; i < nitems(par); i++) {
+		iob_key(&b, par[i].key);
+		iob_num(&b, par[i].v, par[i].bits, i == nitems(par) - 1);
+	}
+	io_add(IO_K(10), IO_K(IOR_KEY_RESOURCES), 0, 0, "IOHIDSystem", "IOHIDSystem", &b);
+}
+
 /* the registry is made at the first use (the root file system is there) */
 static void
 io_init(void)
@@ -3904,7 +3933,7 @@ io_init(void)
 	io_add(IO_K(IOR_KEY_ROOT), 0, 0, 0, "Root", "IORegistryEntry", NULL);
 	io_platform(buf, 2048);
 	io_add(IO_K(IOR_KEY_RESOURCES), IO_K(IOR_KEY_PLATFORM), 0, 0, "IOResources", "IOResources", NULL);
-	io_add(IO_K(10), IO_K(IOR_KEY_RESOURCES), 0, 0, "IOHIDSystem", "IOHIDSystem", NULL);
+	io_hidsystem(buf, 2048);
 	io_add(IO_K(11), IO_K(IOR_KEY_RESOURCES), 0, 0, "IOSurfaceRoot", "IOSurfaceRoot", NULL);
 	/* the key store of the Mac (AppleKeyStore.kext): libaks / AppleKeyStore.framework opens it and calls its methods; src/applekeystore.c */
 	io_add(IO_K(12), IO_K(IOR_KEY_RESOURCES), 0, 0, "AppleKeyStore", "AppleKeyStore", NULL);
@@ -4475,12 +4504,16 @@ static const struct io_ucrow {
 	uint32_t	type, ntype;		/* the connection types that open: type .. type + ntype - 1 */
 	int		method;			/* a method that the client does not have */
 	int		port;			/* io_connect_set_notification_port */
+	const char	*entitlement;		/* without it the open answers kIOReturnNoMemory (initWithTask of IOHIDFamily's clients) */
 } io_uc[] = {
 	{ "IOPMrootDomain",	0, UINT32_MAX,	IOK_BADARG,		0 },
 	{ "IOSurfaceRoot",	0, 1,		IOK_BADARG,		IOK_UNSUPPORTED },
 	{ "AppleKeyStore",	0, UINT32_MAX,	IOK_BADARG,		0 },
-	{ "IOHIDSystem",	0, 1,		IOK_UNSUPPORTED,	0 },		/* type 0, the server's client, takes an event queue's port */
-	{ "IOHIDSystem",	1, 1,		IOK_UNSUPPORTED,	IOK_UNSUPPORTED },
+	{ "IOHIDSystem",	0, 1,		IOK_UNSUPPORTED,	0,	/* type 0, the server's client (WindowServer's), takes an event queue's port */
+	    "com.apple.hid.system.server-access" },
+	{ "IOHIDSystem",	1, 1,		IOK_UNSUPPORTED,	IOK_UNSUPPORTED },	/* type 1, the parameter client */
+	{ "IOHIDSystem",	3, 1,		IOK_UNSUPPORTED,	IOK_UNSUPPORTED,	/* type 3, the event system's client */
+	    "com.apple.hid.system.user-access-service" },
 };
 
 /* The row of a service class and connection type; NULL: no user client, *err is what IOServiceOpen answers. */
@@ -4498,6 +4531,47 @@ io_uc_row(const char *cls, uint32_t type, int *err)
 	return (NULL);
 }
 
+
+/* io_connect_method unpacked for iokit_methods.c: selector (32), scalar_inputCnt (36), the scalars, inband_inputCnt and the bytes, ool_input and size,
+ * inband_outputCnt, scalar_outputCnt (the room), ool_output and size; the answer: inband bytes (none here), the scalars, ool_output_size */
+static void
+iom_serve(struct thread *td, struct kmsg *m, int id, int (*method)(struct thread *, struct iom *))
+{
+	struct iom a;
+	uint8_t *d = m->data, out[4 + 4 + IOM_SCALARS * 8 + 8];
+	size_t at = 40, len;
+	int kr;
+
+	memset(&a, 0, sizeof(a));
+	if (m->size < 44 || (a.nin = rd32(d, 36)) > IOM_SCALARS || m->size < at + 8 * (size_t)a.nin + 4)
+		goto bad;
+	a.sel = rd32(d, 32);
+	memcpy(a.in, d + at, 8 * (size_t)a.nin);
+	at += 8 * (size_t)a.nin;
+	a.ninbytes = rd32(d, at);
+	at += 4;
+	if (a.ninbytes > 4096 || m->size < at + roundup2(a.ninbytes, 4) + 16 + 8 + 16)
+		goto bad;
+	a.inbytes = d + at;
+	at += roundup2(a.ninbytes, 4) + 16;		/* the out of line input: none of these methods takes a large structure */
+	a.maxoutbytes = rd32(d, at);
+	a.maxout = MIN(rd32(d, at + 4), IOM_SCALARS);
+	kr = method(td, &a);
+	if (darwin_debug >= 1)
+		printf("darwinator: %s[%d]: IOKit method %u (%u scalars, %u bytes): %#x\n", td->td_proc->p_comm, td->td_proc->p_pid, a.sel, a.nin, a.ninbytes, kr);
+	if (kr != 0) {
+		mig_reply(NULL, m, id, kr, NULL, NULL, 0, NULL, 0);
+		return;
+	}
+	memset(out, 0, sizeof(out));
+	wr32(out, 4, a.nout);
+	memcpy(out + 8, a.out, 8 * (size_t)a.nout);
+	len = 8 + 8 * (size_t)a.nout + 8;
+	mig_reply_data(m, id, 0, out, len);
+	return;
+bad:
+	mig_reply(NULL, m, id, (int)0xe00002c2 /* kIOReturnBadArgument */, NULL, NULL, 0, NULL, 0);
+}
 
 static void
 io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
@@ -4764,6 +4838,10 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		/* the request: header, descriptor count, the task (12 bytes at 28) and the properties (ool, 16 bytes), NDR, connect_type */
 		type = m->size >= 68 ? rd32(m->data, 64) : 0;
 		uc = io_uc_row(node->cls, type, &err);
+		if (uc != NULL && uc->entitlement != NULL && !darwin_has_entitlement(curthread, uc->entitlement)) {
+			uc = NULL;
+			err = (int)0xe00002bd /* kIOReturnNoMemory */;
+		}
 		np = uc != NULL ? io_new_obj(IO_CONN, node->id) : NULL;
 		if (np != NULL)
 			((struct ioobj *)np->io)->opts = type;
@@ -4798,6 +4876,14 @@ io_serve(struct ktask *t, struct kport *dest, struct kmsg *m, int id)
 		}
 		if (id == 2865 && strcmp(node->cls, "AppleKeyStore") == 0) {
 			aks_glue(curthread, m, id);
+			return;
+		}
+		if (id == 2865 && strcmp(node->cls, "IOPMrootDomain") == 0) {
+			iom_serve(curthread, m, id, darwin_rootdomain_method);
+			return;
+		}
+		if (id == 2865 && strcmp(node->cls, "IOHIDSystem") == 0 && o->opts == 1) {
+			iom_serve(curthread, m, id, darwin_hidparam_method);
 			return;
 		}
 		{

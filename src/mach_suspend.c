@@ -8,7 +8,9 @@
  * "success" for a thread that keeps running corrupts their heaps.
  *
  * A held thread gets an AST (TDA_MOD1): on the way back to user space it sleeps in the handler.  Its user registers are
- * then in td_frame, as are those of any thread that does not run (the entry from user space puts them there).
+ * then in td_frame, as are those of any thread that does not run (the entry from user space puts them there).  It sleeps
+ * in a kernel FPU section: its FPU registers are then in the user save area of its pcb and no context switch writes
+ * there, also not when it is awake for a moment, so thread_set_state can change them.
  */
 #include <sys/param.h>
 #include <sys/systm.h>
@@ -27,6 +29,11 @@
 
 #include <machine/cpu.h>
 #include <machine/smp.h>
+#if defined(__aarch64__)
+#include <machine/vfp.h>
+#else
+#include <machine/fpu.h>
+#endif
 
 #include "mach_state.h"
 #include "mach_suspend.h"
@@ -130,8 +137,11 @@ ds_ast(struct thread *td, int asts __unused)
 {
 	struct proc *p = td->td_proc;
 	struct dthr *r, *nr;
+	struct fpu_kern_ctx *fpu;
 
 	nr = malloc(sizeof(*nr), M_DSUSP, M_WAITOK | M_ZERO);
+	fpu = fpu_kern_alloc_ctx(0);
+	fpu_kern_enter(td, fpu, FPU_KERN_NORMAL);
 	mtx_lock(&ds_mtx);
 	r = ds_find(td);
 	while (ds_held(td, r) && !ds_dying(td)) {
@@ -139,9 +149,11 @@ ds_ast(struct thread *td, int asts __unused)
 		if (P_SHOULDSTOP(p) || td_ast_pending(td, TDA_SUSPEND)) {	/* exit, fork, exec, job control: theirs comes first, then park again */
 			r->parked = false;
 			mtx_unlock(&ds_mtx);
+			fpu_kern_leave(td, fpu);	/* the thread may end here, and fork copies the user state */
 			PROC_LOCK(p);
 			(void)thread_suspend_check(0);
 			PROC_UNLOCK(p);
+			fpu_kern_enter(td, fpu, FPU_KERN_NORMAL);
 			mtx_lock(&ds_mtx);
 			r = ds_find(td);
 			continue;
@@ -163,11 +175,13 @@ ds_ast(struct thread *td, int asts __unused)
 		}
 	}
 	mtx_unlock(&ds_mtx);
+	fpu_kern_leave(td, fpu);
+	fpu_kern_free_ctx(fpu);
 	free(nr, M_DSUSP);
 }
 
-/* Makes the thread come to the AST; true when it is on a processor now.  ds_mtx is held. */
-static bool
+/* Makes the thread come to the AST.  ds_mtx is held. */
+static void
 ds_poke(struct thread *t2)
 {
 	int cpu;
@@ -175,14 +189,13 @@ ds_poke(struct thread *t2)
 
 	ast_sched(t2, TDA_MOD1);
 	if (t2 == curthread)
-		return (false);
+		return;
 	thread_lock(t2);
 	running = TD_IS_RUNNING(t2);
 	cpu = t2->td_oncpu;
 	thread_unlock(t2);
 	if (running && cpu != NOCPU)
 		ipi_cpu(cpu, IPI_AST);
-	return (running);
 }
 
 static struct thread *
@@ -193,7 +206,8 @@ ds_lookup(pid_t pid, lwpid_t tid)
 	return (t2);
 }
 
-/* Waits until the thread does not run user code: parked, or off the processor with the AST on its way. */
+/* Waits until the thread does not run user code: parked, or asleep in the kernel with the AST on its way.  One that
+ * is only off the processor could get it back and hold its FPU registers there while they are written. */
 static void
 ds_wait(pid_t pid, lwpid_t tid)
 {
@@ -210,7 +224,13 @@ ds_wait(pid_t pid, lwpid_t tid)
 		p = t2->td_proc;
 		mtx_lock(&ds_mtx);
 		r = ds_find(t2);
-		stopped = (r != NULL && r->parked) || !ds_poke(t2);
+		stopped = r != NULL && r->parked;
+		if (!stopped) {
+			ds_poke(t2);
+			thread_lock(t2);
+			stopped = TD_IS_INHIBITED(t2);
+			thread_unlock(t2);
+		}
 		mtx_unlock(&ds_mtx);
 		PROC_UNLOCK(p);
 		if (stopped)

@@ -20,3 +20,11 @@ darwinator: 0 failures, the same "info" lines.
 task): built and run the same way, as root; the "info" lines are compared with the Mac's.  Differences on darwinator:
 AVX-512 state is served when the machine has it, an extra idle workqueue thread, `rdx` after a system call, and no
 exception handler inherited from launchd.
+
+`iokit_pm.c` prints what `IOPMrootDomain`'s user client and `IOHIDSystem`'s parameter client answer (build with
+`-framework IOKit -framework CoreFoundation`, compare with a Mac by diff; it never asks for sleep).
+
+`thrstate_arm64.c` is the arm64 counterpart of `thrstate.c` and needs an Apple silicon Mac for the reference.  There is
+no arm64 runtime to run it on darwinator yet: the arm64 thread states are only compiled there.
+
+`thrstate.c` skips `thread_suspend2` / `thread_resume2` where libSystem does not export them (macOS 15).
