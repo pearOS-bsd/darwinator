@@ -35,6 +35,7 @@
 #endif
 
 #include "darwinator.h"
+#include "codesign.h"
 #include "macho.h"
 
 #if defined(__amd64__)
@@ -432,6 +433,7 @@ int
 macho_imgact(struct image_params *imgp)
 {
 	struct macho_info *mi, *dmi = NULL;
+	struct darwin_cs *cs = NULL;
 	struct vmspace *vmspace;
 	struct vnode *dvp = NULL;
 	void *buf;
@@ -479,6 +481,11 @@ macho_imgact(struct image_params *imgp)
 	}
 
 	DPRINTF("%s: %d segments, entry %#lx%s\n", imgp->execpath != NULL ? imgp->execpath : "?", mi->nseg, (u_long)mi->entry, dmi != NULL ? " (through dyld)" : "");
+	cs = darwin_cs_load(imgp->vp, curthread);	/* before the old image goes: it reads the file */
+	if (VN_IS_DOOMED(imgp->vp)) {
+		error = ENOENT;
+		goto out;
+	}
 	error = exec_new_vmspace(imgp, &darwin_sysvec);
 	/* as imgact_elf does, whatever the result: the address space is the new one, the process is a Darwin process */
 	imgp->proc->p_sysent = &darwin_sysvec;
@@ -528,6 +535,7 @@ macho_imgact(struct image_params *imgp)
 		imgp->auxargs = NULL;			/* the stack has argc, argv, envp: no ELF auxiliary vector */
 		imgp->entry_addr = mi->entry;
 	}
+	darwin_cs_exec(curthread, imgp->proc, cs, imgp->execpath);
 	darwin_exec_info(imgp->proc, dmi != NULL ? dmi->aii_addr : 0, dmi != NULL ? dmi->aii_size : 0, mi->uuid);
 	imgp->reloc_base = mi->text_vmaddr;
 	imgp->interpreted = 0;
@@ -540,6 +548,7 @@ macho_imgact(struct image_params *imgp)
 		PROC_UNLOCK(imgp->proc);
 	}
 out:
+	darwin_cs_rele(cs);
 	if (dvp != NULL) {
 		VOP_UNLOCK(dvp);
 		vn_close(dvp, FREAD, curthread->td_ucred, curthread);

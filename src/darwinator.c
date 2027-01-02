@@ -18,6 +18,7 @@
 #include <sys/errno.h>
 
 #include "darwinator.h"
+#include "codesign.h"
 #include "net_xnu.h"
 #include "darwin_fsevents.h"
 
@@ -239,6 +240,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 		darwin_syscalls_init();		/* the table; the vector is made at the first exec (darwin_runtime_init) */
 		darwin_mach_init();
 		darwin_susp_init();
+		darwin_cs_init();
 		iosurface_dev_init();
 		darwin_voltime_init();
 		error = exec_register(&macho_execsw);
@@ -266,6 +268,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			darwin_voltime_fini();
 			darwin_mach_fini();
 			darwin_susp_fini();
+			darwin_cs_fini();
 			darwin_macpol_unload();
 			darwin_dyld_syscalls_fini();
 		}

@@ -40,6 +40,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
+#include "codesign.h"
 #include "net_xnu.h"
 #include "darwin_abi.h"
 #include "darwinator_acl.h"
@@ -611,7 +612,7 @@ darwin_mac_syscall(struct thread *td, struct darwin_args *uap)
 		if (copyinstr((void *)uap->a[0], pol, sizeof(pol), NULL) == 0 && strcmp(pol, "AMFI") == 0 && copyin((void *)uap->a[2], &a, sizeof(a)) == 0 && a.out != 0) {
 			/* restricted by System Integrity Protection: @-paths only.  dyld says in input bit 1 (PROC_HAS_RESTRICT_SEG) that the program has a __RESTRICT segment: the Mac's
 			 * kernel then answers 0x340 (no @-paths, path variables or fallback paths) */
-			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : (a.in & 0x2) != 0 ? 0x340 & (uint64_t)(uint32_t)darwin_amfi_dyld_flags : (uint64_t)(uint32_t)darwin_amfi_dyld_flags;
+			uint64_t all = darwin_rootless_dyld_restricted(td) ? 0x1 : (a.in & 0x2) != 0 || darwin_cs_dyld_restricted(td->td_proc) ? 0x340 & (uint64_t)(uint32_t)darwin_amfi_dyld_flags : (uint64_t)(uint32_t)darwin_amfi_dyld_flags;
 
 			(void)copyout(&all, (void *)(uintptr_t)a.out, sizeof(all));
 		}

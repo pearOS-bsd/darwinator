@@ -33,6 +33,7 @@
 #include <sys/vnode.h>
 
 #include "darwinator.h"
+#include "codesign.h"
 #include "darwin_abi.h"
 
 #define	DARWIN_PAGE_ALIGN	4096		/* the block of an APFS volume */
@@ -601,12 +602,50 @@ darwin_fcntl(struct thread *td, struct darwin_args *uap)
 		if ((error = darwin_fcntl_vnode(td, fd, NULL)) == 0)
 			td->td_retval[0] = 5;
 		return (error);
-	case 59: case 61: case 98:	/* F_ADDSIGS, F_ADDFILESIGS, F_CHECK_LV: code signatures are not checked */
+	case 59:		/* F_ADDSIGS: a signature in memory (the dyld of a Mac gives the file's): the pages are verified from the file */
 		return (0);
+	case 61: {		/* F_ADDFILESIGS(fsignatures_t *) */
+		uint64_t sig[3];
+		struct vnode *vp;
+
+		error = copyin((void *)uap->a[2], sig, sizeof(sig));
+		if (error == 0)
+			error = fgetvp(td, fd, &cap_no_rights, &vp);
+		if (error != 0)
+			return (error);
+		error = darwin_cs_addfilesigs(td, vp, sig[0]);
+		vrele(vp);
+		return (error);
+	}
+	case 98: {		/* F_CHECK_LV(fchecklv_t *): {lv_file_start, lv_error_message_size, lv_error_message} */
+		uint64_t lv[3];
+		char why[128];
+		struct vnode *vp;
+
+		error = copyin((void *)uap->a[2], lv, sizeof(lv));
+		if (error == 0)
+			error = fgetvp(td, fd, &cap_no_rights, &vp);
+		if (error != 0)
+			return (error);
+		error = darwin_cs_check_lv(td, vp, lv[0], why, sizeof(why));
+		vrele(vp);
+		if (why[0] != 0 && lv[1] != 0 && lv[2] != 0)
+			(void)copyout(why, (void *)(uintptr_t)lv[2], MIN(lv[1], strlen(why) + 1));
+		return (error);
+	}
 	case 97: {			/* F_ADDFILESIGS_RETURN(fsignatures_t *): fs_file_start comes back as the end of the signed part of the file (where the signature starts) */
 		uint64_t sig[3];
 
 		error = copyin((void *)uap->a[2], sig, sizeof(sig));	/* fs_file_start, fs_blob_start (the offset of the blob), fs_blob_size */
+		if (error == 0) {
+			struct vnode *vp;
+
+			error = fgetvp(td, fd, &cap_no_rights, &vp);
+			if (error == 0) {
+				error = darwin_cs_addfilesigs(td, vp, sig[0]);
+				vrele(vp);
+			}
+		}
 		if (error != 0)
 			return (error);
 		sig[0] = sig[1];
