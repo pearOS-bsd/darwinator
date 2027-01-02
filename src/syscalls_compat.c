@@ -1128,7 +1128,7 @@ darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 	struct msghdr msg;
 	int error;
 
-	if (nxnu_is_kev(td, (int)uap->a[0]) || nxnu_is_agent(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) */
+	if (nxnu_is_kev(td, (int)uap->a[0]) || nxnu_is_agent(td, (int)uap->a[0]) || nxnu_is_utun(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) */
 		return (nxnu_kev_recvmsg(td, (int)uap->a[0], (void *)uap->a[1]));
 
 	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)

@@ -149,6 +149,10 @@ nxnu_sockopt(struct thread *td, struct darwin_args *uap, bool set, int *res)
 	int level = (int)uap->a[1], name = (int)uap->a[2], mapped = name, how = M_MAP;
 	bool kev = false;
 
+	if (nxnu_is_utun(td, (int)uap->a[0])) {		/* a tunnel (net_xnu_utun.c) */
+		*res = nxnu_utun_sockopt(td, (int)uap->a[0], level, name, (void *)uap->a[3], (uint32_t)uap->a[4], (void *)uap->a[4], set);
+		return (0);
+	}
 	if (nxnu_is_agent(td, (int)uap->a[0])) {		/* the network agent control socket */
 		*res = nxnu_agent_sockopt(td, (int)uap->a[0], level, name, (void *)uap->a[3], (uint32_t)uap->a[4], (void *)uap->a[4], set);
 		return (0);

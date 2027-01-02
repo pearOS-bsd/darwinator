@@ -1413,7 +1413,7 @@ darwin_recvfrom(struct thread *td, struct darwin_args *uap)
 {
 	int error;
 
-	if (nxnu_is_kev(td, (int)uap->a[0]) || nxnu_is_agent(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) or the agent control */
+	if (nxnu_is_kev(td, (int)uap->a[0]) || nxnu_is_agent(td, (int)uap->a[0]) || nxnu_is_utun(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) or the agent control */
 		return (nxnu_kev_recv(td, (int)uap->a[0], (void *)uap->a[1], (size_t)uap->a[2]));
 	error = sys_recvfrom(td, (struct recvfrom_args *)uap);
 
@@ -2390,7 +2390,7 @@ darwin_sendto6(struct thread *td, struct darwin_args *uap)
 				return (error);
 		}
 	}
-	if (nxnu_is_agent(td, (int)uap->a[0]))		/* a message to the network agent control */
+	if (nxnu_is_agent(td, (int)uap->a[0]) || nxnu_is_utun(td, (int)uap->a[0]))	/* a message to the network agent control, a packet into a tunnel */
 		return (kern_write_fd(td, (int)uap->a[0], (const void *)uap->a[1], (size_t)uap->a[2]));
 	if (addr != NULL && uap->a[5] >= 2 && copyin(addr + 1, &fam, 1) == 0 && fam == DARWIN_AF_INET6 && copyout(&fix, addr + 1, 1) == 0)
 		swapped = true;

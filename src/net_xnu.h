@@ -163,6 +163,11 @@ void	nxnu_kev_unregister(void);
 int	nxnu_kev_recv(struct thread *td, int fd, void *buf, size_t len);
 int	nxnu_kev_recvmsg(struct thread *td, int fd, void *umsg);
 void	nxnu_kev_post(uint32_t cls, uint32_t sub, uint32_t code, const void *data, size_t datalen);
+/* net_xnu_utun.c: the kernel control com.apple.net.utun_control */
+struct file;
+int	nxnu_utun_connect(struct thread *td, struct file *fp, uint32_t sc_unit);
+bool	nxnu_is_utun(struct thread *td, int fd);
+int	nxnu_utun_sockopt(struct thread *td, int fd, int level, int name, void *uval, uint32_t len, void *ulen, bool set);
 /* net_xnu_agent.c: the network agents (kernel control com.apple.net.netagent) */
 int	nxnu_agent_socket(struct thread *td);
 bool	nxnu_is_agent(struct thread *td, int fd);

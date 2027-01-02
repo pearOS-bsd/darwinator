@@ -84,6 +84,8 @@ jobs:
           ./excport
           cc -O1 -o ptrace tests/mac/ptrace.c
           sudo ./ptrace
+          cc -O1 -o utun tests/mac/utun.c
+          sudo ./utun
 
   # the module preloaded by the boot loader: needs a reboot and the serial console, so it runs in QEMU on the runner
   preload:

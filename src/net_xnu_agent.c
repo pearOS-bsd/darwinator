@@ -527,6 +527,11 @@ agent_option(struct agent_sock *s, int name, uint8_t *b, uint32_t len, bool set)
 
 /* ---- the control socket ---- */
 
+#define	UTUN_CONTROL_NAME	"com.apple.net.utun_control"	/* net_xnu_utun.c */
+#define	UTUN_CONTROL_ID		(AGENT_CONTROL_ID + 1)
+
+static void agent_free(struct agent_sock *s);
+
 static struct agent_sock *
 agent_sock_of(struct thread *td, int fd, struct file **fpp)
 {
@@ -567,7 +572,11 @@ nxnu_agent_connect(struct thread *td, int fd, const void *uaddr, uint32_t len)
 		return (EBADF);
 	if (len < sizeof(a) || (error = copyin(uaddr, a, sizeof(a))) != 0)
 		error = EINVAL;
-	else if (a[1] != AGENT_CONTROL_ID)
+	else if (a[1] == UTUN_CONTROL_ID && !s->connected) {
+		/* the socket becomes the tunnel's file; this record is not needed any more */
+		if ((error = nxnu_utun_connect(td, fp, a[2])) == 0)
+			agent_free(s);
+	} else if (a[1] != AGENT_CONTROL_ID)
 		error = ENOENT;
 	else if (td->td_ucred->cr_uid != 0)
 		error = EPERM;			/* CTL_FLAG_PRIVILEGED */
@@ -760,7 +769,9 @@ agent_ioctl(struct file *fp, u_long com, void *data, struct ucred *cred, struct 
 		char *name = (char *)data + 4;
 		uint32_t id = AGENT_CONTROL_ID;
 
-		if (strncmp(name, AGENT_CONTROL_NAME, 96) != 0)
+		if (strncmp(name, UTUN_CONTROL_NAME, 96) == 0)
+			id = UTUN_CONTROL_ID;
+		else if (strncmp(name, AGENT_CONTROL_NAME, 96) != 0)
 			return (ENOENT);
 		memcpy(data, &id, 4);
 		return (0);
@@ -839,7 +850,14 @@ agent_kqfilter(struct file *fp, struct knote *kn)
 static int
 agent_close(struct file *fp, struct thread *td)
 {
-	struct agent_sock *s = fp->f_data;
+	agent_free(fp->f_data);
+	fp->f_ops = &badfileops;
+	return (0);
+}
+
+static void
+agent_free(struct agent_sock *s)
+{
 	struct agent_msg *m;
 
 	(void)agent_unregister(s, NULL);
@@ -851,8 +869,6 @@ agent_close(struct file *fp, struct thread *td)
 	knlist_clear(&s->si.si_note, 0);
 	knlist_destroy(&s->si.si_note);
 	free(s, M_NXNU_AG);
-	fp->f_ops = &badfileops;
-	return (0);
 }
 
 static int
