@@ -419,9 +419,10 @@ sb_filter(const struct sb_prof *p, const struct sb_request *r, unsigned filter, 
 	case SB_F_LOCAL_NAME:
 	case SB_F_CONTROL_NAME:
 	case SB_F_SYSCTL_NAME:
-	case SB_F_PREFERENCE_DOMAIN:
 	case SB_F_XPC_SERVICE_NAME:
 		return (r->name != NULL && r->name_filter == (int)filter && sb_match(p, r, re, arg, r->name, false));
+	case SB_F_PREFERENCE_DOMAIN:		/* libsandbox writes the pattern in lower case, the kernel folds the name */
+		return (r->name != NULL && r->name_filter == (int)filter && sb_match(p, r, re, arg, r->name, true));
 	case SB_F_SIGNING_ID:
 		return (r->signing_id != NULL && sb_match(p, r, re, arg, r->signing_id, false));
 	case SB_F_LOCAL:
