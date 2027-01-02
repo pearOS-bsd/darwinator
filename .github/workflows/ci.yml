@@ -76,6 +76,12 @@ jobs:
           ./taskinfo
           sudo ./taskinfo
           ./machtraps
+      - name: The sandbox profile evaluator against Sandbox.kext
+        if: always()
+        run: |
+          set -e
+          cc -O1 -Wall -Werror -o sbdiff tests/sandbox/sbdiff.c src/sb_eval.c -lsandbox
+          ./sbdiff
       - name: Exception ports and ptrace as macOS
         if: always()
         run: |
