@@ -294,6 +294,9 @@ sysctls(void)
 	check("", "machdep.cpu.extfeatures names EM64T", has(u.c, "EM64T"), 0);
 	strs("machdep.cpu.leaf7_features", 0);
 	strs("kern.osrelease", "25.6.0");
+	strs("kern.osbuildconfig", "release");
+	strs("kern.version", 0);
+	check("", "kern.version names xnu and its configuration", has(u.c, "Darwin Kernel Version 25.6.0: ") && has(u.c, "; root:xnu-") && has(u.c, "/RELEASE_"), 0);
 	strs("kern.nisdomainname", "");
 	strs("kern.bootargs", 0);
 	strs("kern.osreleasetype", "User");
@@ -430,6 +433,9 @@ sysctls(void)
 	quads("hw.pagesize", 4096);
 	strs("hw.machine", "arm64");
 	strs("kern.osrelease", "25.6.0");
+	strs("kern.osbuildconfig", "release");
+	strs("kern.version", 0);
+	check("", "kern.version names xnu and its configuration", has(u.c, "Darwin Kernel Version 25.6.0: ") && has(u.c, "; root:xnu-") && has(u.c, "/RELEASE_"), 0);
 	strs("kern.uuid", 0);
 	blob("vm.loadavg", 24);
 	numeric("HW_PAGESIZE is an int", 6, 7, 4);

@@ -43,8 +43,10 @@
 
 #if defined(__amd64__)
 #define	DARWIN_MACHINE	"x86_64"
+#define	DARWIN_XNU_CONFIG	"RELEASE_X86_64"
 #else
 #define	DARWIN_MACHINE	"arm64"
+#define	DARWIN_XNU_CONFIG	"RELEASE_ARM64_VMAPPLE"
 #endif
 
 /* The release this kernel says it is, as macOS 26.7.2 answers (uname, sysctl kern.os*): Darwin and build numbers, the macOS version of
@@ -53,7 +55,10 @@
 #define	DARWIN_OSVERSION	"25G332"
 #define	DARWIN_OSPRODUCTVERSION	"26.7.2"
 #define	DARWIN_IOSSUPPORTVERSION "26.7"
-#define	DARWIN_MODEL		"pearOS"	/* hw.model and hw.product where the machine is not Apple's */
+/* The xnu of that release: kern.version is what programs parse for it ("xnu-<version>/<config>"), and uname -v prints it.  The date and the
+ * numbers are the ones of the Mac's kernel; this kernel is darwinator on FreeBSD. */
+#define	DARWIN_KERNEL_VERSION	"Darwin Kernel Version " DARWIN_OSRELEASE ": Mon Oct 12 00:33:09 PDT 2026; root:xnu-12377.161.15.701.48~2/" DARWIN_XNU_CONFIG
+#define	DARWIN_MODEL		"VirtualMac"	/* hw.model where the firmware names no product (the platform expert of mach_ipc.c says the same) */
 
 /* security.mac.sandbox.sentinel: the per-boot name part that libsystem_sandbox's _amkrtemp() puts in temporary file names ("<path>.sb-1892896f-XXXXXX", observed on macOS 26.7.2:
  * ".sb-" and eight hex digits).  XNU's Sandbox policy makes it at boot; here darwinator makes it when it is loaded.  Without it _amkrtemp() fails with ENOENT and every
@@ -101,7 +106,8 @@ static const struct darwin_sysctl {
 	STR("kern.ostype", 1, 1, "Darwin"),
 	STR("kern.osrelease", 1, 2, DARWIN_OSRELEASE),
 	CONSTI("kern.osrevision", 1, 3, 199506),
-	STR("kern.version", 1, 4, "Darwin Kernel Version " DARWIN_OSRELEASE ": darwinator on FreeBSD"),
+	STR("kern.version", 1, 4, DARWIN_KERNEL_VERSION),
+	STR("kern.osbuildconfig", -1, -1, "release"),
 	INTV("kern.maxvnodes", 1, 5, V_MAXVNODES),
 	INTV("kern.maxproc", 1, 6, V_MAXPROC),
 	INTV("kern.maxfiles", 1, 7, V_MAXFILES),
@@ -343,12 +349,10 @@ darwin_sysctl_get(struct thread *td, const struct darwin_sysctl *e, void *buf, c
 		*sizep = 37;
 		return (0);
 	}
-	case V_MODEL: {			/* a Mac's model identifier where the firmware is Apple's */
-		char *maker = kern_getenv("smbios.system.maker"), *product = kern_getenv("smbios.system.product");
+	case V_MODEL: {			/* XNU on x86: the product name of the SMBIOS table, as the platform expert's "model" */
+		char *product = kern_getenv("smbios.system.product");
 
-		strlcpy(buf, maker != NULL && product != NULL && strncmp(maker, "Apple", 5) == 0 ? product : DARWIN_MODEL, DARWIN_VALUE_MAX);
-		if (maker != NULL)
-			freeenv(maker);
+		strlcpy(buf, product != NULL && product[0] != 0 ? product : DARWIN_MODEL, DARWIN_VALUE_MAX);
 		if (product != NULL)
 			freeenv(product);
 		*sizep = strlen(buf) + 1;
