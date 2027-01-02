@@ -156,7 +156,7 @@ CS_ADHOC CS_RUNTIME ...` from the directory; `CS_PLATFORM_BINARY` for a cdhash o
 `CS_ENTITLEMENTS_VALIDATED`, `CS_KILL`, `CS_RESTRICT` from the entitlement keys with AMFI's lists (all but `com.apple.security.*` and a few are restricted).
 `kern.darwinator.amfi`: 0 not verified, **1 (default) report** (verified, refusals only logged and counted in `amfi_violations`), 2 enforce (cannot be lowered): a program with a bad
 signature, or with restricted entitlements and no trust cache entry, is killed; library validation refuses libraries (`F_CHECK_LV`); dyld is told that a hardened or restricted
-process is restricted.  Trust caches (Apple's format, version 1): preloaded with `loader.conf` (`darwinator_tc_load="YES"`, `darwinator_tc_name="/boot/darwinator.tc"`,
+process is restricted (not a platform binary: pearOS substitutes its own libraries with DYLD variables, and library validation keeps others out).  Trust caches (Apple's format, version 1): preloaded with `loader.conf` (`darwinator_tc_load="YES"`, `darwinator_tc_name="/boot/darwinator.tc"`,
 `darwinator_tc_type="darwinator_trustcache"`) or added by root with `kern.darwinator.trustcache_load=/path` until `trustcache_lock=1`.  `iso/tools/trustcache.py` makes them.
 Certificate (CMS) signatures (`src/coretrust.c`, CoreTrust's part of XNU): the signed attributes, the code directory hash (and hash agility), RSA PKCS#1 v1.5 and the chain up to the
 Apple Root CA (known by its SHA-256) are checked; Apple's own software (leaf mark 1.2.840.113635.100.6.22, code directory with a platform) is a platform binary without a trust cache

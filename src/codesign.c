@@ -1117,8 +1117,12 @@ darwin_cs_dyld_restricted(struct proc *p)
 
 	if (darwin_amfi != 2 || !darwin_cs_lookup(p->p_pid, &i) || i.cs == NULL)
 		return (false);
-	/* AMFI: no DYLD_ variables for restricted entitlements or the hardened runtime, unless the program asks for them */
-	if ((i.flags & DCS_RESTRICT) != 0 || ((i.flags & DCS_RUNTIME) != 0 && !dcs_ent_true(i.cs, "com.apple.security.cs.allow-dyld-environment-variables")))
+	/*
+	 * AMFI: no DYLD_ variables for restricted entitlements or the hardened runtime, unless the program asks for them.
+	 * Not for platform binaries, unlike a Mac: pearOS puts its own libraries in the place of the dyld cache's with those
+	 * variables, and the system's daemons need them.  Library validation still lets only platform libraries into such a process.
+	 */
+	if (!i.platform && ((i.flags & DCS_RESTRICT) != 0 || ((i.flags & DCS_RUNTIME) != 0 && !dcs_ent_true(i.cs, "com.apple.security.cs.allow-dyld-environment-variables"))))
 		r = true;
 	darwin_cs_rele(i.cs);
 	return (r);
