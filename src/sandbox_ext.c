@@ -11,7 +11,8 @@
  *   PATH     the canonical path of the file, lower case (the volume of a Mac is case insensitive)
  * A path whose last component does not exist (the Save panel issues for the file that is about to be written): a token all the same, with "00" instead of the "01" before DEV, the device and file id of the
  * parent directory, and the parent's canonical path with the name appended.  A missing directory on the way: ENOENT.  PREFIXMATCH (4): ENOTSUP.  Flags & 1: the string "invalid" (no token, success).
- * Consume checks the HMAC and the field layout (EINVAL if wrong) and answers handle 0; nothing is enforced (no Seatbelt policy yet).
+ * Consume checks the HMAC and the field layout (EINVAL if wrong) and answers handle 0; the extension (class and path) is added to the
+ * sandbox of the process, where the (extension "class") filter of its profile finds it (sandbox.c).
  *
  * SPDX-License-Identifier: BSD-2-Clause
  */
@@ -20,12 +21,15 @@
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/proc.h>
+#include <sys/sysent.h>
 #include <sys/namei.h>
 #include <sys/vnode.h>
 #include <sys/stat.h>
 #include <sys/fcntl.h>
 #include <sys/ucred.h>
 #include <crypto/sha2/sha256.h>
+
+#include "darwinator.h"
 
 int darwin_sbx_issue(struct thread *td, const uint64_t a[7]);
 int darwin_sbx_consume(struct thread *td, const uint64_t a[3]);
@@ -144,6 +148,22 @@ out:
 	return (error);
 }
 
+/* "00;FLAGS;PID;PIDVERSION;CLASSLEN;CLASS;..;DEV;FILEID;01;PATH" (ours: the HMAC was right); the body is changed */
+static void
+sbx_take(struct thread *td, char *body)
+{
+	char *field[11], *p = body;
+	int i;
+
+	for (i = 0; i < 10; i++) {
+		field[i] = p;
+		if ((p = strchr(p, ';')) == NULL)
+			return;
+		*p++ = '\0';
+	}
+	darwin_macpol_extend(td->td_proc->p_pid, field[5], p);
+}
+
 /* a[]: {token, length, u64 *handle}: the token is checked (the HMAC), the handle is 0 as on the Mac */
 int
 darwin_sbx_consume(struct thread *td, const uint64_t a[3])
@@ -169,6 +189,7 @@ darwin_sbx_consume(struct thread *td, const uint64_t a[3])
 	sbx_hex(hex, mac, sizeof(mac));
 	if (timingsafe_bcmp(hex, tok, 64) != 0)
 		goto out;
+	sbx_take(td, tok + 65);
 	error = a[2] != 0 ? copyout(&zero, (void *)(uintptr_t)a[2], sizeof(zero)) : 0;
 out:
 	free(tok, M_TEMP);

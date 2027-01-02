@@ -21,6 +21,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "darwinator.h"
+#include "sandbox.h"
 #include "net_xnu.h"
 #include "darwin_abi.h"
 
@@ -381,5 +382,6 @@ darwin_syscalls_init(void)
 		} else if (darwin_syscallnames[i] == NULL)
 			darwin_syscallnames[i] = "#unnamed";
 	}
-	darwin_nspace_init();		/* last: it wraps what is in the table */
+	darwin_nspace_init();		/* then: it wraps what is in the table */
+	darwin_sbx_gate_init();		/* last: a denied call goes to no other wrapper */
 }

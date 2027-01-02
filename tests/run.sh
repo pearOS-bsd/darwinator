@@ -151,6 +151,26 @@ if sh tests/build-c.sh $T/sbxext "" tests/c/sbxext.c; then
 	[ $st -eq 0 ] && echo "ok   sbxext (sandbox extension tokens)" || { echo "FAIL sbxext: $st failure(s)"; fail=1; }
 else echo "FAIL building sbxext"; fail=1; fi
 
+# a process with a sandbox profile: in report only mode everything is done, enforced the denied calls fail with EPERM (tests/c/sbxgate.c)
+if sh tests/build-c.sh $T/sbxgate "" tests/c/sbxgate.c; then
+	was=$(sysctl -n kern.darwinator.sandbox)
+	for mode in 1 2; do
+		rm -rf /tmp/sbxt; mkdir -p /tmp/sbxt/ok /tmp/sbxt/no /tmp/sbxt/ext
+		echo a > /tmp/sbxt/ok/a; echo a > /tmp/sbxt/no/a; echo a > /tmp/sbxt/no/b; echo a > /tmp/sbxt/ext/a
+		ln -s ../no/a /tmp/sbxt/ok/link
+		printf '#!/bin/sh\nexit 0\n' > /tmp/sbxt/ok/native; chmod 755 /tmp/sbxt/ok/native
+		sysctl kern.darwinator.sandbox=$mode >/dev/null
+		got="$($T/sbxgate 2>&1 | tr '\n' ' ')"
+		d=0; [ $mode = 2 ] && d=1
+		want="issue 0 apply 0 read-allowed 0 read-denied $d read-denied-dots $d read-denied-link $d create-denied $d"
+		want="$want write-before-extension $d consume 0 write-after-extension 0 unlink-denied $d check 0 check-denies $d fork-denied $d "
+		if [ $mode = 2 ]; then want="${want}exec-native 1 "; else want="${want}exec-native 14 "; fi
+		[ "$got" = "$want" ] && echo "ok   sbxgate (sandbox mode $mode)" || { echo "FAIL sbxgate mode $mode:"; echo "     | got  $got"; echo "     | want $want"; fail=1; }
+	done
+	sysctl kern.darwinator.sandbox=$was >/dev/null
+	rm -rf /tmp/sbxt
+else echo "FAIL building sbxgate"; fail=1; fi
+
 # the mounts a Darwin program sees: a user's tmpfs is a volume, the live image's overlays are not (tests/c/mounts.c)
 if sh tests/build-c.sh $T/mounts "" tests/c/mounts.c; then
 	mkdir -p /mnt/dwm/vis /mnt/dwm/hid /mnt/dwm/src && mount -t tmpfs tmpfs /mnt/dwm/vis && mount -t nullfs /mnt/dwm/src /mnt/dwm/hid

@@ -3,7 +3,7 @@
  *
  * Quarantine: the attribute com.apple.quarantine read and written for a path, a descriptor or a mount point; the quarantine of a process, inherited
  * by fork and exec; the attribute that the files of a quarantined process get.  Sandbox: which process has a profile, so that a second, different
- * one is refused and sandbox_check() says that the process is sandboxed.  NO PROFILE IS EVALUATED: every operation is allowed.
+ * one is refused and sandbox_check() says that the process is sandboxed; the profile itself is evaluated and enforced by sandbox.c.
  *
  * Every answer was measured on macOS 26.7.2 (docs/development/USR-LIB-SYSTEM.md, tests/mac/macpolicy.c).
  *
@@ -32,6 +32,7 @@
 #include <sys/vnode.h>
 
 #include "darwinator.h"
+#include "sandbox.h"
 
 #define	QTN_NAME	"com.apple.quarantine"
 #define	QTN_MAX		4096		/* the text "q/..." with its NUL */
@@ -55,6 +56,7 @@ struct mp_proc {
 	bool		sbx;
 	uint32_t	sbxhash;
 	char		*container;
+	struct darwin_sbx *state;	/* the profile, when it can be evaluated */
 };
 
 #define	MP_HASH		64
@@ -114,10 +116,15 @@ void
 darwin_macpol_fork(struct proc *parent, struct proc *child)
 {
 	struct mp_proc *p, *c;
+	struct darwin_sbx *old, *state = NULL;
 	char *container = NULL;
 
 	if (mp_count == 0)
 		return;
+	if ((old = darwin_macpol_sbx(parent->p_pid)) != NULL) {
+		state = darwin_sbx_dup(old);
+		darwin_sbx_rele(old);
+	}
 	p = malloc(sizeof(*p), M_MACPOL, M_WAITOK);
 	if (mp_get(parent->p_pid, p)) {
 		if (p->container != NULL) {
@@ -131,10 +138,43 @@ darwin_macpol_fork(struct proc *parent, struct proc *child)
 		p->link = c->link;
 		p->pid = child->p_pid;
 		p->container = container;
+		p->state = state;
+		state = NULL;
 		*c = *p;
 		mtx_unlock(&mp_mtx);
 	}
+	darwin_sbx_rele(state);
 	free(p, M_MACPOL);
+}
+
+/* the profile state of a process, held: release with darwin_sbx_rele(); NULL: none */
+struct darwin_sbx *
+darwin_macpol_sbx(pid_t pid)
+{
+	struct darwin_sbx *s = NULL;
+	struct mp_proc *e;
+
+	if (mp_count == 0)
+		return (NULL);
+	mtx_lock(&mp_mtx);
+	if ((e = mp_find(pid)) != NULL && (s = e->state) != NULL)
+		darwin_sbx_hold(s);
+	mtx_unlock(&mp_mtx);
+	return (s);
+}
+
+/* a consumed extension */
+void
+darwin_macpol_extend(pid_t pid, const char *cls, const char *path)
+{
+	struct mp_proc *e;
+
+	if (mp_count == 0)
+		return;
+	mtx_lock(&mp_mtx);
+	if ((e = mp_find(pid)) != NULL && e->state != NULL)
+		darwin_sbx_add_extension(e->state, cls, path);
+	mtx_unlock(&mp_mtx);
 }
 
 void
@@ -151,6 +191,7 @@ darwin_macpol_exit(struct proc *proc)
 	}
 	mtx_unlock(&mp_mtx);
 	if (e != NULL) {
+		darwin_sbx_rele(e->state);
 		free(e->container, M_MACPOL);
 		free(e, M_MACPOL);
 	}
@@ -165,6 +206,7 @@ darwin_macpol_unload(void)
 	for (i = 0; i < MP_HASH; i++)
 		while ((e = LIST_FIRST(&mp_tab[i])) != NULL) {
 			LIST_REMOVE(e, link);
+			darwin_sbx_rele(e->state);
 			free(e->container, M_MACPOL);
 			free(e, M_MACPOL);
 		}
@@ -612,8 +654,9 @@ static const char *const sbx_builtin[] = { "no-internet", "no-network", "no-writ
 
 /* a profile for this process: the same one again is accepted, another is refused */
 static int
-sbx_enter(struct thread *td, uint32_t hash, uint64_t ucontainer)
+sbx_enter(struct thread *td, uint32_t hash, uint64_t ucontainer, const void *code, size_t len)
 {
+	struct darwin_sbx *state = code != NULL ? darwin_sbx_new(td, code, len) : NULL;
 	struct mp_proc *e;
 	char *container = NULL;
 	int error = 0;
@@ -632,10 +675,13 @@ sbx_enter(struct thread *td, uint32_t hash, uint64_t ucontainer)
 		e->sbx = true;
 		e->sbxhash = hash;
 		e->container = container;
+		e->state = state;
+		state = NULL;
 		container = NULL;
 	}
 	mtx_unlock(&mp_mtx);
 	free(container, M_MACPOL);
+	darwin_sbx_rele(state);
 	return (error);
 }
 
@@ -678,20 +724,20 @@ darwin_sandbox_syscall(struct thread *td, int call, uint64_t arg, bool *handled)
 			return (EINVAL);
 		code = malloc(a[1], M_MACPOL, M_WAITOK);
 		if ((error = copyin((void *)a[0], code, a[1])) == 0)
-			error = sbx_enter(td, hash32_buf(code, a[1], HASHINIT), a[2]);
+			error = sbx_enter(td, hash32_buf(code, a[1], HASHINIT), a[2], code, a[1]);
 		free(code, M_MACPOL);
 		return (error);
 	case 1:
 		/* a platform profile ("com.apple....") is accepted by its name too */
 		if ((error = copyin((void *)arg, a, 3 * sizeof(a[0]))) != 0 || (error = copyinstr((void *)a[0], name, sizeof(name), NULL)) != 0)
 			return (error == ENAMETOOLONG ? 0 : error);
-		return (sbx_enter(td, hash32_str(name, HASHINIT), a[1]));
+		return (sbx_enter(td, hash32_str(name, HASHINIT), a[1], NULL, 0));
 	case 0x16:
 		if ((error = copyin((void *)arg, a, sizeof(a[0]))) != 0)
 			return (error);
 		return (sbx_name(a[0], name, sizeof(name)));
 	case 2:
-		/* every operation is allowed; what has an answer of its own: a pid that does not exist, and the question without an operation ("is it sandboxed?") */
+		/* an enforced profile answers for its process; without one, and in report only mode, every operation is allowed.  What has an answer of its own: a pid that does not exist, and the question without an operation ("is it sandboxed?") */
 		if ((error = copyin((void *)arg, a, sizeof(a))) != 0)
 			return (error);
 		*handled = false;
@@ -706,8 +752,16 @@ darwin_sandbox_syscall(struct thread *td, int call, uint64_t arg, bool *handled)
 			}
 			PROC_UNLOCK(proc);
 		}
-		if (a[2] != 0)
+		if (a[2] != 0) {
+			bool deny;
+
+			if (darwin_sbx_check_call(td, pid, a, &deny) && deny) {
+				a[1] = 1;
+				*handled = true;
+				return (copyout(&a[1], (void *)a[0], sizeof(a[1])));
+			}
 			return (0);
+		}
 		*handled = true;
 		p = malloc(sizeof(*p), M_MACPOL, M_WAITOK);
 		a[1] = mp_get(pid, p) && p->sbx;

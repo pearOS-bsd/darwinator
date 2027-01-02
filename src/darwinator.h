@@ -104,6 +104,9 @@ int	darwin_errno(int);				/* FreeBSD errno -> Darwin errno */
 void	darwin_macpol_fork(struct proc *, struct proc *);
 void	darwin_macpol_exit(struct proc *);
 void	darwin_macpol_unload(void);
+struct darwin_sbx;
+struct darwin_sbx *darwin_macpol_sbx(pid_t);
+void	darwin_macpol_extend(pid_t, const char *cls, const char *path);
 int	darwin_quarantine_syscall(struct thread *, int, uint64_t);
 int	darwin_sandbox_syscall(struct thread *, int, uint64_t, bool *);
 bool	darwin_qtn_new(struct thread *, int, const char *);
