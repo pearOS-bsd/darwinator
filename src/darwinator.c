@@ -97,6 +97,7 @@ darwin_setregs(struct thread *td, struct image_params *imgp, uintptr_t stack)
 	if (imgp->auxargs != NULL)
 		td->td_frame->tf_rsp = stack;			/* dyld expects the stack pointer on the mach_header, as it is */
 	darwin_bus_catch(td->td_proc);
+	darwin_exc_rearm(td->td_proc);
 #endif
 }
 
@@ -240,6 +241,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 		darwin_syscalls_init();		/* the table; the vector is made at the first exec (darwin_runtime_init) */
 		darwin_mach_init();
 		darwin_susp_init();
+		darwin_sigmask_init();
 		darwin_cs_init();
 		iosurface_dev_init();
 		darwin_voltime_init();
@@ -267,6 +269,7 @@ darwinator_modevent(module_t mod, int type, void *data)
 			iosurface_dev_fini();
 			darwin_voltime_fini();
 			darwin_mach_fini();
+			darwin_sigmask_fini();
 			darwin_susp_fini();
 			darwin_cs_fini();
 			darwin_macpol_unload();

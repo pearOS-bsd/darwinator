@@ -22,6 +22,8 @@
 #include <sys/mman.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/procctl.h>
+#include <sys/ptrace.h>
 #include <sys/sem.h>
 #include <sys/shm.h>
 #include <sys/msg.h>
@@ -858,14 +860,54 @@ darwin_esrch(struct thread *td __unused, struct darwin_args *uap __unused)
 	return (ESRCH);
 }
 
+/*
+ * ptrace (XNU: bsd/kern/mach_process.c).  The request numbers of PT_TRACE_ME, CONTINUE, KILL, STEP, ATTACH and DETACH are FreeBSD's, so are the stops that wait4 reports
+ * and the errors for a process that is not traced.  PT_DENY_ATTACH: nobody may attach any more (XNU: EBUSY and SIGSEGV for the one who tries; of a traced process: exit
+ * with ENOTSUP).  PT_SIGEXC, PT_ATTACHEXC and PT_THUPDATE (signals as Mach exceptions: debugserver, lldb) are ENOTSUP: FreeBSD has no hook for it.
+ */
 static int
-darwin_ptrace(struct thread *td, struct darwin_args *uap)	/* PT_DENY_ATTACH (31) is accepted: nobody may attach anyway; the rest is not supported */
+darwin_ptrace(struct thread *td, struct darwin_args *uap)
 {
-	if ((int)uap->a[0] == 31 /* PT_DENY_ATTACH */ || (int)uap->a[0] == 0 /* PT_TRACE_ME */) {
-		td->td_retval[0] = 0;
+	int req = (int)uap->a[0], data = (int)uap->a[3], arg, error;
+	pid_t pid = (pid_t)uap->a[1];
+	struct proc *p;
+	bool denied;
+
+	switch (req) {
+	case 31:				/* PT_DENY_ATTACH */
+		if ((td->td_proc->p_flag & P_TRACED) != 0)
+			exit1(td, ENOTSUP, 0);
+		arg = PROC_TRACE_CTL_DISABLE;
+		(void)kern_procctl(td, P_PID, td->td_proc->p_pid, PROC_TRACE_CTL, &arg);
 		return (0);
+	case PT_TRACE_ME:
+		return (kern_ptrace(td, PT_TRACE_ME, 0, NULL, 0));
+	case 12: case 13: case 14:		/* PT_SIGEXC, PT_THUPDATE, PT_ATTACHEXC */
+		return (ENOTSUP);
 	}
-	return (ENOTSUP);
+	if (pid < 2)
+		return (EPERM);
+	if (req == PT_ATTACH) {
+		if ((p = pfind(pid)) == NULL)
+			return (ESRCH);
+		denied = p != td->td_proc && (p->p_flag2 & P2_NOTRACE) != 0;
+		PROC_UNLOCK(p);
+		if (denied) {
+			PROC_LOCK(td->td_proc);
+			kern_psignal(td->td_proc, SIGSEGV);
+			PROC_UNLOCK(td->td_proc);
+			return (EBUSY);
+		}
+		return (kern_ptrace(td, PT_ATTACH, pid, NULL, 0));
+	}
+	if (req != PT_CONTINUE && req != PT_STEP && req != PT_DETACH && req != PT_KILL)
+		return (EINVAL);
+	if ((req == PT_CONTINUE || req == PT_STEP) && uap->a[2] != 1)		/* a new program counter is set with thread_set_state */
+		return (ENOTSUP);
+	if (req != PT_KILL && (data < 0 || data >= 32))
+		return (EINVAL);
+	error = kern_ptrace(td, req, pid, (void *)1, req == PT_KILL ? 0 : data);
+	return (error);
 }
 
 static int

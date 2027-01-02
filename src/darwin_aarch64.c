@@ -81,3 +81,7 @@ darwin_mach_abs(void)
 void darwin_stack_init(struct sysentvec *sv __unused) { }
 void darwin_cpu_number_init(void) { }
 void darwin_cpu_number_fini(void) { }
+
+/* Mach exceptions are not delivered on arm64: no signal mask to put back */
+void darwin_sigmask_init(void) { }
+void darwin_sigmask_fini(void) { }

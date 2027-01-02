@@ -1136,6 +1136,8 @@ darwin_sigaction(struct thread *td, struct darwin_args *uap)
 #ifdef __amd64__
 	if (sig == SIGBUS && np != NULL)
 		darwin_bus_catch(td->td_proc);
+	if (np != NULL && nact.sa_handler == SIG_DFL)
+		darwin_exc_rearm(td->td_proc);
 #endif
 	if (oact.sa_handler == (void (*)(int))DARWIN_EXC_CATCHER) {	/* ours, not the program's: it has the default */
 		oact.sa_handler = SIG_DFL;

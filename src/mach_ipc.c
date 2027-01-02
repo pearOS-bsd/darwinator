@@ -61,6 +61,7 @@
 #include <bsm/audit_kevents.h>
 
 #include "mach_suspend.h"
+#include "mach_state.h"
 #include "iokit_methods.h"
 #include "darwinator.h"
 #include "codesign.h"
@@ -231,7 +232,7 @@ struct kent { bool used, recv; int send, sonce; uint32_t name; struct kport *por
 #define	KT_N	256
 /* exception handlers (task_/thread_set_exception_ports): per exception type (EXC_BAD_ACCESS 1 ... EXC_CORPSE_NOTIFY 13) a port that gets a message, the behavior (EXCEPTION_DEFAULT 1,
  * _STATE 2, _STATE_IDENTITY 3, plus MACH_EXCEPTION_CODES 0x80000000) and the thread state flavor.  WTF registers them for every thread (WTF::registerThreadForMachExceptionHandling).
- * They are stored; a fault is still delivered as a signal (nothing sends the message yet). */
+ * A fault is sent to them (exceptions delivered to the handler ports, below). */
 #define	KEXC_N		14
 #define	KEXC_TH		32
 struct kexc { struct kport *port; uint32_t behavior; int flavor; };
@@ -6072,22 +6073,25 @@ darwin_mach_exit(void *arg __unused, struct proc *p)
 
 
 /* ---- exceptions delivered to the handler ports (task_/thread_set_exception_ports) ----
- * A fault of a thread (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP) with a handler port for its exception type is sent to the port as XNU does: mach_exception_raise_state (2406, with
- * MACH_EXCEPTION_CODES; 2402 without) with the registers of the thread; the thread waits for the reply (the same message with the new registers), takes the new registers and goes on.
- * WTF (JavaScriptCore's WebAssembly bounds checks, the JIT's traps) registers a handler for every thread and relies on it.  The thread's handler comes first, then the task's.
- * The kernel makes a fault reach this code by marking the signals as caught with the sentinel DARWIN_EXC_CATCHER as the handler (kexc_catch, when the first handler is registered and the
- * program has no handler of its own); darwin_sendsig then calls darwin_exc_raise instead of building a signal frame.  The behaviors EXCEPTION_DEFAULT and _STATE_IDENTITY
- * (they carry the thread and task ports) are not supported: the fault then kills the program as a signal does.
- */
+ * A fault of a thread (SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP) with a handler port for its exception type is sent to the port as XNU does (exc.defs, mach_exc.defs):
+ * behavior DEFAULT: the thread and task ports and the codes (2401, 2405 with MACH_EXCEPTION_CODES); STATE: codes and registers (2402, 2406); STATE_IDENTITY: all of it
+ * (2403, 2407).  The thread's handler is asked first; when it does not answer KERN_SUCCESS the task's.  The thread waits for the reply.  A program that dies of a signal
+ * that dumps core sends EXC_CRASH to its handler, code[0] = signal << 24 | exception << 20 | code (as on macOS 26.7.2).  Host handlers, corpses and EXC_RESOURCE /
+ * EXC_GUARD do not exist here.
+ *
+ * The kernel makes a fault reach this code by marking the signals as caught with the sentinel DARWIN_EXC_CATCHER as the handler (darwin_exc_catch: when a handler is
+ * registered, at exec, and when the program sets one of these signals back to the default).  darwin_sendsig calls darwin_exc_raise for a fault before the program's own
+ * signal handler, as the Mach exception comes before the BSD signal on XNU. */
 static void wr64(uint8_t *b, size_t off, uint64_t v) { memcpy(b + off, &v, 8); }
-static uint64_t rd64x(const uint8_t *b, size_t off) { uint64_t v; memcpy(&v, b + off, 8); return (v); }
+#define	EXC_T_BAD_ACCESS	1
+#define	EXC_T_CRASH		10
 
 /* the signals of a fault: the exception type of Mach, 0 for any other */
 static int
 exc_type_of(int sig)
 {
 	switch (sig) {
-	case SIGSEGV: case SIGBUS: return (1);			/* EXC_BAD_ACCESS */
+	case SIGSEGV: case SIGBUS: return (EXC_T_BAD_ACCESS);
 	case SIGILL: return (2);				/* EXC_BAD_INSTRUCTION */
 	case SIGFPE: return (3);				/* EXC_ARITHMETIC */
 	case SIGTRAP: return (6);				/* EXC_BREAKPOINT */
@@ -6096,125 +6100,279 @@ exc_type_of(int sig)
 }
 
 #ifdef __amd64__
+static void
+exc_catch_sig(struct sigacts *ps, int sig)
+{
+	int idx = _SIG_IDX(sig);
+
+	if (ps->ps_sigact[idx] != SIG_DFL)		/* the program has a handler of its own (or ignores it) */
+		return;
+	ps->ps_sigact[idx] = DARWIN_EXC_CATCHER;
+	SIGEMPTYSET(ps->ps_catchmask[idx]);
+	SIGDELSET(ps->ps_sigignore, sig);
+	SIGADDSET(ps->ps_sigcatch, sig);
+	SIGADDSET(ps->ps_siginfo, sig);
+	SIGADDSET(ps->ps_signodefer, sig);		/* the signal stays unblocked: no frame is built, nothing restores the mask */
+}
+
 void
 darwin_exc_catch(struct proc *p)
 {
-	static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP };
+	static const int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGQUIT, SIGABRT, SIGEMT, SIGSYS };
 	struct sigacts *ps = p->p_sigacts;
 	size_t i;
 
 	mtx_lock(&ps->ps_mtx);
-	for (i = 0; i < nitems(sigs); i++) {
-		int sig = sigs[i], idx = _SIG_IDX(sig);
-
-		if (ps->ps_sigact[idx] != SIG_DFL)		/* the program has a handler of its own (or ignores it) */
-			continue;
-		ps->ps_sigact[idx] = DARWIN_EXC_CATCHER;
-		SIGEMPTYSET(ps->ps_catchmask[idx]);
-		SIGDELSET(ps->ps_sigignore, sig);
-		SIGADDSET(ps->ps_sigcatch, sig);
-		SIGADDSET(ps->ps_siginfo, sig);
-		SIGADDSET(ps->ps_signodefer, sig);		/* the signal stays unblocked: no frame is built, nothing restores the mask */
-	}
+	for (i = 0; i < nitems(sigs); i++)
+		exc_catch_sig(ps, sigs[i]);
 	mtx_unlock(&ps->ps_mtx);
 }
 
-/* 0: handled (the registers of the thread are the handler's), 1: no handler for this fault, 2: the handler failed */
-int
-darwin_exc_raise(struct thread *td, ksiginfo_t *ksi)
+/* at exec and after sigaction(): the exception ports of a task stay over exec, the caught signals do not */
+void
+darwin_exc_rearm(struct proc *p)
 {
 	struct ktask *t;
-	struct kexc *e = NULL;
-	struct kport *hp, *rp;
-	struct kmsg *m, *r = NULL;
-	struct trapframe *tf = td->td_frame;
-	uint8_t *d;
-	uint64_t st[21];
-	uint32_t behavior, flavor, nst, size, code0, i;
-	int type = exc_type_of(ksi->ksi_signo), codes64, id, error = 0, res = 2;
+	bool any = false;
+	int i, k;
 
-	if (type == 0)
-		return (1);
-	sx_xlock(&km_sx);
-	if ((t = kt_get(td->td_proc, false)) == NULL) { sx_xunlock(&km_sx); return (1); }
-	for (i = 0; i < KEXC_TH; i++)
-		if (t->thexc[i].tid == td->td_tid && t->thexc[i].e[type].port != NULL) { e = &t->thexc[i].e[type]; break; }
-	if (e == NULL && t->texc[type].port != NULL)
-		e = &t->texc[type];
-	if (e == NULL || e->port->dead) { sx_xunlock(&km_sx); return (1); }
-	behavior = e->behavior; flavor = (uint32_t)e->flavor;
-	if ((behavior & ~0x80000000U) != 2 || (flavor != 4 && flavor != 7)) {		/* only EXCEPTION_STATE with the 64 bit thread state */
-		if (darwin_debug >= 1)
-			printf("darwinator: %s[%d]: exception %d: behavior %#x flavor %u of the handler is not supported\n", td->td_proc->p_comm, td->td_proc->p_pid, type, behavior, flavor);
-		sx_xunlock(&km_sx);
-		return (2);
+	sx_slock(&km_sx);
+	if ((t = kt_get(p, false)) != NULL) {
+		for (i = 1; i < KEXC_N && !any; i++)
+			any = t->texc[i].port != NULL;
+		for (k = 0; k < KEXC_TH && !any; k++)
+			for (i = 1; i < KEXC_N && t->thexc[k].tid != 0 && !any; i++)
+				any = t->thexc[k].e[i].port != NULL;
 	}
-	hp = e->port; hp->refs++;
-	codes64 = (behavior & 0x80000000U) != 0;
-	id = codes64 ? 2406 : 2402;
-	/* the registers: x86_thread_state64_t (21 words) */
-	st[0] = tf->tf_rax; st[1] = tf->tf_rbx; st[2] = tf->tf_rcx; st[3] = tf->tf_rdx; st[4] = tf->tf_rdi; st[5] = tf->tf_rsi; st[6] = tf->tf_rbp; st[7] = tf->tf_rsp;
-	st[8] = tf->tf_r8; st[9] = tf->tf_r9; st[10] = tf->tf_r10; st[11] = tf->tf_r11; st[12] = tf->tf_r12; st[13] = tf->tf_r13; st[14] = tf->tf_r14; st[15] = tf->tf_r15;
-	st[16] = tf->tf_rip; st[17] = tf->tf_rflags; st[18] = tf->tf_cs; st[19] = 0; st[20] = 0;
-	code0 = ksi->ksi_trapno == T_PROTFLT ? 13 /* EXC_I386_GPFLT */ : ksi->ksi_signo == SIGSEGV || ksi->ksi_signo == SIGBUS ? (ksi->ksi_code == SEGV_ACCERR ? 2 /* KERN_PROTECTION_FAILURE */ : 1 /* KERN_INVALID_ADDRESS */) : (ksi->ksi_signo == SIGTRAP ? 2 /* EXC_I386_BPT */ : 1 /* EXC_I386_INVOP, EXC_I386_DIV */);
-	nst = flavor == 7 ? 44 : 42;
-	size = 24 + 8 + 4 + 4 + (codes64 ? 16 : 8) + 4 + 4 + nst * 4;
+	sx_sunlock(&km_sx);
+	if (any)
+		darwin_exc_catch(p);
+}
+
+/* the port of the thread and of the task, as the task itself names them (a handler in the same task compares them with mach_thread_self()); a reference */
+static struct kport *
+exc_thread_port(struct ktask *t, struct thread *td)
+{
+	struct kport *p;
+	int i;
+
+	for (i = 0; i < KE_CNT(t); i++) {
+		p = KENT(t, i)->used ? KENT(t, i)->port : NULL;
+		if (p != NULL && p->kind == KP_THREAD && p->kpid == (pid_t)td->td_tid && p->kp == td->td_proc) {
+			p->refs++;
+			return (p);
+		}
+	}
+	p = kp_new(KP_THREAD); p->kp = td->td_proc; p->kpid = td->td_tid;
+	return (p);
+}
+
+static struct kport *
+exc_task_port(struct ktask *t, struct thread *td)
+{
+	struct kent *e = ent_by_name(t, NAME_TASK_SELF);
+	struct kport *p;
+
+	if (e != NULL && e->port->kind == KP_TASK) {
+		e->port->refs++;
+		return (e->port);
+	}
+	p = kp_new(KP_TASK); p->kp = td->td_proc; p->kpid = td->td_proc->p_pid;
+	return (p);
+}
+
+/*
+ * One exception message to one handler and its reply.  km_sx is held (it is let go while the thread waits); the caller's reference on hp is taken.  Returns the
+ * handler's kern_return_t (KERN_SUCCESS: the thread goes on with the registers it has now), or -1 when there is no answer.
+ */
+static int
+exc_send(struct thread *td, struct ktask *t, struct kport *hp, uint32_t behavior, uint32_t flavor, int type, const uint64_t code[2])
+{
+	struct proc *p = td->td_proc;
+	struct kport *rp;
+	struct kmsg *m, *r;
+	uint32_t *st = NULL, nst = 0, size, off, mode = behavior & ~0x80000000U, i;
+	void *buf = NULL;
+	uint8_t *d;
+	int codes64 = (behavior & 0x80000000U) != 0, id, error = 0, kr = -1;
+	bool identity = mode != 2, state = mode != 1;
+
+	if (state) {
+		st = malloc(DARWIN_STATE_MAX * 4, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+		buf = darwin_state_buf_alloc();
+		nst = DARWIN_STATE_MAX;
+		if (darwin_state_get(td, flavor, st, &nst, buf) != KERN_SUCCESS) {
+			if (darwin_debug >= 1)
+				printf("darwinator: %s[%d]: exception %d: no thread state of flavor %u\n", p->p_comm, p->p_pid, type, flavor);
+			kp_unref(hp);
+			goto out;
+		}
+	}
+	id = (codes64 ? 2404 : 2400) + mode;		/* 2401..2403, 2405..2407 */
+	off = identity ? 52 : 24;				/* where the NDR record is */
+	size = off + 8 + 4 + 4 + (codes64 ? 16 : 8) + (state ? 8 + nst * 4 : 0);
 	m = malloc(sizeof(*m), M_DARWIN_IPC, M_WAITOK | M_ZERO);
 	m->data = d = malloc(size, M_DARWIN_IPC, M_WAITOK | M_ZERO);
 	m->size = size;
-	m->spid = 0;
 	rp = kp_new(KP_PORT);
 	m->reply.port = rp; m->reply.disp = MM_MAKE_SEND_ONCE; rp->refs++;
-	wr32(d, 0, MM_MOVE_SEND_ONCE | (MM_MAKE_SEND_ONCE << 8)); wr32(d, 4, size); wr32(d, 20, id);
-	wr32(d, 28, 1);							/* NDR: little endian */
-	wr32(d, 32, (uint32_t)type); wr32(d, 36, 2);
-	if (codes64) { wr64(d, 40, code0); wr64(d, 48, (uint64_t)(uintptr_t)ksi->ksi_addr); i = 56; }
-	else { wr32(d, 40, code0); wr32(d, 44, (uint32_t)(uintptr_t)ksi->ksi_addr); i = 48; }
-	wr32(d, i, flavor); wr32(d, i + 4, nst);
-	if (flavor == 7) { wr32(d, i + 8, 4); wr32(d, i + 12, 42); memcpy(d + i + 16, st, sizeof(st)); }
-	else memcpy(d + i + 8, st, sizeof(st));
+	wr32(d, 0, MM_MOVE_SEND_ONCE | (MM_MAKE_SEND_ONCE << 8) | (identity ? MACH_MSGH_BITS_COMPLEX : 0));
+	wr32(d, 4, size); wr32(d, 20, id);
+	if (identity) {
+		wr32(d, 24, 2);
+		m->carry[0].port = exc_thread_port(t, td); m->carry[0].disp = MM_MOVE_SEND; m->carry[0].nameoff = 28;
+		m->carry[1].port = exc_task_port(t, td); m->carry[1].disp = MM_MOVE_SEND; m->carry[1].nameoff = 40;
+		m->ncarry = 2;
+		d[28 + 10] = d[40 + 10] = MM_MOVE_SEND;
+	}
+	wr32(d, off + 4, 1);					/* NDR: little endian */
+	off += 8;
+	wr32(d, off, (uint32_t)type); wr32(d, off + 4, 2);
+	off += 8;
+	if (codes64) { wr64(d, off, code[0]); wr64(d, off + 8, code[1]); off += 16; }
+	else { wr32(d, off, (uint32_t)code[0]); wr32(d, off + 4, (uint32_t)code[1]); off += 8; }
+	if (state) {
+		wr32(d, off, flavor); wr32(d, off + 4, nst);
+		memcpy(d + off + 8, st, nst * 4);
+	}
 	if (darwin_debug >= 1)
-		printf("darwinator: %s[%d]: exception %d code %#x address %#lx rip %#lx to the handler port %p (%d bytes, id %d)\n", td->td_proc->p_comm, td->td_proc->p_pid, type, code0, (u_long)ksi->ksi_addr, (u_long)tf->tf_rip, hp, size, id);
+		printf("darwinator: %s[%d]: exception %d code %#jx %#jx to the handler port %p (id %d, %u bytes)\n", p->p_comm, p->p_pid, type, (uintmax_t)code[0], (uintmax_t)code[1], hp, id, size);
 	MQ_ENQ(&hp->q, m);
 	hp->qn++; kq_post(hp);
 	wakeup(hp);
 	if (hp->set != NULL) wakeup(hp->set);
 	for (i = 0; i < NXSET; i++) if (hp->xset[i] != NULL) wakeup(hp->xset[i]);
-	/* the reply: the handler sends to the send-once right that it got with the message */
+	/* the reply comes to the send-once right of the message.  The wait ends with it, with the death of the port, or when the program is killed */
 	rp->waiters++;
-	for (i = 0; TAILQ_EMPTY(&rp->q) && !rp->dead && error == 0 && i < 120; i++)
-		error = sx_sleep(rp, &km_sx, PCATCH, "machexc", hz);
+	while (TAILQ_EMPTY(&rp->q) && !rp->dead && !hp->dead && (p->p_flag & (P_WKILLED | P_WEXIT)) == 0 && !SIGISMEMBER(p->p_siglist, SIGKILL) &&
+	    !SIGISMEMBER(td->td_siglist, SIGKILL)) {
+		error = sx_sleep(rp, &km_sx, 0, "machexc", hz);
+		(void)error;
+		if (P_SHOULDSTOP(p) || (p->p_flag & P_SINGLE_EXIT) != 0) {	/* another thread forks, execs or ends the process */
+			sx_xunlock(&km_sx);
+			PROC_LOCK(p);
+			error = thread_suspend_check(1);
+			PROC_UNLOCK(p);
+			sx_xlock(&km_sx);
+			if (error != 0)
+				break;
+		}
+	}
 	rp->waiters--;
 	if ((r = TAILQ_FIRST(&rp->q)) != NULL) {
 		TAILQ_REMOVE(&rp->q, r, link); rp->qn--;
 		d = r->data;
-		if (r->size >= 44 && rd32(d, 20) == (uint32_t)(id + 100) && rd32(d, 32) == 0 /* KERN_SUCCESS */) {
-			uint32_t nf = rd32(d, 36), nc = rd32(d, 40);
-			const uint8_t *ns = d + 44;
+		if (r->size >= 36 && rd32(d, 20) == (uint32_t)(id + 100)) {
+			kr = (int)rd32(d, 32);
+			if (kr == KERN_SUCCESS && state) {
+				if (r->size >= 44 && rd32(d, 40) <= DARWIN_STATE_MAX && r->size >= 44 + rd32(d, 40) * 4) {
+					uint32_t nf = rd32(d, 36), nc = rd32(d, 40);
 
-			if (nf == 7 && nc == 44 && r->size >= 44 + 8 + 168 && rd32(d, 44) == 4) ns = d + 52;
-			else if (!(nf == 4 && nc == 42 && r->size >= 44 + 168)) ns = NULL;
-			if (ns != NULL) {
-				tf->tf_rax = rd64x(ns, 0); tf->tf_rbx = rd64x(ns, 8); tf->tf_rcx = rd64x(ns, 16); tf->tf_rdx = rd64x(ns, 24); tf->tf_rdi = rd64x(ns, 32);
-				tf->tf_rsi = rd64x(ns, 40); tf->tf_rbp = rd64x(ns, 48); tf->tf_rsp = rd64x(ns, 56); tf->tf_r8 = rd64x(ns, 64); tf->tf_r9 = rd64x(ns, 72);
-				tf->tf_r10 = rd64x(ns, 80); tf->tf_r11 = rd64x(ns, 88); tf->tf_r12 = rd64x(ns, 96); tf->tf_r13 = rd64x(ns, 104); tf->tf_r14 = rd64x(ns, 112);
-				tf->tf_r15 = rd64x(ns, 120); tf->tf_rip = rd64x(ns, 128);
-				tf->tf_rflags = (tf->tf_rflags & ~(uint64_t)PSL_USERCHANGE) | (rd64x(ns, 136) & PSL_USERCHANGE);	/* cs, fs, gs stay */
-				res = 0;
+					memcpy(st, d + 44, nc * 4);
+					if (darwin_state_set(td, nf, st, nc, buf) != KERN_SUCCESS)
+						kr = -1;
+				} else
+					kr = -1;
 			}
 		}
 		if (darwin_debug >= 1)
-			printf("darwinator: %s[%d]: exception reply id %u, return code %d: %s, new rip %#lx\n", td->td_proc->p_comm, td->td_proc->p_pid, rd32(d, 20), r->size >= 36 ? (int)rd32(d, 32) : -1, res == 0 ? "resumed" : "refused", (u_long)tf->tf_rip);
+			printf("darwinator: %s[%d]: exception reply id %u, answer %d\n", p->p_comm, p->p_pid, rd32(d, 20), kr);
 		kmsg_free(r);
 	}
 	kp_unref(rp);
 	kp_unref(hp);
+out:
+	if (buf != NULL)
+		darwin_state_buf_free(buf);
+	free(st, M_DARWIN_IPC);
+	return (kr);
+}
+
+/* the handlers of an exception type: the thread's, then the task's.  0: one of them took it */
+static int
+exc_deliver(struct thread *td, int type, const uint64_t code[2])
+{
+	struct ktask *t;
+	struct kexc *e;
+	int level, i, res = 1;
+
+	sx_xlock(&km_sx);
+	for (level = 0; level < 2 && res != 0; level++) {
+		if ((t = kt_get(td->td_proc, false)) == NULL)
+			break;
+		e = NULL;
+		if (level == 0) {
+			for (i = 0; i < KEXC_TH; i++)
+				if (t->thexc[i].tid == td->td_tid) { e = &t->thexc[i].e[type]; break; }
+		} else
+			e = &t->texc[type];
+		if (e == NULL || e->port == NULL || e->port->dead)
+			continue;
+		e->port->refs++;
+		if (exc_send(td, t, e->port, e->behavior, (uint32_t)e->flavor, type, code) == KERN_SUCCESS)
+			res = 0;
+	}
 	sx_xunlock(&km_sx);
 	return (res);
 }
+
+/* the exception of a fault (ksi_trapno != 0) and its codes; 0 when the signal is no fault */
+static int
+exc_of(const ksiginfo_t *ksi, uint64_t code[2])
+{
+	int type = exc_type_of(ksi->ksi_signo);
+
+	code[0] = code[1] = 0;
+	if (ksi->ksi_trapno == 0 || type == 0)
+		return (0);
+	if (ksi->ksi_trapno == T_PROTFLT)
+		code[0] = 13;					/* EXC_I386_GPFLT */
+	else if (type == EXC_T_BAD_ACCESS) {
+		/* the code of vm_fault as Mach names it: a fault at a mapped address is a protection failure (FreeBSD's signal codes do not tell) */
+		vm_map_t map = &curproc->p_vmspace->vm_map;
+		vm_map_entry_t entry;
+
+		vm_map_lock_read(map);
+		code[0] = vm_map_lookup_entry(map, (vm_offset_t)ksi->ksi_addr, &entry) ? 2 /* KERN_PROTECTION_FAILURE */ : 1 /* KERN_INVALID_ADDRESS */;
+		vm_map_unlock_read(map);
+		code[1] = (uint64_t)(uintptr_t)ksi->ksi_addr;
+	} else if (ksi->ksi_trapno == T_TRCTRAP)
+		code[0] = 1;					/* EXC_I386_SGL */
+	else
+		code[0] = ksi->ksi_signo == SIGTRAP ? 2 /* EXC_I386_BPT */ : 1 /* EXC_I386_INVOP, EXC_I386_DIV */;
+	return (type);
+}
+
+/* 0: a handler port took the fault (the registers of the thread are as it left them), 1: none did */
+int
+darwin_exc_raise(struct thread *td, ksiginfo_t *ksi)
+{
+	uint64_t code[2];
+	int type = exc_of(ksi, code);
+
+	return (type == 0 ? 1 : exc_deliver(td, type, code));
+}
+
+/* the program is about to die of this signal: EXC_CRASH for the signals that dump core (XNU: proc_prepareexit) */
+void
+darwin_exc_crash(struct thread *td, ksiginfo_t *ksi)
+{
+	uint64_t code[2], crash[2];
+	int sig = ksi->ksi_signo, type;
+
+	if (sig != SIGQUIT && sig != SIGILL && sig != SIGTRAP && sig != SIGABRT && sig != SIGEMT && sig != SIGFPE && sig != SIGBUS && sig != SIGSEGV && sig != SIGSYS)
+		return;
+	type = exc_of(ksi, code);
+	/* the numbers of the signals are the same on both systems */
+	crash[0] = (uint64_t)(sig & 0xff) << 24 | (uint64_t)(type & 0xf) << 20 | (code[0] & 0xfffff);
+	crash[1] = type != 0 ? code[1] : 0;
+	(void)exc_deliver(td, EXC_T_CRASH, crash);
+}
 #else	/* the delivery is written for the registers of amd64 (the signal frame of arm64 has no sentinel catcher): the faults stay signals */
 void darwin_exc_catch(struct proc *p __unused) { }
+void darwin_exc_rearm(struct proc *p __unused) { }
 int darwin_exc_raise(struct thread *td __unused, ksiginfo_t *ksi __unused) { return (1); }
+void darwin_exc_crash(struct thread *td __unused, ksiginfo_t *ksi __unused) { }
 #endif
 
 static eventhandler_tag fork_tag, exit_tag;

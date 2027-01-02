@@ -27,6 +27,9 @@ exception handler inherited from launchd.
 `thrstate_arm64.c` is the arm64 counterpart of `thrstate.c` and needs an Apple silicon Mac for the reference.  There is
 no arm64 runtime to run it on darwinator yet: the arm64 thread states are only compiled there.
 
+`excport.c` (the exception messages of every behavior, thread before task handler, handler before signal handler,
+`EXC_CRASH`) and `ptrace.c` (as root) run the same way.  macOS 26.7.2 and darwinator: 0 failures.
+
 `thrstate.c` skips `thread_suspend2` / `thread_resume2` where libSystem does not export them (macOS 15).
 
 `msgx.c` (`recvmsg_x` / `sendmsg_x`), `procinfo.c` (libproc: process lists, BSD and task information, open files, current

@@ -76,6 +76,14 @@ jobs:
           ./taskinfo
           sudo ./taskinfo
           ./machtraps
+      - name: Exception ports and ptrace as macOS
+        if: always()
+        run: |
+          set -e
+          cc -O1 -o excport tests/mac/excport.c
+          ./excport
+          cc -O1 -o ptrace tests/mac/ptrace.c
+          sudo ./ptrace
 
   # the module preloaded by the boot loader: needs a reboot and the serial console, so it runs in QEMU on the runner
   preload:

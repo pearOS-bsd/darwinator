@@ -7,6 +7,7 @@
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/sysent.h>
 #include <sys/syscall.h>
@@ -287,6 +288,57 @@ darwin_trapno(int trapno)
 	return ((uint16_t)trapno);
 }
 
+/*
+ * A Mach exception handler took a fault of a program that also has a signal handler for it: no frame is built, but FreeBSD's trapsignal() blocks the signal after
+ * sendsig returns (postsig_done).  The mask that the thread had is put back on its way to user space.
+ */
+static MALLOC_DEFINE(M_DMASK, "dsigmask", "darwinator signal masks");
+struct dmask {
+	LIST_ENTRY(dmask) link;
+	struct thread	*td;
+	lwpid_t		 tid;
+	sigset_t	 mask;
+};
+static LIST_HEAD(, dmask) dmasks = LIST_HEAD_INITIALIZER(dmasks);
+static struct mtx dmask_mtx;
+MTX_SYSINIT(darwin_dmask, &dmask_mtx, "dsigmask", MTX_DEF);
+
+static void
+dmask_ast(struct thread *td, int asts __unused)
+{
+	struct dmask *m, *next;
+
+	mtx_lock(&dmask_mtx);
+	LIST_FOREACH_SAFE(m, &dmasks, link, next)
+		if (m->td == td) {
+			LIST_REMOVE(m, link);
+			if (m->tid == td->td_tid)
+				break;
+			free(m, M_DMASK);		/* of a thread that ended */
+		}
+	mtx_unlock(&dmask_mtx);
+	if (m != NULL) {
+		PROC_LOCK(td->td_proc);
+		td->td_sigmask = m->mask;
+		PROC_UNLOCK(td->td_proc);
+		free(m, M_DMASK);
+	}
+}
+
+static void
+dmask_keep(struct thread *td, const sigset_t *mask)
+{
+	struct dmask *m = malloc(sizeof(*m), M_DMASK, M_WAITOK);
+
+	m->td = td;
+	m->tid = td->td_tid;
+	m->mask = *mask;
+	mtx_lock(&dmask_mtx);
+	LIST_INSERT_HEAD(&dmasks, m, link);
+	mtx_unlock(&dmask_mtx);
+	ast_sched(td, TAD_MOD2);
+}
+
 static void
 darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 {
@@ -319,12 +371,13 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 	}
 	siginfo = SIGISMEMBER(psp->ps_siginfo, ksi->ksi_signo);
 	if (catcher == DARWIN_EXC_CATCHER) {			/* a fault of a process with Mach exception handlers: the handler port gets the exception, the thread goes on with its answer */
-		int r = 1;
+		int r;
 
 		mtx_unlock(&psp->ps_mtx);
 		PROC_UNLOCK(p);
-		if (ksi->ksi_trapno != 0)			/* a signal sent by a program is no exception */
-			r = darwin_exc_raise(td, ksi);
+		r = darwin_exc_raise(td, ksi);			/* (a signal sent by a program is no exception) */
+		if (r != 0)
+			darwin_exc_crash(td, ksi);
 		PROC_LOCK(p);
 		mtx_lock(&psp->ps_mtx);
 		if (r == 0)
@@ -332,6 +385,19 @@ darwin_sendsig(sig_t catcher, ksiginfo_t *ksi, sigset_t *mask)
 		mtx_unlock(&psp->ps_mtx);
 		sigexit(td, ksi->ksi_signo);			/* no handler for this fault, or it failed: the signal's default action */
 		/* NOTREACHED */
+	}
+	if (ksi->ksi_trapno != 0) {				/* the Mach exception comes before the program's own signal handler */
+		int r;
+
+		mtx_unlock(&psp->ps_mtx);
+		PROC_UNLOCK(p);
+		r = darwin_exc_raise(td, ksi);
+		if (r == 0)
+			dmask_keep(td, &td->td_sigmask);
+		PROC_LOCK(p);
+		mtx_lock(&psp->ps_mtx);
+		if (r == 0)
+			return;
 	}
 	native_sendsig(catcher, ksi, mask);
 	if (redirected) {		/* the caller applies SIGBUS's mask and flags; the frame is SIGSEGV's */
@@ -400,6 +466,24 @@ darwin_sigframe_init(struct sysentvec *sv)
 {
 	native_sendsig = sv->sv_sendsig;
 	sv->sv_sendsig = darwin_sendsig;
+}
+
+void
+darwin_sigmask_init(void)
+{
+	ast_register(TAD_MOD2, ASTR_ASTF_REQUIRED, 0, dmask_ast);	/* FreeBSD spells it so */
+}
+
+void
+darwin_sigmask_fini(void)
+{
+	struct dmask *m;
+
+	ast_deregister(TAD_MOD2);
+	while ((m = LIST_FIRST(&dmasks)) != NULL) {
+		LIST_REMOVE(m, link);
+		free(m, M_DMASK);
+	}
 }
 
 /*
