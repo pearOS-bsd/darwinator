@@ -1770,13 +1770,15 @@ da_vol_caps(struct thread *td, const char *path, char *word)
 {
 	struct statfs *fs = malloc(sizeof(*fs), M_DARWIN, M_WAITOK);
 	uint32_t caps;
-	bool zfs = false, swap = false;
+	bool zfs = false, swap = false, excl = false;
 
 	if (kern_statfs(td, path, UIO_SYSSPACE, fs) == 0) {
 		const char *t = fs->f_fstypename;
 
 		zfs = strcmp(t, "zfs") == 0;
-		swap = darwin_has_rename_flags() && (zfs || strcmp(t, "ufs") == 0 || strcmp(t, "tmpfs") == 0 || strcmp(t, "nullfs") == 0);
+		excl = darwin_has_rename_flags() && (zfs || strcmp(t, "ufs") == 0 || strcmp(t, "tmpfs") == 0 || strcmp(t, "nullfs") == 0);
+		/* UFS with soft updates (and so a nullfs, whose lower volume may be one) exchanges files but not directories: not the whole of RENAME_SWAP */
+		swap = excl && strcmp(t, "nullfs") != 0 && !(strcmp(t, "ufs") == 0 && (fs->f_flags & MNT_SOFTDEP) != 0);
 	}
 	free(fs, M_DARWIN);
 	memcpy(&caps, word, 4);
@@ -1784,7 +1786,9 @@ da_vol_caps(struct thread *td, const char *path, char *word)
 	if (zfs)
 		caps |= 0x00010000u;
 	if (swap)
-		caps |= 0x000c0000u;
+		caps |= 0x00040000u;
+	if (excl)
+		caps |= 0x00080000u;
 	memcpy(word, &caps, 4);
 }
 
