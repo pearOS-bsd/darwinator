@@ -52,6 +52,8 @@ jobs:
           set -e
           cc -O1 -o thrsusp tests/mac/thrsusp.c
           sudo ./thrsusp
+          cc -O1 -o thrstate tests/mac/thrstate.c
+          sudo ./thrstate
           cc -O1 -o iokit_uc tests/mac/iokit_uc.c -framework IOKit -framework CoreFoundation
           ./iokit_uc
 

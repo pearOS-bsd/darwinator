@@ -19,36 +19,22 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/ptrace.h>
-#include <sys/reg.h>
 #include <sys/queue.h>
 #include <sys/sched.h>
 #include <sys/signalvar.h>
 #include <sys/sleepqueue.h>
 #include <sys/smp.h>
 
-#include <vm/vm.h>
-#include <vm/vm_param.h>
-#include <vm/pmap.h>
-
 #include <machine/cpu.h>
-#include <machine/frame.h>
-#include <machine/pcb.h>
-#include <machine/psl.h>
-#include <machine/reg.h>
 #include <machine/smp.h>
 
+#include "mach_state.h"
 #include "mach_suspend.h"
 
 #define	KR_SUCCESS		0
 #define	KR_INVALID_ARGUMENT	4
 #define	KR_FAILURE		5
 #define	KR_TERMINATED		37
-
-#define	THREAD_STATE64		4		/* x86_THREAD_STATE64 */
-#define	FLOAT_STATE64		5
-#define	THREAD_STATE		7		/* the unified form: flavor, count, state */
-#define	THREAD_STATE64_COUNT	42
-#define	FLOAT_STATE64_COUNT	131
 
 static MALLOC_DEFINE(M_DSUSP, "darwinsusp", "darwinator thread suspension");
 
@@ -59,11 +45,6 @@ struct dthr {
 	int		 stops;			/* XNU user_stop_count */
 	int		 holds;			/* a get_state / set_state in progress */
 	bool		 parked;
-#if defined(__amd64__)
-	bool		 have_regs, have_fp;	/* a state set while the thread was in the kernel: applied on its way out */
-	struct reg	 regs;
-	struct fpreg	 fp;
-#endif
 };
 struct dholder {
 	LIST_ENTRY(dholder) link;
@@ -135,30 +116,6 @@ ds_get(struct thread *td, struct dthr **nr)
 	return (r);
 }
 
-#if defined(__amd64__)
-static void
-ds_apply(struct thread *td, struct dthr *r)
-{
-	struct trapframe *tf = td->td_frame;
-	const struct reg *s = &r->regs;
-
-	if (r->have_regs) {
-		tf->tf_rax = s->r_rax; tf->tf_rbx = s->r_rbx; tf->tf_rcx = s->r_rcx; tf->tf_rdx = s->r_rdx;
-		tf->tf_rdi = s->r_rdi; tf->tf_rsi = s->r_rsi; tf->tf_rbp = s->r_rbp; tf->tf_rsp = s->r_rsp;
-		tf->tf_r8 = s->r_r8; tf->tf_r9 = s->r_r9; tf->tf_r10 = s->r_r10; tf->tf_r11 = s->r_r11;
-		tf->tf_r12 = s->r_r12; tf->tf_r13 = s->r_r13; tf->tf_r14 = s->r_r14; tf->tf_r15 = s->r_r15;
-		tf->tf_rip = s->r_rip;
-		tf->tf_rflags = (tf->tf_rflags & ~(register_t)PSL_USERCHANGE) | (s->r_rflags & PSL_USERCHANGE);
-		set_pcb_flags(td->td_pcb, PCB_FULL_IRET);	/* every register comes back, rcx and r11 too */
-		r->have_regs = false;
-	}
-	if (r->have_fp) {
-		(void)set_fpregs(td, &r->fp);
-		r->have_fp = false;
-	}
-}
-#endif
-
 /* The process is going away: its threads must not stay parked. */
 static bool
 ds_dying(struct thread *td)
@@ -200,9 +157,6 @@ ds_ast(struct thread *td, int asts __unused)
 	}
 	if (r != NULL) {
 		r->parked = false;
-#if defined(__amd64__)
-		ds_apply(td, r);
-#endif
 		if (r->stops == 0 && r->holds == 0) {
 			LIST_REMOVE(r, link);
 			free(r, M_DSUSP);
@@ -269,11 +223,7 @@ static void
 ds_release(struct thread *t2, struct dthr *r)
 {
 	wakeup(r);
-	if (r->stops == 0 && r->holds == 0 && !r->parked
-#if defined(__amd64__)
-	    && !r->have_regs && !r->have_fp
-#endif
-	    ) {
+	if (r->stops == 0 && r->holds == 0 && !r->parked) {
 		LIST_REMOVE(r, link);
 		free(r, M_DSUSP);
 	} else if (t2 != NULL)
@@ -401,152 +351,45 @@ ds_drop(struct thread *t2, struct dthr *r)
 	PROC_UNLOCK(p);
 }
 
-#if defined(__amd64__)
-static void
-ds_regs_from_frame(const struct trapframe *tf, struct reg *s)
-{
-	bzero(s, sizeof(*s));
-	s->r_rax = tf->tf_rax; s->r_rbx = tf->tf_rbx; s->r_rcx = tf->tf_rcx; s->r_rdx = tf->tf_rdx;
-	s->r_rdi = tf->tf_rdi; s->r_rsi = tf->tf_rsi; s->r_rbp = tf->tf_rbp; s->r_rsp = tf->tf_rsp;
-	s->r_r8 = tf->tf_r8; s->r_r9 = tf->tf_r9; s->r_r10 = tf->tf_r10; s->r_r11 = tf->tf_r11;
-	s->r_r12 = tf->tf_r12; s->r_r13 = tf->tf_r13; s->r_r14 = tf->tf_r14; s->r_r15 = tf->tf_r15;
-	s->r_rip = tf->tf_rip; s->r_rflags = tf->tf_rflags; s->r_cs = tf->tf_cs;
-}
-
-/* x86_thread_state64_t: rax rbx rcx rdx rdi rsi rbp rsp r8 .. r15 rip rflags cs fs gs */
-static void
-ds_state64(const struct reg *s, uint32_t *out)
-{
-	uint64_t v[21] = { s->r_rax, s->r_rbx, s->r_rcx, s->r_rdx, s->r_rdi, s->r_rsi, s->r_rbp, s->r_rsp, s->r_r8, s->r_r9,
-	    s->r_r10, s->r_r11, s->r_r12, s->r_r13, s->r_r14, s->r_r15, s->r_rip, s->r_rflags, s->r_cs, 0, 0 };
-
-	memcpy(out, v, sizeof(v));
-}
-
+/*
+ * thread_get_state / thread_set_state.  The target is the calling thread or is held: its user registers are in
+ * td_frame, its FPU and debug registers in its pcb.  They are written where they are, as XNU writes the saved state:
+ * when a thread is in a system call, the call's return value then overwrites rax (and rdx, carry), as on a Mac.
+ */
 static int
-ds_parse64(const uint32_t *in, struct reg *s)
+ds_state(struct thread *td, pid_t pid, lwpid_t tid, uint32_t flavor, uint32_t *state, const uint32_t *in, uint32_t *count)
 {
-	uint64_t v[21];
+	struct dthr *r = NULL;
+	struct thread *t2;
+	void *buf;
+	int kr;
 
-	memcpy(v, in, sizeof(v));
-	if (v[7] >= VM_MAXUSER_ADDRESS || v[16] >= VM_MAXUSER_ADDRESS)	/* XNU: the stack and the program counter are canonical user addresses */
-		return (KR_INVALID_ARGUMENT);
-	bzero(s, sizeof(*s));
-	s->r_rax = v[0]; s->r_rbx = v[1]; s->r_rcx = v[2]; s->r_rdx = v[3]; s->r_rdi = v[4]; s->r_rsi = v[5]; s->r_rbp = v[6];
-	s->r_rsp = v[7]; s->r_r8 = v[8]; s->r_r9 = v[9]; s->r_r10 = v[10]; s->r_r11 = v[11]; s->r_r12 = v[12]; s->r_r13 = v[13];
-	s->r_r14 = v[14]; s->r_r15 = v[15]; s->r_rip = v[16]; s->r_rflags = v[17];	/* cs, fs, gs stay, as on XNU (USER_CS) */
-	return (KR_SUCCESS);
+	buf = darwin_state_buf_alloc();
+	if (tid == td->td_tid) {
+		kr = in == NULL ? darwin_state_get(td, flavor, state, count, buf) : darwin_state_set(td, flavor, in, *count, buf);
+	} else if ((kr = ds_hold(pid, tid)) == KR_SUCCESS) {
+		if ((t2 = ds_held_thread(pid, tid, &r)) == NULL)
+			kr = KR_TERMINATED;
+		else {
+			kr = in == NULL ? darwin_state_get(t2, flavor, state, count, buf) :
+			    darwin_state_set(t2, flavor, in, *count, buf);
+			ds_drop(t2, r);
+		}
+	}
+	darwin_state_buf_free(buf);
+	return (kr);
 }
-#endif
 
 int
 darwin_thread_get_state(struct thread *td, pid_t pid, lwpid_t tid, uint32_t flavor, uint32_t *state, uint32_t *count)
 {
-#if defined(__amd64__)
-	struct dthr *r = NULL;
-	struct thread *t2;
-	struct reg regs;
-	struct fpreg fp;
-	uint32_t need, max = *count;
-	bool self = tid == td->td_tid;
-	int kr;
-
-	need = flavor == THREAD_STATE64 ? THREAD_STATE64_COUNT : flavor == THREAD_STATE ? THREAD_STATE64_COUNT + 2 :
-	    flavor == FLOAT_STATE64 ? FLOAT_STATE64_COUNT : 0;
-	if (need == 0 || max < need)
-		return (KR_INVALID_ARGUMENT);
-	if (self) {
-		ds_regs_from_frame(td->td_frame, &regs);
-		if (flavor == FLOAT_STATE64)
-			(void)fill_fpregs(td, &fp);
-	} else {
-		if ((kr = ds_hold(pid, tid)) != KR_SUCCESS)
-			return (kr);
-		if ((t2 = ds_held_thread(pid, tid, &r)) == NULL)
-			return (KR_TERMINATED);
-		if (r->have_regs)
-			regs = r->regs;
-		else
-			ds_regs_from_frame(t2->td_frame, &regs);
-		if (flavor == FLOAT_STATE64) {
-			if (r->have_fp)
-				fp = r->fp;
-			else {
-				mtx_unlock(&ds_mtx);		/* fill_fpregs saves the FPU: the process stays locked */
-				(void)fill_fpregs(t2, &fp);
-				mtx_lock(&ds_mtx);
-				r = ds_find(t2);
-			}
-		}
-		MPASS(r != NULL);
-		ds_drop(t2, r);
-	}
-	bzero(state, need * 4);
-	if (flavor == THREAD_STATE64)
-		ds_state64(&regs, state);
-	else if (flavor == THREAD_STATE) {
-		state[0] = THREAD_STATE64;
-		state[1] = THREAD_STATE64_COUNT;
-		ds_state64(&regs, state + 2);
-	} else
-		memcpy(state + 2, &fp, sizeof(fp));	/* two reserved words, then the FXSAVE image */
-	*count = need;
-	return (KR_SUCCESS);
-#else
-	return (KR_INVALID_ARGUMENT);
-#endif
+	return (ds_state(td, pid, tid, flavor, state, NULL, count));
 }
 
 int
 darwin_thread_set_state(struct thread *td, pid_t pid, lwpid_t tid, uint32_t flavor, const uint32_t *state, uint32_t count)
 {
-#if defined(__amd64__)
-	struct dthr *r, *nr;
-	struct thread *t2;
-	struct reg regs;
-	struct fpreg fp;
-	bool self = tid == td->td_tid;
-	int kr;
-
-	if (flavor == THREAD_STATE64 && count >= THREAD_STATE64_COUNT)
-		kr = ds_parse64(state, &regs);
-	else if (flavor == THREAD_STATE && count >= THREAD_STATE64_COUNT + 2 && state[0] == THREAD_STATE64 && state[1] == THREAD_STATE64_COUNT)
-		kr = ds_parse64(state + 2, &regs);
-	else if (flavor == FLOAT_STATE64 && count == FLOAT_STATE64_COUNT) {
-		memcpy(&fp, state + 2, sizeof(fp));
-		kr = KR_SUCCESS;
-	} else
-		kr = KR_INVALID_ARGUMENT;
-	if (kr != KR_SUCCESS)
-		return (kr);
-	if (self) {		/* applied on the way out of this call, after its return value */
-		nr = malloc(sizeof(*nr), M_DSUSP, M_WAITOK | M_ZERO);
-		mtx_lock(&ds_mtx);
-		r = ds_get(td, &nr);
-		if (flavor == FLOAT_STATE64) {
-			r->fp = fp; r->have_fp = true;
-		} else {
-			r->regs = regs; r->have_regs = true;
-		}
-		mtx_unlock(&ds_mtx);
-		ast_sched(td, TDA_MOD1);
-		free(nr, M_DSUSP);
-		return (KR_SUCCESS);
-	}
-	if ((kr = ds_hold(pid, tid)) != KR_SUCCESS)
-		return (kr);
-	if ((t2 = ds_held_thread(pid, tid, &r)) == NULL)
-		return (KR_TERMINATED);
-	if (flavor == FLOAT_STATE64) {
-		r->fp = fp; r->have_fp = true;
-	} else {
-		r->regs = regs; r->have_regs = true;
-	}
-	ds_drop(t2, r);
-	return (KR_SUCCESS);
-#else
-	return (KR_INVALID_ARGUMENT);
-#endif
+	return (ds_state(td, pid, tid, flavor, NULL, state, &count));
 }
 
 int
@@ -569,6 +412,8 @@ darwin_task_suspend_count(struct proc *p)
 	struct dtask *t;
 	int n;
 
+	if (LIST_EMPTY(&ds_tasks))		/* the idle threads of every workqueue ask this in their loop */
+		return (0);
 	mtx_lock(&ds_mtx);
 	n = (t = ds_task(p)) != NULL ? t->stops : 0;
 	mtx_unlock(&ds_mtx);
@@ -689,6 +534,7 @@ darwin_susp_newthread(struct thread *newtd)
 {
 	struct dtask *t;
 
+	darwin_state_newthread(newtd);
 	mtx_lock(&ds_mtx);
 	if ((t = ds_task(newtd->td_proc)) != NULL && t->stops > 0)
 		newtd->td_ast |= TDAI(TDA_MOD1);	/* the thread is not visible yet */

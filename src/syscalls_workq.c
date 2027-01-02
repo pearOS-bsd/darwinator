@@ -544,6 +544,9 @@ wq_park_loop(struct thread *td, struct wqp *w, struct wqthr *t, uint64_t item, i
 	mtx_unlock(&wq_mtx);
 	t->parked = 1;
 	for (;;) {
+		/* a suspended task takes no work and gets no threads (XNU workq_proc_suspended): the events stay for later */
+		if (darwin_task_suspend_count(td->td_proc) > 0)
+			goto idle;
 		/* work that was asked for */
 		mtx_lock(&wq_mtx);
 		if (w->want > 0 || w->want_oc > 0 || w->want_co > 0) {
@@ -730,6 +733,7 @@ nowant:
 		}
 		/* a thread beyond the first two that was idle for long sleeps for long (a request for threads wakes it): the first two look at the kqueues.  A thread does not end here: libpthread keeps
 		 * every thread in its list, and the memory of one that ended is gone, so the next new thread would write there */
+idle:
 		quiet++;
 		error = tsleep(t, PCATCH, "wqpark", (t - w->thr) >= 2 ? hz : WQ_POLL * (1 + MIN(quiet / 100, 9)));	/* the poll backs off while nothing comes (up to 20 ms): launchservicesd has 16 workloops and two threads that looked at all of them 500 times a second used 1.5 CPUs */
 		if (error == EINTR || error == ERESTART) {

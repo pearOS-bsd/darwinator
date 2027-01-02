@@ -20,7 +20,7 @@ int	darwin_thread_suspend(struct thread *td, pid_t pid, lwpid_t tid);
 int	darwin_thread_resume(struct thread *td, pid_t pid, lwpid_t tid);
 int	darwin_thread_abort(pid_t pid, lwpid_t tid);
 /* thread_get_state / thread_set_state: state holds *count 32-bit words (at most DARWIN_STATE_MAX) */
-#define	DARWIN_STATE_MAX	132
+#define	DARWIN_STATE_MAX	614
 int	darwin_thread_get_state(struct thread *td, pid_t pid, lwpid_t tid, uint32_t flavor, uint32_t *state, uint32_t *count);
 int	darwin_thread_set_state(struct thread *td, pid_t pid, lwpid_t tid, uint32_t flavor, const uint32_t *state, uint32_t count);
 /* thread_info / task_info: the suspend count of XNU (user_stop_count) */

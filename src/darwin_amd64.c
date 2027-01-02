@@ -34,6 +34,7 @@ extern uint64_t tsc_freq;
 #include <sys/signalvar.h>
 #include <machine/trap.h>
 #include "darwinator.h"
+#include "mach_state.h"
 
 #define	NARGREGS_DARWIN	6
 
@@ -254,13 +255,25 @@ darwin_bus_catch(struct proc *p)
 }
 
 /* the number of a trap as a Mac has it (the vector of x86), FreeBSD's numbers differ for these */
-static uint16_t
+uint16_t
 darwin_trapno(int trapno)
 {
 	switch (trapno) {
 	case T_PRIVINFLT: return (6);
 	case T_PROTFLT: return (13);
 	case T_PAGEFLT: return (14);
+	case T_BPTFLT: return (3);
+	case T_TRCTRAP: return (1);
+	case T_DIVIDE: return (0);
+	case T_OFLOW: return (4);
+	case T_BOUND: return (5);
+	case T_DNA: return (7);
+	case T_SEGNPFLT: return (11);
+	case T_STKFLT: return (12);
+	case T_ARITHTRAP: return (16);
+	case T_ALIGNFLT: return (17);
+	case T_MCHK: return (18);
+	case T_XMMFLT: return (19);
 	}
 	return ((uint16_t)trapno);
 }

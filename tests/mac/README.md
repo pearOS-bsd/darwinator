@@ -14,3 +14,9 @@ These need a Mac SDK framework (IOSurface ...), so they are built on the Mac and
 a user client or method) run the same binary on a Mac and on darwinator: build on the Mac, copy to a FreeBSD VM that has the
 Mac's dyld cache, set `kern.darwinator.dyld=1 kern.darwinator.two_volumes=2` and run (`thrsusp` as root).  macOS 26.7.2 and
 darwinator: 0 failures, the same "info" lines.
+
+`thrstate.c` (every thread state flavor of `thread_get_state` with its counts, debug, AVX and exception state,
+`thread_set_state` during a system call, `thread_suspend2`, the exception port calls, the workqueue of a suspended
+task): built and run the same way, as root; the "info" lines are compared with the Mac's.  Differences on darwinator:
+AVX-512 state is served when the machine has it, an extra idle workqueue thread, `rdx` after a system call, and no
+exception handler inherited from launchd.
