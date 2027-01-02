@@ -29,6 +29,7 @@ jobs:
             sudo sh tests/run.sh || { echo "== dmesg"; dmesg | tail -40; exit 1; }
             # the I/O Kit registry: the core in userland, then ioregd against the loaded module (the hardware of the runner's VM)
             cc -Wall -Werror -Isrc tests/ioreg_test.c src/ioreg.c -o /tmp/ioreg_test && /tmp/ioreg_test
+            sh tests/coretrust/run.sh /tmp/coretrust
             make -C ioregd SYSDIR=/usr/src/sys
             sudo kldload ./darwinator.ko 2>/dev/null || true
             sudo ./ioregd/obj*/ioregd -1v > /tmp/ioregd.log 2>&1 || sudo ./ioregd/ioregd -1v > /tmp/ioregd.log 2>&1

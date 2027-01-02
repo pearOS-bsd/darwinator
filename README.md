@@ -158,7 +158,12 @@ CS_ADHOC CS_RUNTIME ...` from the directory; `CS_PLATFORM_BINARY` for a cdhash o
 signature, or with restricted entitlements and no trust cache entry, is killed; library validation refuses libraries (`F_CHECK_LV`); dyld is told that a hardened or restricted
 process is restricted.  Trust caches (Apple's format, version 1): preloaded with `loader.conf` (`darwinator_tc_load="YES"`, `darwinator_tc_name="/boot/darwinator.tc"`,
 `darwinator_tc_type="darwinator_trustcache"`) or added by root with `kern.darwinator.trustcache_load=/path` until `trustcache_lock=1`.  `iso/tools/trustcache.py` makes them.
-Not done: pages are verified at exec and at `F_ADDFILESIGS`, not at page-in; certificate (CMS) signatures are not checked (no amfid); no launch constraints, no provisioning profiles.
+Certificate (CMS) signatures (`src/coretrust.c`, CoreTrust's part of XNU): the signed attributes, the code directory hash (and hash agility), RSA PKCS#1 v1.5 and the chain up to the
+Apple Root CA (known by its SHA-256) are checked; Apple's own software (leaf mark 1.2.840.113635.100.6.22, code directory with a platform) is a platform binary without a trust cache
+entry, Mac App Store programs keep their restricted entitlements, a wrong signature makes the program invalid, other signers are nobody in particular.  `sh tests/coretrust/run.sh` tests it
+against chains of its own.
+Not done: pages are verified at exec and at `F_ADDFILESIGS`, not at page-in (the dyld shared cache is not verified); no certificate dates or revocation, no elliptic curve keys, no amfid,
+no launch constraints, no provisioning profiles.
 Test: `sh tests/mac/codesign.sh build DIR` on a Mac, `run DIR` on both (the outputs are identical), `enforce DIR` on darwinator.
 
 **csops.**  With `kern.darwinator.entitlements=0` (a debugging switch; the default is 1 on main since d2e278c) `csops` answers as XNU does for an unsigned program: status 0, `EINVAL` for ops 7 (entitlements XML), 16 (DER), 10 (signature blob),

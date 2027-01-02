@@ -36,6 +36,7 @@
 #include "darwinator.h"
 #include "darwin_abi.h"
 #include "codesign.h"
+#include "coretrust.h"
 
 static MALLOC_DEFINE(M_DCS, "darwin_cs", "Mach-O code signatures");
 
@@ -68,7 +69,10 @@ struct darwin_cs {
 	uint8_t		*blob;		/* the SuperBlob */
 	size_t		blen;
 	uint32_t	ent, entlen, der, derlen;	/* offsets in blob (0: none) */
-	bool		cms;		/* a CMS signature that we cannot check */
+	int8_t		signer;		/* of the certificate signature (coretrust.h); 0: ad hoc */
+	uint8_t		cdplatform;	/* the platform byte of the code directory */
+	uint32_t	cms, cmslen;	/* the SignedData in blob (0: none) */
+	uint32_t	primary, primarylen;	/* the code directory of slot 0 */
 	bool		restricted;	/* an entitlement that only a platform binary or a provisioned one may have */
 	bool		resflag;	/* CS_RESTRICT */
 	bool		amfiflags;	/* app-sandbox, app-protection: CS_KILL */
@@ -531,7 +535,11 @@ dcs_parse(struct darwin_cs *cs, const uint8_t **cdp, size_t *cdlenp)
 		if (type == CSSLOT_CODEDIRECTORY || (type >= CSSLOT_ALTERNATE && type < CSSLOT_ALTERNATE_LIMIT)) {
 			if (magic != CSMAGIC_CODEDIRECTORY || len < 44)
 				return ("bad code directory");
-			primary |= type == CSSLOT_CODEDIRECTORY;
+			if (type == CSSLOT_CODEDIRECTORY) {
+				primary = true;
+				cs->primary = off;
+				cs->primarylen = len;
+			}
 			if (dcs_rank(b[off + 37]) > best) {
 				best = dcs_rank(b[off + 37]);
 				cd = b + off;
@@ -545,8 +553,10 @@ dcs_parse(struct darwin_cs *cs, const uint8_t **cdp, size_t *cdlenp)
 				return ("bad entitlements blob");
 			blobs[type] = b + off;
 			blen[type] = len;
-		} else if (type == CSSLOT_SIGNATURE && magic == CSMAGIC_BLOBWRAPPER && len > 8)
-			cs->cms = true;
+		} else if (type == CSSLOT_SIGNATURE && magic == CSMAGIC_BLOBWRAPPER && len > 8) {
+			cs->cms = off + 8;
+			cs->cmslen = len - 8;
+		}
 	}
 	if (!primary || cd == NULL)
 		return ("no usable code directory");
@@ -559,6 +569,7 @@ dcs_parse(struct darwin_cs *cs, const uint8_t **cdp, size_t *cdlenp)
 	nspecial = BE32(cd + 24);
 	ncode = BE32(cd + 28);
 	cs->hashtype = cd[37];
+	cs->cdplatform = cd[38];
 	hs = cd[36];
 	if (version < 0x20001 || version > 0x2f000 || (int)hs != dcs_hashsize(cs->hashtype))
 		return ("code directory version or hash size");
@@ -665,6 +676,26 @@ darwin_cs_rele(struct darwin_cs *cs)
 		dcs_free(cs);
 }
 
+void
+dct_hash(int type, const void *d, size_t n, uint8_t out[48])
+{
+	dcs_hash(type, d, n, out);
+}
+
+/* a platform binary: in a trust cache, or Apple's own software by its certificate (on a Mac: CoreTrust's policy flags) */
+static bool
+dcs_platform(const struct darwin_cs *cs)
+{
+	return (dcs_tc_lookup(cs->cdhash) || (cs->signer == DCT_APPLE_SOFTWARE && cs->cdplatform != 0));
+}
+
+/* restricted entitlements are honoured for platform binaries and for what the Mac App Store signed */
+static bool
+dcs_may_restrict(const struct darwin_cs *cs, bool platform)
+{
+	return (platform || cs->signer == DCT_APP_STORE);
+}
+
 /* NULL: no signature.  The vnode is not locked. */
 static struct darwin_cs *
 dcs_verify(struct vnode *vp, off_t base, struct thread *td)
@@ -701,6 +732,16 @@ dcs_verify(struct vnode *vp, off_t base, struct thread *td)
 	}
 	if (cs->invalid == NULL && darwin_amfi != 0)
 		cs->invalid = dcs_pages(cs, vp, base, cd, sigoff, segend, td);
+	if (cs->invalid == NULL && darwin_amfi != 0) {
+		if (cs->cms != 0) {
+			const char *why = NULL;
+
+			cs->signer = dct_evaluate(cs->blob + cs->cms, cs->cmslen, cd, cdlen, cs->blob + cs->primary, cs->primarylen, &why);
+			if (cs->signer == DCT_BROKEN)
+				cs->invalid = why;
+		} else if ((cs->cdflags & DCS_ADHOC) == 0)
+			cs->invalid = "neither an ad hoc nor a certificate signature";
+	}
 	if (cs->ent != 0 && !dcs_plist_keys((const char *)cs->blob + cs->ent + 8, cs->entlen - 8, dcs_classify, cs)) {
 		cs->restricted = cs->resflag = true;	/* what cannot be read is not trusted */
 		if (cs->invalid == NULL)
@@ -923,7 +964,7 @@ darwin_cs_exec(struct thread *td __unused, struct proc *p, struct darwin_cs *cs,
 		refcount_acquire(&cs->refs);
 		n->cs = cs;
 		/* without any trust cache there are no platform binaries to tell apart: every signed program is one, until enforcement */
-		n->platform = cs->invalid == NULL && (dcs_tc_lookup(cs->cdhash) || (mode < 2 && dcs_tc_total == 0));
+		n->platform = cs->invalid == NULL && (dcs_platform(cs) || (mode < 2 && dcs_tc_total == 0));
 		n->flags = DCS_SIGNED | (cs->invalid == NULL ? DCS_VALID : 0) | (cs->cdflags & CS_ALLOWED_MACHO);
 		if (n->platform)		/* as measured on the Mac: a platform binary does not show CS_ADHOC */
 			n->flags = (n->flags & ~DCS_ADHOC) | DCS_PLATFORM_BINARY | DCS_DYLD_PLATFORM;
@@ -941,8 +982,8 @@ darwin_cs_exec(struct thread *td __unused, struct proc *p, struct darwin_cs *cs,
 			n->flags = 0;
 		if (cs->invalid != NULL)
 			why = cs->invalid;
-		else if (cs->restricted && !n->platform)
-			why = cs->cms ? "restricted entitlements, and a certificate signature that cannot be checked" :
+		else if (cs->restricted && !dcs_may_restrict(cs, n->platform))
+			why = cs->signer != 0 ? "restricted entitlements, and no provisioning profile is looked at" :
 			    "restricted entitlements without a trust cache entry";
 	}
 	mtx_lock(&dcs_mtx);
@@ -1052,7 +1093,7 @@ darwin_cs_entitled(struct proc *p, const char *key)
 	if (!darwin_cs_lookup(p->p_pid, &i) || i.cs == NULL)
 		return (false);
 	/* enforced: only a valid signature gives entitlements, and restricted ones only to a platform binary */
-	yes = (darwin_amfi != 2 || (i.cs->invalid == NULL && (!i.cs->restricted || i.platform))) && dcs_ent_true(i.cs, key);
+	yes = (darwin_amfi != 2 || (i.cs->invalid == NULL && (!i.cs->restricted || dcs_may_restrict(i.cs, i.platform)))) && dcs_ent_true(i.cs, key);
 	darwin_cs_rele(i.cs);
 	return (yes);
 }
@@ -1122,7 +1163,7 @@ darwin_cs_check_lv(struct thread *td, struct vnode *vp, off_t slice, char *why, 
 			reason = "mapped file is not signed";
 		else if (lib->invalid != NULL)
 			reason = "mapped file has no valid signature";
-		else if (!dcs_tc_lookup(lib->cdhash) && (i.platform || lib->team[0] == 0 || strcmp(lib->team, i.cs->team) != 0))
+		else if (!dcs_platform(lib) && (i.platform || lib->team[0] == 0 || strcmp(lib->team, i.cs->team) != 0))
 			reason = i.platform ? "mapping process is a platform binary, but mapped file is not" :
 			    "mapping process and mapped file (non-platform) have different Team IDs";
 		darwin_cs_rele(lib);
