@@ -863,8 +863,12 @@ darwin_renameatx(struct thread *td, struct darwin_args *uap)		/* (fromfd, from, 
 {
 	if ((uint32_t)uap->a[4] != 0)
 		return (ENOTSUP);
-	return (kern_renameat(td, (int)uap->a[0] == -2 ? AT_FDCWD : (int)uap->a[0], (const char *)uap->a[1], (int)uap->a[2] == -2 ? AT_FDCWD : (int)uap->a[2],
-	    (const char *)uap->a[3], UIO_USERSPACE));
+	int to = (int)uap->a[2] == -2 ? AT_FDCWD : (int)uap->a[2];
+	int error = kern_renameat(td, (int)uap->a[0] == -2 ? AT_FDCWD : (int)uap->a[0], (const char *)uap->a[1], to, (const char *)uap->a[3], UIO_USERSPACE);
+
+	if (error == 0)
+		darwin_name_prime(td, to, (const char *)uap->a[3]);
+	return (error);
 }
 
 static int
@@ -946,22 +950,17 @@ darwin_msg_name_out(const struct msghdr *umsg)
 	}
 }
 
+/* one message: MSG is the kernel's copy of the header, its pointers are the process's */
 static int
-darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, flags) */
+darwin_send_one(struct thread *td, int fd, struct msghdr msg, int flags)
 {
-	struct sendmsg_args sa = { .s = (int)uap->a[0], .msg = (struct msghdr *)uap->a[1], .flags = (int)uap->a[2] };
-	struct msghdr msg;
 	struct iovec *iov;
 	struct sockaddr *to = NULL;
 	struct mbuf *control;
 	uint8_t in[DARWIN_CMSG_MAX], *out;
 	int error, off, used = 0;
 
-	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
-		return (error);
 	if (msg.msg_control == NULL || msg.msg_controllen == 0) {
-		if (!darwin_msg_name_is_inet6(&msg))
-			return (sys_sendmsg(td, &sa));
 		msg.msg_control = NULL;
 		msg.msg_controllen = 0;
 	}
@@ -1016,39 +1015,42 @@ darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 	}
 	msg.msg_control = NULL;
 	msg.msg_controllen = 0;
-	error = kern_sendit(td, (int)uap->a[0], &msg, (int)uap->a[2], control, UIO_USERSPACE);	/* takes the mbuf */
+	error = kern_sendit(td, fd, &msg, flags, control, UIO_USERSPACE);	/* takes the mbuf */
 	free(to, M_SONAME);
 	free(iov, M_IOV);
 	return (error);
 }
 
 static int
-darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, flags) */
+darwin_sendmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, flags) */
 {
-	struct recvmsg_args ra = { .s = (int)uap->a[0], .msg = (struct msghdr *)uap->a[1], .flags = (int)uap->a[2] };
+	struct sendmsg_args sa = { .s = (int)uap->a[0], .msg = (struct msghdr *)uap->a[1], .flags = (int)uap->a[2] };
 	struct msghdr msg;
+	int error;
+
+	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
+		return (error);
+	if ((msg.msg_control == NULL || msg.msg_controllen == 0) && !darwin_msg_name_is_inet6(&msg))
+		return (sys_sendmsg(td, &sa));
+	return (darwin_send_one(td, (int)uap->a[0], msg, (int)uap->a[2]));
+}
+
+/* one message with room for control data: MSG is the kernel's copy of the header at UMSG, which is written back */
+static int
+darwin_recv_one(struct thread *td, int fd, struct msghdr msg, int flags, struct msghdr *umsg)
+{
 	struct iovec *iov, *uiov;
 	struct mbuf *control = NULL, *m;
 	uint8_t out[DARWIN_CMSG_MAX];
 	int error, room, used = 0;
 
-	if (nxnu_is_kev(td, (int)uap->a[0]) || nxnu_is_agent(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) */
-		return (nxnu_kev_recvmsg(td, (int)uap->a[0], (void *)uap->a[1]));
-
-	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
-		return (error);
-	if (msg.msg_control == NULL || msg.msg_controllen == 0) {
-		if ((error = sys_recvmsg(td, &ra)) == 0)
-			darwin_msg_name_out((const struct msghdr *)uap->a[1]);
-		return (error);
-	}
 	room = MIN(msg.msg_controllen, sizeof(out));
 	uiov = msg.msg_iov;
 	if ((error = copyiniov(uiov, msg.msg_iovlen, &iov, EMSGSIZE)) != 0)
 		return (error);
 	msg.msg_iov = iov;
-	msg.msg_flags = (int)uap->a[2];
-	error = kern_recvit(td, (int)uap->a[0], &msg, UIO_USERSPACE, &control);
+	msg.msg_flags = flags;
+	error = kern_recvit(td, fd, &msg, UIO_USERSPACE, &control);
 	free(iov, M_IOV);
 	if (error != 0)
 		goto out;
@@ -1082,12 +1084,103 @@ darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, fla
 	if (used != 0)
 		error = copyout(out, msg.msg_control, used);
 	if (error == 0)
-		error = copyout(&msg, (void *)uap->a[1], sizeof(msg));
+		error = copyout(&msg, umsg, sizeof(msg));
 	if (error == 0)
-		darwin_msg_name_out((const struct msghdr *)uap->a[1]);
+		darwin_msg_name_out(umsg);
 out:
 	m_freem(control);
 	return (error);
+}
+
+static int
+darwin_recvmsg(struct thread *td, struct darwin_args *uap)		/* (s, msghdr *, flags) */
+{
+	struct recvmsg_args ra = { .s = (int)uap->a[0], .msg = (struct msghdr *)uap->a[1], .flags = (int)uap->a[2] };
+	struct msghdr msg;
+	int error;
+
+	if (nxnu_is_kev(td, (int)uap->a[0]) || nxnu_is_agent(td, (int)uap->a[0]))		/* a kernel event socket (net_xnu_kev.c) */
+		return (nxnu_kev_recvmsg(td, (int)uap->a[0], (void *)uap->a[1]));
+
+	if ((error = copyin((void *)uap->a[1], &msg, sizeof(msg))) != 0)
+		return (error);
+	if (msg.msg_control == NULL || msg.msg_controllen == 0) {
+		if ((error = sys_recvmsg(td, &ra)) == 0)
+			darwin_msg_name_out((const struct msghdr *)uap->a[1]);
+		return (error);
+	}
+	return (darwin_recv_one(td, (int)uap->a[0], msg, (int)uap->a[2], (struct msghdr *)uap->a[1]));
+}
+
+/*
+ * recvmsg_x (480) and sendmsg_x (481): many datagrams in one call (xnu bsd/kern/uipc_syscalls.c; Network.framework and QUIC use them).  struct msghdr_x is a msghdr
+ * followed by msg_datalen.  The receive waits (if the socket blocks) for the first message only and takes what else is there; both answer the number of messages.
+ */
+struct darwin_msghdr_x {
+	struct msghdr	m;
+	size_t		datalen;
+};
+_Static_assert(sizeof(struct darwin_msghdr_x) == 56, "msghdr_x");
+
+#define	DARWIN_MSGX_MAX		1024	/* UIO_MAXIOV */
+#define	DARWIN_MSGX_RECV	100	/* kern.ipc.somaxrecvmsgx: a longer list is cut to this */
+
+static int
+darwin_recvmsg_x(struct thread *td, struct darwin_args *uap)		/* (s, msghdr_x *, cnt, flags) */
+{
+	struct darwin_msghdr_x *umsg = (void *)uap->a[1], x;
+	int fd = (int)uap->a[0], flags = (int)uap->a[3], error = 0;
+	u_int cnt = (u_int)uap->a[2], n;
+
+	if ((flags & ~(MSG_DONTWAIT | MSG_NBIO)) != 0 || cnt == 0 || cnt > DARWIN_MSGX_MAX)
+		return (EINVAL);
+	cnt = MIN(cnt, DARWIN_MSGX_RECV);
+	for (n = 0; n < cnt; n++) {
+		if ((error = copyin(&umsg[n], &x, sizeof(x))) != 0)
+			break;
+		if (x.m.msg_iovlen <= 0) {
+			error = EMSGSIZE;
+			break;
+		}
+		if (x.m.msg_control == NULL)
+			x.m.msg_controllen = 0;
+		td->td_retval[0] = 0;
+		error = darwin_recv_one(td, fd, x.m, (flags & MSG_NBIO) | (n > 0 || (flags & MSG_DONTWAIT) ? MSG_DONTWAIT : 0), &umsg[n].m);
+		if (error != 0)
+			break;
+		x.datalen = (size_t)td->td_retval[0];
+		if ((error = copyin(&umsg[n].m, &x.m, sizeof(x.m))) != 0)
+			break;
+		x.m.msg_flags &= x.m.msg_control != NULL ? MSG_CTRUNC : 0;	/* a Mac says nothing else here (not MSG_TRUNC) */
+		if ((error = copyout(&x, &umsg[n], sizeof(x))) != 0)
+			break;
+	}
+	if (error != 0 && n == 0)
+		return (error);
+	td->td_retval[0] = n;
+	return (0);
+}
+
+static int
+darwin_sendmsg_x(struct thread *td, struct darwin_args *uap)		/* (s, msghdr_x *, cnt, flags) */
+{
+	const struct darwin_msghdr_x *umsg = (const void *)uap->a[1];
+	struct darwin_msghdr_x x;
+	int fd = (int)uap->a[0], flags = (int)uap->a[3], error = 0;
+	u_int cnt = (u_int)uap->a[2], n;
+
+	if (cnt > DARWIN_MSGX_MAX)
+		return (EINVAL);
+	for (n = 0; n < cnt; n++) {
+		if ((error = copyin(&umsg[n], &x, sizeof(x))) != 0)
+			break;
+		if ((error = darwin_send_one(td, fd, x.m, flags)) != 0)
+			break;
+	}
+	if (error != 0 && !(n > 0 && (error == ERESTART || error == EINTR || error == EWOULDBLOCK || error == ENOBUFS || error == EMSGSIZE)))
+		return (error);
+	td->td_retval[0] = n;
+	return (0);
 }
 
 static const struct {
@@ -1100,6 +1193,8 @@ static const struct {
 	E(28,  3, darwin_sendmsg,	"sendmsg"),
 	E(401, 3, darwin_recvmsg,	"recvmsg_nocancel"),
 	E(402, 3, darwin_sendmsg,	"sendmsg_nocancel"),
+	E(480, 4, darwin_recvmsg_x,	"recvmsg_x"),
+	E(481, 4, darwin_sendmsg_x,	"sendmsg_x"),
 	/* the same calls as FreeBSD's */
 	E(49,  2, sys_getlogin,		"getlogin"),
 	E(50,  1, sys_setlogin,		"setlogin"),

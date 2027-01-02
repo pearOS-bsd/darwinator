@@ -149,7 +149,11 @@ darwin_mkdirat(struct thread *td, struct darwin_args *uap)
 static int
 darwin_renameat(struct thread *td, struct darwin_args *uap)
 {
-	return (kern_renameat(td, dfd(uap->a[0]), (const char *)uap->a[1], dfd(uap->a[2]), (const char *)uap->a[3], UIO_USERSPACE));
+	int error = kern_renameat(td, dfd(uap->a[0]), (const char *)uap->a[1], dfd(uap->a[2]), (const char *)uap->a[3], UIO_USERSPACE);
+
+	if (error == 0)
+		darwin_name_prime(td, dfd(uap->a[2]), (const char *)uap->a[3]);
+	return (error);
 }
 
 /* ---- extended attributes: Darwin's names are FreeBSD's names in the "user" namespace; XATTR_NOFOLLOW is 1 ---- */

@@ -33,6 +33,7 @@
 #include <sys/mman.h>
 #include <sys/mutex.h>
 #include <sys/proc.h>
+#include <sys/sched.h>
 #include <sys/signal.h>
 #include <sys/signalvar.h>
 #include <sys/queue.h>
@@ -63,6 +64,7 @@
 #include "iokit_methods.h"
 #include "darwinator.h"
 #include "codesign.h"
+#include "darwin_stats.h"
 #include "darwin_cpuid.h"
 #include "darwinator_uc.h"
 #include "iosurface.h"
@@ -135,6 +137,10 @@
 
 #define	KERN_TERMINATED		37
 #define	KERN_OPERATION_TIMED_OUT 49
+#define	KERN_NOT_WAITING	48
+#define	VOUCHER_RECIPE_MAX	5120	/* MACH_VOUCHER_ATTR_MAX_RAW_RECIPE_ARRAY_SIZE */
+#define	VOUCHER_KEY_USER_DATA	7
+#define	VOUCHER_USER_DATA_STORE	211
 #define	MACH_PORT_RIGHT_PORT_SET 3
 #define	NAME_TASK_SELF		0x203u
 #define	NAME_HOST_SELF		0x1d03u
@@ -142,7 +148,7 @@
 
 MALLOC_DEFINE(M_DARWIN_IPC, "darwin_ipc", "Mach ports and messages");
 
-enum { KP_PORT, KP_TASK, KP_HOST, KP_THREAD, KP_SET, KP_SEM, KP_FILE, KP_CLOCK, KP_BOOTSTRAP, KP_MEMENT, KP_IOKIT, KP_IOOBJ, KP_IOSURF, KP_TOKEN, KP_RESUME };	/* KP_TOKEN: a task identity token (task_create_identity_token), kp/kpid name the task */	/* KP_IOSURF: a port of an IOSurface (IOSurfaceCreateMachPort), kpid is the surface's id */
+enum { KP_PORT, KP_TASK, KP_HOST, KP_THREAD, KP_SET, KP_SEM, KP_FILE, KP_CLOCK, KP_BOOTSTRAP, KP_MEMENT, KP_IOKIT, KP_IOOBJ, KP_IOSURF, KP_TOKEN, KP_RESUME, KP_PSET };	/* KP_TOKEN: a task identity token (task_create_identity_token), kp/kpid name the task */	/* KP_IOSURF: a port of an IOSurface (IOSurfaceCreateMachPort), kpid is the surface's id */
 
 struct kmsg;
 struct kport {
@@ -177,6 +183,9 @@ struct kport {
 	struct vm_object *mobj;			/* KP_MEMENT: a memory entry, the pages of an object of the VM that can be mapped into other tasks (mach_make_memory_entry, mach_vm_map) */
 	uint64_t	moff, msize;		/* ... where it starts in the object and how long it is */
 	int		mprot;
+	bool		voucher;		/* a voucher of host_create_mach_voucher ... */
+	uint8_t		*vch;			/* ... with this user data */
+	uint32_t	vchlen;
 	bool		armed;			/* the timer holds a reference on the port while armed */
 	uint64_t	deadline;		/* the uptime of the expiry, in nanoseconds */
 	uint64_t	context;		/* mach_port_set_context: comes back in the trailer of every message received from this port (libxpc keeps the context of a call here and reads it from the trailer) */
@@ -239,6 +248,7 @@ struct ktask {
 	struct { lwpid_t tid; struct kexc e[KEXC_N]; } thexc[KEXC_TH];	/* thread_set_exception_ports: the handlers of single threads (tid 0: free slot) */
 	uint64_t	dyld_addr, dyld_size;	/* task_info(TASK_DYLD_INFO): dyld_all_image_infos */
 	bool		dyld_final;		/* dyld moved it once (proc_info SET_DYLD_IMAGES): no further change */
+	uint64_t	exe_lo, exe_hi;		/* where the loader put the bytes of the executable */
 	uint8_t		uuid[16];		/* LC_UUID of the executable */
 };
 #define	KE_CNT(t)	((t)->nch * KC_SZ)
@@ -540,6 +550,7 @@ kp_unref(struct kport *p)
 	}
 	if (p->timer != NULL)
 		free(p->timer, M_DARWIN_IPC);
+	free(p->vch, M_DARWIN_IPC);
 	if (p->mobj != NULL)
 		vm_object_deallocate(p->mobj);
 	if (p->kind == KP_IOSURF)
@@ -1092,7 +1103,7 @@ darwin_thread_special_reply_port(struct thread *td, struct darwin_args *uap __un
 	return (0);
 }
 
-/* host_create_mach_voucher_trap (70)(host, recipes, size, *voucher): a voucher is a port that only has to exist (libdispatch makes them for its queues); the recipes are not looked at */
+/* host_create_mach_voucher_trap (70)(host, recipes, size, *voucher): a voucher is a port (libdispatch makes them for its queues); of the recipes only user data is kept (mach_voucher_extract_attr_recipe gives it back) */
 static int
 darwin_host_create_voucher(struct thread *td, struct darwin_args *uap)
 {
@@ -1101,17 +1112,44 @@ darwin_host_create_voucher(struct thread *td, struct darwin_args *uap)
 	struct kent *e;
 	uint32_t name = 0;
 	int kr = KERN_SUCCESS;
+	uint32_t size = (uint32_t)uap->a[2], off, head[4], len = 0;
+	uint8_t *raw = NULL, *data = NULL;
+
+	if (size > 0 && size <= VOUCHER_RECIPE_MAX) {
+		raw = malloc(size, M_DARWIN_IPC, M_WAITOK);
+		if (copyin((void *)uap->a[1], raw, size) != 0) {
+			free(raw, M_DARWIN_IPC);
+			return (kr_ret(td, KERN_INVALID_ADDRESS));
+		}
+		for (off = 0; off + sizeof(head) <= size; off += sizeof(head) + head[3]) {	/* key, command, previous voucher, content size, content */
+			memcpy(head, raw + off, sizeof(head));
+			if (head[3] > size - off - sizeof(head))
+				break;
+			if (head[0] == VOUCHER_KEY_USER_DATA && head[1] == VOUCHER_USER_DATA_STORE && head[3] > 0) {
+				data = raw + off + sizeof(head);
+				len = head[3];
+			}
+		}
+	}
 
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) == NULL) {
 		sx_xunlock(&km_sx);
+		free(raw, M_DARWIN_IPC);
 		return (kr_ret(td, KERN_NO_SPACE));
 	}
 	p = kp_new(KP_PORT);
+	p->voucher = true;
+	if (data != NULL) {
+		p->vch = malloc(len, M_DARWIN_IPC, M_WAITOK);
+		memcpy(p->vch, data, len);
+		p->vchlen = len;
+	}
 	e = ent_add(t, p, MM_MAKE_SEND);
 	p->refs--;
 	if (e != NULL) name = e->name; else { kp_unref(p); kr = KERN_NO_SPACE; }
 	sx_xunlock(&km_sx);
+	free(raw, M_DARWIN_IPC);
 	if (kr == KERN_SUCCESS && copyout(&name, (void *)uap->a[3], sizeof(name)) != 0)
 		kr = KERN_INVALID_ADDRESS;
 	return (kr_ret(td, kr));
@@ -1654,14 +1692,26 @@ sem_of(struct thread *td, uint32_t name, int *kr)
 	return (e->port);
 }
 
+/* a thread that waits on a semaphore: semaphore_signal_thread picks one by name */
+struct semwait { struct kport *sem; lwpid_t tid; bool chosen; TAILQ_ENTRY(semwait) link; };
+static TAILQ_HEAD(, semwait) semwaits = TAILQ_HEAD_INITIALIZER(semwaits);
+
 static int
 sem_wait_locked(struct kport *s, int timo)
 {
+	struct semwait w = { .sem = s, .tid = curthread->td_tid };
 	int error = 0;
 
 	s->waiters++;
-	while (s->count <= 0 && error == 0 && !s->dead)
+	TAILQ_INSERT_TAIL(&semwaits, &w, link);
+	while (s->count <= 0 && error == 0 && !s->dead && !w.chosen)
 		error = sx_sleep(s, &km_sx, PCATCH, "machsem", timo);
+	TAILQ_REMOVE(&semwaits, &w, link);
+	if (w.chosen) {				/* woken by name: no signal of the count is used up */
+		if (s->count > 0)
+			wakeup_one(s);
+		return (KERN_SUCCESS);
+	}
 	s->waiters--;
 	if (s->dead) return (KERN_TERMINATED);
 	if (error == EWOULDBLOCK) return (KERN_OPERATION_TIMED_OUT);
@@ -1691,6 +1741,140 @@ darwin_sem_signal_all(struct thread *td, struct darwin_args *uap)
 	sx_xlock(&km_sx);
 	if ((s = sem_of(td, (uint32_t)uap->a[0], &kr)) != NULL) { s->count += s->waiters; wakeup(s); }
 	sx_xunlock(&km_sx);
+	return (kr_ret(td, kr));
+}
+
+/* semaphore_signal_thread_trap (35)(semaphore, thread): the named waiter (null: any), else KERN_NOT_WAITING and the semaphore stays as it was (XNU semaphore_signal_internal) */
+static int
+darwin_sem_signal_thread(struct thread *td, struct darwin_args *uap)
+{
+	uint32_t sname = (uint32_t)uap->a[0], tname = (uint32_t)uap->a[1];
+	struct ktask *t;
+	struct kent *e;
+	struct semwait *w;
+	struct kport *s;
+	lwpid_t tid = 0;
+	int kr = KERN_SUCCESS;
+
+	sx_xlock(&km_sx);
+	if (tname != 0) {
+		e = (t = kt_task(td->td_proc)) != NULL ? ent_by_name(t, tname) : NULL;
+		if (e != NULL && e->port->kind == KP_THREAD)
+			tid = kport_thread_tid(e->port, td);
+		else if (e == NULL && (tname & 0xff) == 0x03 && (tname >> 8) >= PID_MAX)
+			tid = (lwpid_t)(tname >> 8);	/* the name libpthread keeps of a thread it made (darwin_thread_port_tid) */
+		else
+			kr = KERN_INVALID_ARGUMENT;
+	}
+	if (kr == KERN_SUCCESS && (s = sem_of(td, sname, &kr)) != NULL) {
+		TAILQ_FOREACH(w, &semwaits, link)
+			if (w->sem == s && !w->chosen && (tid == 0 || w->tid == tid))
+				break;
+		if (w == NULL)
+			kr = KERN_NOT_WAITING;
+		else {
+			w->chosen = true;
+			s->waiters--;
+			wakeup(s);
+		}
+	}
+	sx_xunlock(&km_sx);
+	return (kr_ret(td, kr));
+}
+
+/* swtch_pri (59)(priority) and swtch (60): give the processor to another thread that is ready; the answer says whether more are waiting (XNU: thread_should_yield) */
+static int
+darwin_swtch_trap(struct thread *td, struct darwin_args *uap __unused)
+{
+	if (!sched_runnable()) {
+		td->td_retval[0] = 0;
+		return (0);
+	}
+	sched_relinquish(td);
+	td->td_retval[0] = sched_runnable() != 0;
+	return (0);
+}
+
+/* clock_sleep_trap (62)(clock, sleep_type (0 absolute, 1 relative), sec, nsec, *wakeup_time): the system clock only (the time since boot, as clock_get_time here) */
+static int
+darwin_clock_sleep_trap(struct thread *td, struct darwin_args *uap)
+{
+	uint32_t name = (uint32_t)uap->a[0], type = (uint32_t)uap->a[1], out[2];
+	int64_t sec = (uint32_t)uap->a[2], nsec = (int32_t)uap->a[3], until, now;
+	struct timespec ts;
+	struct ktask *t;
+	struct kent *e;
+	int kr = KERN_SUCCESS, error = 0;
+
+	if (name != 0) {
+		sx_xlock(&km_sx);
+		if ((t = kt_task(td->td_proc)) == NULL || (e = ent_by_name(t, name)) == NULL || e->port->kind != KP_CLOCK)
+			kr = KERN_INVALID_ARGUMENT;
+		else if (e->port->kpid != 0)
+			kr = KERN_FAILURE;
+		sx_xunlock(&km_sx);
+	}
+	if (kr == KERN_SUCCESS && (nsec < 0 || nsec >= 1000000000 || type > 1))
+		kr = KERN_INVALID_VALUE;
+	if (kr != KERN_SUCCESS)
+		return (kr_ret(td, kr));
+	nanouptime(&ts);
+	now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+	until = sec * 1000000000 + nsec + (type == 1 ? now : 0);
+	while (until > now && error == 0) {
+		error = pause_sbt("clksl", nstosbt(until - now), 0, C_HARDCLOCK | C_CATCH);
+		if (error == EWOULDBLOCK)
+			error = 0;
+		nanouptime(&ts);
+		now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+	}
+	out[0] = (uint32_t)ts.tv_sec; out[1] = (uint32_t)ts.tv_nsec;
+	if (uap->a[4] != 0)
+		(void)copyout(out, (void *)uap->a[4], sizeof(out));
+	return (kr_ret(td, until > now ? 14 /* KERN_ABORTED */ : KERN_SUCCESS));
+}
+
+/* mach_voucher_extract_attr_recipe_trap (72)(voucher, key, *recipe, *size): the user data that the voucher was made with (key 7); no other attribute is kept */
+static int
+darwin_voucher_extract_trap(struct thread *td, struct darwin_args *uap)
+{
+	uint32_t name = (uint32_t)uap->a[0], key = (uint32_t)uap->a[1], size = 0, head[4];
+	struct ktask *t;
+	struct kent *e;
+	uint8_t *data = NULL;
+	uint32_t len = 0;
+	int kr = KERN_SUCCESS;
+
+	if (copyin((void *)uap->a[3], &size, sizeof(size)) != 0)
+		return (kr_ret(td, KERN_INVALID_ADDRESS));
+	if (size > VOUCHER_RECIPE_MAX)
+		return (kr_ret(td, -307 /* MIG_ARRAY_TOO_LARGE */));
+	sx_xlock(&km_sx);
+	if (name == 0 || (t = kt_task(td->td_proc)) == NULL || (e = ent_by_name(t, name)) == NULL)
+		kr = MACH_SEND_INVALID_DEST;
+	else if (!e->port->voucher)
+		kr = KERN_INVALID_ARGUMENT;
+	else if (key == VOUCHER_KEY_USER_DATA && e->port->vch != NULL) {
+		len = e->port->vchlen;
+		data = malloc(MAX(len, 1), M_DARWIN_IPC, M_WAITOK);
+		memcpy(data, e->port->vch, len);
+	}
+	sx_xunlock(&km_sx);
+	if (kr == KERN_SUCCESS) {
+		head[0] = key; head[1] = VOUCHER_USER_DATA_STORE; head[2] = 0; head[3] = len;
+		if (data == NULL)
+			size = 0;
+		else if (size < sizeof(head) + len)
+			kr = KERN_NO_SPACE;
+		else {
+			size = sizeof(head) + len;
+			if (copyout(head, (void *)uap->a[2], sizeof(head)) != 0 || copyout(data, (char *)uap->a[2] + sizeof(head), len) != 0)
+				kr = KERN_INVALID_ADDRESS;
+		}
+		if (kr == KERN_SUCCESS && copyout(&size, (void *)uap->a[3], sizeof(size)) != 0)
+			kr = KERN_INVALID_ADDRESS;
+	}
+	free(data, M_DARWIN_IPC);
 	return (kr_ret(td, kr));
 }
 
@@ -2835,23 +3019,17 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			}
 			return (true);
 		}
-	case 3612:					/* thread_info(thread, flavor, *info, *count): THREAD_BASIC_INFO (3), THREAD_IDENTIFIER_INFO (4) */
+	case 3612:					/* thread_info(thread, flavor, *info, *count) */
 		{
-			uint32_t buf[1 + 12];
-			uint64_t tid;
+			uint32_t buf[1 + 32];
 
 			if (dest->kind != KP_THREAD) return (false);
-			tid = (uint64_t)kport_thread_tid(dest, td);
 			a = m->size >= 40 ? rd32(d, 32) : 0;
+			b = m->size >= 40 ? rd32(d, 36) : 0;
 			memset(buf, 0, sizeof(buf));
-			if (a == 3) { buf[0] = 10; buf[6] = 1 /* POLICY_TIMESHARE */; buf[7] = 1 /* TH_STATE_RUNNING */;
-				buf[9] = darwin_thread_suspend_count((lwpid_t)tid);
-				if (buf[9] > 0 || darwin_task_suspend_count(dest->kp != NULL ? dest->kp : td->td_proc) > 0)
-					buf[7] = 3;		/* TH_STATE_WAITING, as macOS 26.7.2 says of a suspended thread */
-			}
-			else if (a == 4) { buf[0] = 6; memcpy(&buf[1], &tid, 8); }
-			else { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
-			mig_reply_data(m, id, 0, buf, (buf[0] + 1) * 4);
+			n = darwin_thread_info(kport_thread_pid(dest, td), kport_thread_tid(dest, td), a, MIN(b, 32), buf + 1, &buf[0],
+			    darwin_task_suspend_count(dest->kp != NULL ? dest->kp : td->td_proc));
+			mig_reply_data(m, id, ds_gone(n), buf, n == 0 ? (buf[0] + 1) * 4 : 0);
 			return (true);
 		}
 	case 3601:					/* act_get_state(thread, ...): not of the calling thread */
@@ -3364,44 +3542,107 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			return (true);
 		}
 	case 3405:					/* task_info(task, flavor, *info, *count) */
-		a = m->size >= 40 ? rd32(d, 32) : 0;
-		if (darwin_debug >= 2)
-			printf("darwinator: task_info flavor %u count %u\n", a, m->size >= 44 ? rd32(d, 36) : 0);
 		{
-			uint64_t vsz = 0, rss = 0;
+			uint32_t *buf = malloc((1 + DARWIN_TASK_INFO_MAX) * 4, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			uint32_t room;
+			int kr;
 
-			if (p->p_vmspace != NULL) { vsz = p->p_vmspace->vm_map.size; rss = (uint64_t)pmap_resident_count(vmspace_pmap(p->p_vmspace)) * PAGE_SIZE; }
-			if (a == 20) {						/* MACH_TASK_BASIC_INFO: virtual, resident, resident max (u64 each), user and system time (2 ints each), policy, suspend count */
-				uint64_t q[3] = { vsz, rss, rss };
-
-				memcpy(out, q, 24); out[6] = out[7] = out[8] = out[9] = 0; out[10] = 1; out[11] = darwin_task_suspend_count(p); n = 12;
-			} else if (a == 5) {					/* TASK_BASIC_INFO_64: the same without the maximum */
-				uint64_t q[2] = { vsz, rss };
-
-				memcpy(out, q, 16); out[4] = out[5] = out[6] = out[7] = 0; out[8] = 1; out[9] = 0; n = 10;
-			} else if (a == 15) {					/* TASK_AUDIT_TOKEN: audit_token_t, eight 32 bit words: auid euid egid ruid rgid pid asid pidversion */
-				out[0] = darwin_auid_of_asid(DARWIN_ASID_BASE + (int32_t)td->td_ucred->cr_ruid); out[1] = td->td_ucred->cr_uid; out[2] = td->td_ucred->cr_gid; out[3] = td->td_ucred->cr_ruid; out[4] = td->td_ucred->cr_rgid;
-				out[5] = (uint32_t)p->p_pid; out[6] = 100000 + (uint32_t)td->td_ucred->cr_ruid; out[7] = darwin_cs_pidversion(p->p_pid); n = 8;	/* asid: the session of getaudit_addr */
-			} else if (a == 28) {					/* TASK_FLAGS_INFO: TF_LP64 | TF_64B_DATA (CoreSymbolication asks before it reads a task) */
-				out[0] = 3; n = 1;
-			} else if (a == 17) {					/* TASK_DYLD_INFO: all_image_info_addr (u64), size (u64), format (int) 1 = the 64 bit layout; a caller may leave the format out (count 4) */
+			a = m->size >= 40 ? rd32(d, 32) : 0;
+			room = m->size >= 40 ? MIN(rd32(d, 36), DARWIN_TASK_INFO_MAX) : 0;
+			if (darwin_debug >= 2)
+				printf("darwinator: task_info flavor %u count %u\n", a, room);
+			if (a == 17) {					/* TASK_DYLD_INFO: all_image_info_addr (u64), size (u64), format (int) 1 = the 64 bit layout; a caller may leave the format out (count 4) */
 				struct ktask *dt = kt_get(p, false);
-				uint32_t room = m->size >= 40 ? rd32(d, 36) : 0;
 
-				if (room < 4) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
-				if (dt != NULL) { memcpy(out, &dt->dyld_addr, 8); memcpy(out + 2, &dt->dyld_size, 8); }
-				out[4] = 1;
-				n = room >= 5 ? 5 : 4;
-			} else { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
-		}
-		{
-			uint32_t buf[1 + 16];
-
-			buf[0] = (uint32_t)n;
-			memcpy(buf + 1, out, n * 4);
-			mig_reply_data(m, id, 0, buf, (n + 1) * 4);
+				kr = room < 4 ? KERN_INVALID_ARGUMENT : KERN_SUCCESS;
+				if (kr == 0) {
+					if (dt != NULL) { memcpy(buf + 1, &dt->dyld_addr, 8); memcpy(buf + 3, &dt->dyld_size, 8); }
+					buf[5] = 1;
+					buf[0] = room >= 5 ? 5 : 4;
+				}
+			} else
+				kr = darwin_task_info(p, a, room, buf + 1, &buf[0], darwin_task_suspend_count(p));
+			mig_reply_data(m, id, kr, buf, kr == 0 ? (buf[0] + 1) * 4 : 0);
+			free(buf, M_DARWIN_IPC);
 		}
 		return (true);
+	case 204:					/* host_processor_info(host, flavor, *processor_count, *info (out of line), *count) */
+		{
+			uint32_t *info = NULL, words = 0, cpus = 0;
+			struct kmsg *r;
+			uint8_t *rd;
+			int kr;
+
+			if (dest->kind != KP_HOST) return (false);
+			if (m->reply.port == NULL || m->reply.port->dead)
+				return (true);
+			kr = darwin_processor_info(m->size >= 36 ? rd32(d, 32) : 0, &cpus, &info, &words);
+			if (kr != 0) { mig_reply_data(m, id, kr, NULL, 0); return (true); }
+			r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			r->data = rd = malloc(60, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			r->size = 60;
+			wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+			wr32(rd, 4, 60); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+			r->ool[0].type = 1; r->ool[0].off = 28; r->ool[0].size = words * 4; r->ool[0].data = (uint8_t *)info;
+			r->nool = 1;
+			wr32(rd, 28 + 12, words * 4); rd[28 + 11] = 1;
+			wr32(rd, 52, cpus); wr32(rd, 56, words);
+			MQ_ENQ(&m->reply.port->q, r);
+			m->reply.port->qn++; kq_post(m->reply.port);
+			mq_wake(m->reply.port);
+			return (true);
+		}
+	case 213:					/* processor_set_default(host, *set_name) */
+	case 420:					/* host_processor_set_priv(host_priv, set_name, *set): root only */
+		{
+			struct kport *ps;
+
+			if (dest->kind != KP_HOST) return (false);
+			if (id != 213 && td->td_ucred->cr_uid != 0) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+			ps = kp_new(KP_PSET);
+			ps->kpid = id == 420;			/* the control port; without it the name port */
+			mig_reply(t, m, id, 0, ps, NULL, 0, NULL, 0);
+			kp_unref(ps);
+			return (true);
+		}
+	case 4005:					/* processor_set_tasks(set, *tasks[], *count) */
+	case 4009:
+		{
+			struct kport **arr;
+			struct proc *tp;
+			pid_t *pids;
+			int i, npid = 0, cap;
+
+			if (dest->kind != KP_PSET) return (false);
+			if (dest->kpid == 0) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+			cap = 4096;
+			pids = malloc(cap * sizeof(*pids), M_DARWIN_IPC, M_WAITOK);
+			sx_slock(&allproc_lock);
+			FOREACH_PROC_IN_SYSTEM(tp) {
+				PROC_LOCK(tp);
+				if (tp->p_state == PRS_NORMAL && (tp->p_flag & P_KPROC) == 0 && npid < cap && p_cansee(td, tp) == 0)
+					pids[npid++] = tp->p_pid;
+				PROC_UNLOCK(tp);
+			}
+			sx_sunlock(&allproc_lock);
+			arr = malloc(MAX(npid, 1) * sizeof(*arr), M_DARWIN_IPC, M_WAITOK);
+			for (i = 0; i < npid; i++) {
+				struct proc *q = pfind(pids[i]);
+
+				arr[i] = NULL;
+				if (q == NULL)
+					continue;
+				PROC_UNLOCK(q);
+				arr[i] = kp_new(KP_TASK); arr[i]->kp = q; arr[i]->kpid = pids[i];
+			}
+			mig_reply(t, m, id, 0, NULL, NULL, 0, arr, npid);
+			for (i = 0; i < npid; i++)
+				if (arr[i] != NULL)
+					kp_unref(arr[i]);
+			free(arr, M_DARWIN_IPC);
+			free(pids, M_DARWIN_IPC);
+			return (true);
+		}
 	case 200:					/* host_info(host, flavor, *info, *count): HOST_BASIC_INFO (1), HOST_SCHED_INFO (3), HOST_PRIORITY_INFO (5): the values of a Mac (tools/macprobe) */
 		a = m->size >= 40 ? rd32(d, 32) : 0;
 		if (a == 3 || a == 5 || a == 7 || a == 8) {
@@ -3470,7 +3711,7 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 					q[2] += pc->pc_cp_time[CP_IDLE]; q[3] += pc->pc_cp_time[CP_NICE];
 				}
 				for (i = 0; i < 4; i++)
-					buf[1 + i] = (uint32_t)q[i];
+					buf[1 + i] = darwin_ticks(q[i]);
 				cnt = 4;
 			} else { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
 			buf[0] = (uint32_t)cnt;
@@ -5635,6 +5876,32 @@ darwin_exec_info(struct proc *p, uint64_t addr, uint64_t size, const uint8_t *uu
 	sx_xunlock(&km_sx);
 }
 
+/* The loader copies the segments of the executable into memory of their own, where XNU maps the file: this is how proc_info still names the file of such a region */
+void
+darwin_exec_image(struct proc *p, uint64_t lo, uint64_t hi)
+{
+	struct ktask *t;
+
+	sx_xlock(&km_sx);
+	if ((t = kt_task(p)) != NULL) {
+		t->exe_lo = lo; t->exe_hi = hi;
+	}
+	sx_xunlock(&km_sx);
+}
+
+bool
+darwin_exec_image_range(struct proc *p, uint64_t *lo, uint64_t *hi)
+{
+	struct ktask *t;
+	*lo = *hi = 0;
+	sx_xlock(&km_sx);
+	if ((t = kt_get(p, false)) != NULL) {
+		*lo = t->exe_lo; *hi = t->exe_hi;
+	}
+	sx_xunlock(&km_sx);
+	return (*hi > *lo);
+}
+
 /* XNU task_set_dyld_info: dyld in the shared cache moves the address once, after that it is final */
 int
 darwin_set_dyld_info(struct proc *p, uint64_t addr, uint64_t size)
@@ -5694,6 +5961,7 @@ darwin_mach_fork(void *arg __unused, struct proc *p1, struct proc *p2, int flags
 		for (i = 0; i < 3; i++)
 			if (t1->reg[i] != NULL) { t2->reg[i] = t1->reg[i]; t1->reg[i]->refs++; }
 		t2->dyld_addr = t1->dyld_addr; t2->dyld_size = t1->dyld_size; t2->dyld_final = t1->dyld_final;
+		t2->exe_lo = t1->exe_lo; t2->exe_hi = t1->exe_hi; memcpy(t2->uuid, t1->uuid, sizeof(t2->uuid));
 		memcpy(t2->uuid, t1->uuid, 16);
 		for (i = 0; i < KEXC_N; i++)			/* the exception handlers of the task are inherited, those of single threads are not */
 			if (t1->texc[i].port != NULL) { t2->texc[i] = t1->texc[i]; t1->texc[i].port->refs++; }
@@ -6188,7 +6456,12 @@ static const struct {
 	E(44, 3, darwin_task_for_pid_trap,	"task_name_for_pid"),
 	E(45, 3, darwin_task_for_pid_trap,	"task_for_pid"),
 	E(46, 2, darwin_pid_for_task_trap,	"pid_for_task"),
+	E(35, 2, darwin_sem_signal_thread,	"semaphore_signal_thread_trap"),
+	E(59, 1, darwin_swtch_trap,		"swtch_pri"),
+	E(60, 0, darwin_swtch_trap,		"swtch"),
 	E(61, 3, darwin_thread_switch_trap,	"thread_switch"),
+	E(62, 5, darwin_clock_sleep_trap,	"clock_sleep_trap"),
+	E(72, 4, darwin_voucher_extract_trap,	"mach_voucher_extract_attr_recipe_trap"),
 	E(76, 3, darwin_port_type_trap,		"_kernelrpc_mach_port_type_trap"),
 	E(77, 7, darwin_port_request_notification_trap,	"_kernelrpc_mach_port_request_notification_trap"),
 	E(91, 0, darwin_mk_timer_create,	"mk_timer_create_trap"),

@@ -34,6 +34,7 @@ extern uint64_t tsc_freq;
 #include <sys/signalvar.h>
 #include <machine/trap.h>
 #include "darwinator.h"
+#include "darwin_stats.h"
 #include "mach_state.h"
 #include "darwin_cpuid.h"
 
@@ -168,6 +169,13 @@ darwin_nofollow_prefix(struct syscall_args *sa)
 	if (sa->args[idx] == 0 || copyin((const void *)sa->args[idx], b, sizeof(b)) != 0 || memcmp(b, pre, sizeof(b)) != 0)
 		return;
 	sa->args[idx] += sizeof(pre) - 2;		/* keeps the slash that ends the prefix */
+}
+
+/* the TSD base of a thread (what it set with thread_fast_set_cthread_self) */
+uint64_t
+darwin_thread_tsd(struct thread *td)
+{
+	return (td->td_pcb != NULL ? td->td_pcb->pcb_gsbase : 0);
 }
 
 /*

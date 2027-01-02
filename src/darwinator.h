@@ -57,6 +57,8 @@ bool darwin_has_signature(struct thread *td);
 extern int darwin_necp_trace;
 struct proc;
 void darwin_kq_exit(struct proc *p);
+void darwin_procinfo_syscalls_init(void);
+void darwin_name_prime(struct thread *, int dirfd, const char *upath);
 void darwin_wq_exit(struct proc *p);
 void darwin_wl_sync_exit(struct proc *p);
 int darwin_workq_open(struct thread *, struct darwin_args *);
@@ -143,6 +145,8 @@ void	darwin_iopolicy_set(struct thread *, int, int, int);
 void	darwin_iopolicy_fork(struct proc *, struct proc *);
 void	darwin_iopolicy_exit(struct proc *);
 void	darwin_exec_info(struct proc *, uint64_t, uint64_t, const uint8_t *);	/* mach_ipc.c: what exec notes of the images */
+void	darwin_exec_image(struct proc *, uint64_t, uint64_t);
+bool	darwin_exec_image_range(struct proc *, uint64_t *, uint64_t *);
 int	darwin_set_dyld_info(struct proc *, uint64_t, uint64_t);
 void	darwin_exe_uuid(struct proc *, uint8_t *);
 int	darwin_has_entitlement(struct thread *, const char *);	/* syscalls_posix.c: the executable's code signature has the entitlement set to true */

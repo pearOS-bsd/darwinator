@@ -537,6 +537,17 @@ macho_imgact(struct image_params *imgp)
 	}
 	darwin_cs_exec(curthread, imgp->proc, cs, imgp->execpath);
 	darwin_exec_info(imgp->proc, dmi != NULL ? dmi->aii_addr : 0, dmi != NULL ? dmi->aii_size : 0, mi->uuid);
+	{
+		uint64_t lo = UINT64_MAX, hi = 0;
+
+		for (i = 0; i < mi->nseg; i++) {
+			if (mi->seg[i].filesize == 0)
+				continue;
+			lo = MIN(lo, mi->seg[i].start);
+			hi = MAX(hi, mi->seg[i].start + round_page(mi->seg[i].filesize));
+		}
+		darwin_exec_image(imgp->proc, lo, hi);
+	}
 	imgp->reloc_base = mi->text_vmaddr;
 	imgp->interpreted = 0;
 	imgp->proc->p_osrel = osreldate;

@@ -17,6 +17,7 @@
 #include <machine/frame.h>
 
 #include "darwinator.h"
+#include "darwin_stats.h"
 
 int
 darwin_fetch_syscall_args(struct thread *td)
@@ -51,6 +52,13 @@ void
 darwin_sigframe_init(struct sysentvec *sv __unused)
 {
 	/* the handler gets the ucontext of FreeBSD on arm64 */
+}
+
+uint64_t
+darwin_thread_tsd(struct thread *td)
+{
+	(void)td;
+	return (0);		/* the TSD trap of arm64 is not there yet */
 }
 
 void

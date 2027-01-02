@@ -865,6 +865,16 @@ darwin_gettimeofday(struct thread *td, struct darwin_args *uap)
 	return (error);
 }
 
+static int
+darwin_rename(struct thread *td, struct darwin_args *uap)
+{
+	int error = kern_renameat(td, AT_FDCWD, (const char *)uap->a[0], AT_FDCWD, (const char *)uap->a[1], UIO_USERSPACE);
+
+	if (error == 0)
+		darwin_name_prime(td, AT_FDCWD, (const char *)uap->a[1]);
+	return (error);
+}
+
 static const struct {
 	int		num, nargs;
 	sy_call_t	*fn;
@@ -912,7 +922,7 @@ static const struct {
 	E(58,  3, sys_readlink,		AUE_READLINK,		"readlink"),
 	E(123, 3, sys_fchown,		AUE_FCHOWN,		"fchown"),
 	E(124, 2, sys_fchmod,		AUE_FCHMOD,		"fchmod"),
-	E(128, 2, sys_rename,		AUE_RENAME,		"rename"),
+	E(128, 2, darwin_rename,		AUE_RENAME,		"rename"),
 	E(131, 2, sys_flock,		AUE_FLOCK,		"flock"),
 	E(132, 2, darwin_qtn_mkfifo,	AUE_MKFIFO,		"mkfifo"),
 	E(200, 2, sys_truncate,		AUE_TRUNCATE,		"truncate"),

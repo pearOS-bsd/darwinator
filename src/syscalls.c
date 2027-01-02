@@ -93,6 +93,16 @@ qtn_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mode)
 	return (error);
 }
 
+/* A file system does not put a file that was just made or renamed into the name cache, and vn_fullpath of a file needs that (a directory it can walk): F_GETPATH and the
+ * paths of proc_info failed with ENOENT for a new file, where XNU's vnode always knows its name.  One look up puts it there. */
+void
+darwin_name_prime(struct thread *td, int dirfd, const char *upath)
+{
+	struct stat sb;
+
+	(void)kern_statat(td, AT_SYMLINK_NOFOLLOW, dirfd, upath, UIO_USERSPACE, &sb);
+}
+
 /* openat with Darwin's flags; what a quarantined process creates is marked */
 int
 darwin_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mode)
@@ -100,6 +110,12 @@ darwin_kopen(struct thread *td, int dirfd, const char *path, int dflags, int mod
 	bool fresh = (dflags & 0x200 /* Darwin O_CREAT */) != 0 && darwin_qtn_new(td, dirfd, path);
 	int error = qtn_kopen(td, dirfd, path, dflags, mode);
 
+	if (error == 0 && (dflags & 0x200 /* Darwin O_CREAT */) != 0) {
+		register_t fd = td->td_retval[0];
+
+		darwin_name_prime(td, dirfd, path);
+		td->td_retval[0] = fd;
+	}
 	if (error == 0 && fresh)
 		darwin_qtn_created(td, AT_FDCWD, NULL, (int)td->td_retval[0]);
 	return (error);
