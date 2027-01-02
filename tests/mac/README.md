@@ -40,6 +40,9 @@ WillPowerOn and HasPoweredOn (tried on a FreeBSD 14.5 VM with ACPI S3, woken fro
 `EVFILT_MEMORYSTATUS` and libdispatch; `memorystatus_control.c` prints every answer of `memorystatus_control` (run as a user and
 as root). macOS 26.7.2 and darwinator agree except the priority list (command 1), which darwinator does not serve.
 
+`machself.c` prints the answer of every Mach port, VM, task and thread routine that a program calls on itself; compare the output
+of a Mac with that of darwinator. With macOS 26.7.2 one line differs: purgeable memory is not kept (it stays non-volatile).
+
 `thrstate.c` skips `thread_suspend2` / `thread_resume2` where libSystem does not export them (macOS 15).
 
 `msgx.c` (`recvmsg_x` / `sendmsg_x`), `procinfo.c` (libproc: process lists, BSD and task information, open files, current

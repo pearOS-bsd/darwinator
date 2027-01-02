@@ -99,6 +99,8 @@ jobs:
           cc -O1 -o memorystatus_control tests/mac/memorystatus_control.c
           sudo ./memorystatus_control
           ./memorystatus_control
+          cc -O1 -o machself tests/mac/machself.c
+          ./machself
 
   # the module preloaded by the boot loader: needs a reboot and the serial console, so it runs in QEMU on the runner
   preload:

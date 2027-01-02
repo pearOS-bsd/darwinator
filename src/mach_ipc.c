@@ -189,6 +189,7 @@ struct kport {
 	uint32_t	vchlen;
 	bool		armed;			/* the timer holds a reference on the port while armed */
 	uint64_t	deadline;		/* the uptime of the expiry, in nanoseconds */
+	uint32_t		qlimit;			/* mach_port_set_attributes: what get_attributes gives back (0: the default, 5); not enforced */
 	uint64_t	context;		/* mach_port_set_context: comes back in the trailer of every message received from this port (libxpc keeps the context of a call here and reads it from the trailer) */
 	struct knlist	kl;			/* the kqueue events of Darwin's EVFILT_MACHPORT: the notes of the kqueues that watch this port (or port set) */
 	bool		bglobal;		/* this port is (or was) the bootstrap port of the system domain: a task whose slot holds it dead is moved to the live one of the system (a private domain's dead port stays dead, as on XNU) */
@@ -1387,7 +1388,10 @@ darwin_port_extract_member(struct thread *td, struct darwin_args *uap)	/* (targe
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) != NULL && (m = ent_by_name(t, (uint32_t)uap->a[1])) != NULL) {
 		kr = KERN_INVALID_RIGHT;
-		if ((a = ent_by_name(t, (uint32_t)uap->a[2])) != NULL && pset_has(m->port, a->port)) { pset_del(m->port, a->port); kr = KERN_SUCCESS; }
+		if ((a = ent_by_name(t, (uint32_t)uap->a[2])) != NULL && a->port->kind == KP_SET) {
+			kr = 12 /* KERN_NOT_IN_SET */;
+			if (pset_has(m->port, a->port)) { pset_del(m->port, a->port); kr = KERN_SUCCESS; }
+		}
 	}
 	sx_xunlock(&km_sx);
 	return (kr_ret(td, kr));
@@ -2951,6 +2955,25 @@ ds_gone(int kr)
 	return (kr == KERN_TERMINATED ? 0x10000003 : kr);
 }
 
+/* mach_port_get_attributes (trap 40, MIG 3217): MACH_PORT_LIMITS_INFO (1), MACH_PORT_RECEIVE_STATUS (2: mach_port_status_t), MACH_PORT_DNREQUESTS_SIZE (3); the number of ints, 0: no such flavor */
+static int
+port_attributes(const struct kport *p, uint32_t flavor, uint32_t *out)
+{
+	uint32_t qlimit = p->qlimit != 0 ? p->qlimit : 5;
+
+	if (flavor == 1) { out[0] = qlimit; return (1); }
+	if (flavor == 2) {
+		out[0] = p->set != NULL ? 1 : 0;		/* pset; seqno is 0 */
+		out[2] = p->mscount;
+		out[3] = qlimit;
+		out[4] = (uint32_t)p->qn;			/* msgcount; sorights is 0 */
+		out[6] = p->srights > 0;
+		return (10);
+	}
+	if (flavor == 3) { out[0] = 0; return (1); }
+	return (0);
+}
+
 /* the routines that only answer questions: the answers are what this system can say */
 static bool
 mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m, int id)
@@ -3004,13 +3027,8 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 
 			a = m->size >= 44 ? rd32(d, 36) : 0;
 			if (e == NULL) { mig_reply_data(m, id, KERN_INVALID_NAME, NULL, 0); return (true); }
-			if (a == 1) { out[0] = 1; out[1] = 5; n = 1; }				/* MACH_PORT_LIMITS_INFO: the queue limit (5) */
-			else if (a == 2) {							/* MACH_PORT_RECEIVE_STATUS: mach_port_status_t, 10 ints */
-				out[0] = 1; out[1] = 0 /* mps_pset */; out[2] = 0 /* seqno */; out[3] = e->port->mscount /* mscount */; out[4] = 5 /* qlimit */;
-				out[5] = (uint32_t)e->port->qn /* msgcount */; out[6] = 0; out[7] = 0; out[8] = 0; out[9] = 0; n = 10;
-				out[0] = 0; out[1] = e->port->set != NULL ? 1 : 0;
-			} else if (a == 3) { out[0] = 0; n = 1; }				/* MACH_PORT_DNREQUESTS_SIZE */
-			else { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+			n = port_attributes(e->port, a, out);
+			if (n == 0) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
 			{
 				uint32_t buf[2 + 16];
 
@@ -3365,9 +3383,9 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 			mig_reply_data(m, id, 0, tv, 8);
 			return (true);
 		}
-	case 1001:					/* clock_get_attributes(clock, flavor, *attr, *count): CLOCK_GET_TIME_RES (1): 1 ns (a count of 1) */
+	case 1001:					/* clock_get_attributes(clock, flavor, *attr, *count): CLOCK_GET_TIME_RES (1): 10 ms, what macOS says (a count of 1) */
 		{
-			uint32_t buf[2] = { 1, 1 };
+			uint32_t buf[2] = { 1, 10000000 };
 
 			if (dest->kind != KP_CLOCK) return (false);
 			mig_reply_data(m, id, 0, buf, sizeof(buf));
@@ -3497,11 +3515,93 @@ mig_info(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *m,
 				kp_unref(old[i].port);
 			return (true);
 		}
+	case 3218:					/* mach_port_set_attributes(task, name, flavor, *info, count): the queue limit is kept; the rest is accepted */
+		{
+			struct kent *e = m->size >= 48 ? ent_by_name(t, rd32(d, 32)) : NULL;
+
+			if (e != NULL && rd32(d, 36) == 1) {
+				if (rd32(d, 44) > 1024) { mig_reply_data(m, id, KERN_INVALID_VALUE, NULL, 0); return (true); }
+				e->port->qlimit = rd32(d, 44);
+			}
+			mig_reply_data(m, id, 0, NULL, 0);
+			return (true);
+		}
+	case 3230:					/* mach_port_kobject(task, name, *object_type, *object_address): the IKOT type; the address is 0 as on a release kernel */
+		{
+			struct kent *e = m->size >= 36 ? ent_by_name(t, rd32(d, 32)) : NULL;
+			uint32_t buf[3] = { 0, 0, 0 };
+
+			if (e == NULL) { mig_reply_data(m, id, KERN_INVALID_NAME, NULL, 0); return (true); }
+			buf[0] = e->port->kind == KP_THREAD ? 1 : e->port->kind == KP_TASK ? 2 : e->port->kind == KP_HOST ? 3 : 0;
+			mig_reply_data(m, id, 0, buf, sizeof(buf));
+			return (true);
+		}
+	case 3421:					/* task_policy_get(task, flavor, *info, *count, *get_default): TASK_CATEGORY_POLICY (1): no role is kept */
+		{
+			uint32_t buf[1 + 16 + 1] = { 0 };
+
+			b = m->size >= 44 ? MIN(rd32(d, 36), 16) : 0;
+			if (m->size >= 36 && rd32(d, 32) == 1)
+				b = 1;
+			buf[0] = b;
+			mig_reply_data(m, id, 0, buf, (b + 2) * 4);		/* count, the info, get_default (FALSE) */
+			return (true);
+		}
+	case 3442:					/* task_generate_corpse: there are no corpses; macOS answers a program about itself the same */
+		mig_reply_data(m, id, 6 /* KERN_RESOURCE_SHORTAGE */, NULL, 0);
+		return (true);
+	case 4803:					/* mach_vm_inherit(task, address, size, inheritance) */
+	case 4809:					/* mach_vm_msync(task, address, size, sync_flags) */
+	case 4810:					/* mach_vm_behavior_set(task, address, size, behavior) */
+	case 4814:					/* mach_vm_page_query(task, offset, *disposition, *ref_count) */
+		{
+			/* Mach's numbers of inheritance, of VM_SYNC_* and of kern_return_t are FreeBSD's */
+			static const int behav[7] = { MADV_NORMAL, MADV_RANDOM, MADV_SEQUENTIAL, MADV_NORMAL, MADV_WILLNEED, MADV_DONTNEED, MADV_FREE };
+			struct vmspace *vs;
+			vm_map_t map;
+			vm_offset_t start, end;
+			uint64_t addr, size = 0;
+			uint32_t arg = 0, res[2] = { 0, 0 };
+			int kr = 0;
+
+			if (m->size < (id == 4814 ? 40 : 52) || (dest->kind != KP_TASK)) { mig_reply_data(m, id, KERN_INVALID_ARGUMENT, NULL, 0); return (true); }
+			addr = rd64(d, 32);
+			if (id != 4814) { size = rd64(d, 40); arg = rd32(d, 48); }
+			sx_xunlock(&km_sx);
+			vs = vmspace_acquire_ref(p);
+			if (vs == NULL)
+				kr = KERN_INVALID_ARGUMENT;
+			else {
+				map = &vs->vm_map;
+				start = trunc_page(addr);
+				end = round_page(addr + MAX(size, 1));
+				if (end <= start || start < vm_map_min(map) || end > vm_map_max(map))
+					kr = KERN_INVALID_ADDRESS;
+				else if (id == 4803)
+					kr = arg > 2 ? KERN_INVALID_ARGUMENT : vm_map_inherit(map, start, end, arg);
+				else if (id == 4809)
+					kr = vm_map_sync(map, start, end, (arg & 2) != 0, (arg & 4) != 0);
+				else if (id == 4810)
+					kr = arg < nitems(behav) ? vm_map_madvise(map, start, end, behav[arg]) : 0;
+				else {
+					vm_paddr_t pa = 0;
+					int inc = pmap_mincore(vmspace_pmap(vs), start, &pa);
+
+					if (inc & MINCORE_INCORE) {
+						res[0] = 1 /* VM_PAGE_QUERY_PAGE_PRESENT */ | ((inc & MINCORE_MODIFIED) != 0 ? 8 /* DIRTY */ : 0);
+						res[1] = 1;
+					}
+				}
+				vmspace_free(vs);
+			}
+			sx_xlock(&km_sx);
+			mig_reply_data(m, id, kr, id == 4814 && kr == 0 ? res : NULL, id == 4814 && kr == 0 ? sizeof(res) : 0);
+			return (true);
+		}
 	case 3216:					/* mach_port_set_seqno: accepted */
-	case 3218:					/* mach_port_set_attributes: accepted */
 	case 8000: case 8001:				/* task_restartable_ranges_register (the ranges are not used), task_restartable_ranges_synchronize: libobjc needs them to answer 0 */
 	case 3406:					/* task_set_info */
-	case 3420: case 3421: case 3423:		/* task_policy_set/get/task_policy */
+	case 3420: case 3423:				/* task_policy_set, task_policy */
 	case 3444: case 3445:				/* task_register_dyld_image_infos / unregister */
 	case 3447: case 3448:				/* dyld shared cache image info / state */
 		mig_reply_data(m, id, 0, NULL, 0);
@@ -5443,6 +5543,10 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 		mig_reply(t, m, id, 0, te->port, NULL, 0, NULL, 0);
 		return;
 	}
+	if (dest->kind == KP_HOST && id == 415) {	/* host_get_exception_ports: the port of mach_host_self() is not the privileged one, and there are no host exception ports */
+		mig_reply(t, m, id, KERN_INVALID_ARGUMENT, NULL, NULL, 0, NULL, 0);
+		return;
+	}
 	if (dest->kind != KP_TASK && !(dest->kind == KP_HOST && id == 206)) {
 		mig_reply(t, m, id, -303 /* MIG_BAD_ID */, NULL, NULL, 0, NULL, 0);
 		return;
@@ -5728,6 +5832,11 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				}
 				if (which == 4 && tt->special[4] == NULL)		/* the bootstrap port: nobody serves it, but libxpc needs one to exist (a real launchd is a program of user space) */
 					tt->special[4] = kp_new(KP_BOOTSTRAP);
+				if (sp == NULL && (which == 2 || (which == 3 && tt == t))) {	/* TASK_HOST_PORT; TASK_NAME_PORT of oneself: the task port (there are no name ports) */
+					struct kent *se = ent_by_name(tt, which == 2 ? NAME_HOST_SELF : NAME_TASK_SELF);
+
+					if (se != NULL) { mig_reply(t, m, id, 0, se->port, NULL, 0, NULL, 0); break; }
+				}
 				if (which >= 1 && which <= 15 && (which > 7 || tt->special[which] == NULL)) {	/* a valid special port that is not set: success, with a null port */
 					if (m->reply.port != NULL && !m->reply.port->dead) {
 						struct kmsg *r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
@@ -5806,6 +5915,36 @@ mig_server(struct thread *td, struct ktask *t, struct kport *dest, struct kmsg *
 				m->reply.port->qn++; kq_post(m->reply.port);
 				mq_wake(m->reply.port);
 			}
+		}
+		break;
+	case 3211:				/* mach_port_get_set_status(task, set, *members[], *membersCnt): an out-of-line array of names */
+		{
+			struct kent *se = m->size >= 36 ? ent_by_name(t, rd32(m->data, 32)) : NULL;
+			struct kport *rp = m->reply.port;
+			struct kmsg *r;
+			uint8_t *rd;
+			uint32_t *nm, cnt = 0;
+			int i;
+
+			if (se == NULL || !se->recv || se->port->kind != KP_SET) { mig_reply(t, m, id, se == NULL ? KERN_INVALID_NAME : KERN_INVALID_RIGHT, NULL, NULL, 0, NULL, 0); break; }
+			if (rp == NULL || rp->dead)
+				break;
+			nm = malloc(KE_CNT(t) * 4 + 4, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			for (i = 0; i < KE_CNT(t); i++)
+				if (KENT(t, i)->used && KENT(t, i)->recv && KENT(t, i)->port->kind == KP_PORT && pset_has(KENT(t, i)->port, se->port))
+					nm[cnt++] = KENT(t, i)->name;
+			r = malloc(sizeof(*r), M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			r->data = rd = malloc(56, M_DARWIN_IPC, M_WAITOK | M_ZERO);
+			r->size = 56;
+			wr32(rd, 0, MACH_MSGH_BITS_COMPLEX | MM_MOVE_SEND_ONCE);
+			wr32(rd, 4, 56); wr32(rd, 20, id + 100); wr32(rd, 24, 1);
+			r->ool[0].type = 1; r->ool[0].off = 28; r->ool[0].size = cnt * 4; r->ool[0].data = (uint8_t *)nm;
+			r->nool = 1;
+			wr32(rd, 28 + 12, cnt * 4); rd[28 + 11] = 1;
+			wr32(rd, 52, cnt);
+			MQ_ENQ(&rp->q, r);
+			rp->qn++; kq_post(rp);
+			mq_wake(rp);
 		}
 		break;
 	case 3200:				/* mach_port_names(task, *names[], *namesCnt, *types[], *typesCnt): two out-of-line arrays */
@@ -6594,10 +6733,8 @@ darwin_port_get_attributes_trap(struct thread *td, struct darwin_args *uap)
 	sx_xlock(&km_sx);
 	if ((t = kt_task(td->td_proc)) == NULL || (e = ent_by_name(t, (uint32_t)uap->a[1])) == NULL)
 		kr = KERN_INVALID_NAME;
-	else if (flavor == 1) { out[0] = 5; n = 1; }
-	else if (flavor == 2) { out[1] = e->port->set != NULL ? 1 : 0; out[4] = 5; out[5] = (uint32_t)e->port->qn; n = 10; }
-	else if (flavor == 3) { n = 1; }
-	else kr = KERN_INVALID_ARGUMENT;
+	else if ((n = port_attributes(e->port, flavor, out)) == 0)
+		kr = KERN_INVALID_ARGUMENT;
 	sx_xunlock(&km_sx);
 	if (kr == KERN_SUCCESS) {
 		if (copyin((void *)uap->a[4], &cnt, 4) != 0 || cnt < n)

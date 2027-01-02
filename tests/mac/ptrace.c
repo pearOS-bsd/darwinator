@@ -115,7 +115,8 @@ main(void)
 	errno = 0;
 	CHECK(ptrace(PT_STEP, pid, (caddr_t)1, 0) == 0, "step");
 	st = waitst(pid);
-	if (WIFSTOPPED(st) && WSTOPSIG(st) == SIGSTOP) {	/* a Mac may report the attach's stop a second time */
+	/* a Mac may report the attach's stop again, or a stop with no signal (GitHub's macOS runners), before the step's */
+	for (r = 0; r < 3 && WIFSTOPPED(st) && WSTOPSIG(st) != SIGTRAP; r++) {
 		ptrace(PT_STEP, pid, (caddr_t)1, 0);
 		st = waitst(pid);
 	}
