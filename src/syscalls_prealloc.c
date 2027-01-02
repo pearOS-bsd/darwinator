@@ -54,6 +54,7 @@ volatile u_int darwin_vstate_count;
 static uint64_t darwin_held_seq;
 static struct timeout_task darwin_reap_task;
 static struct task darwin_purge_task;
+static volatile u_int darwin_purged_at_use;
 static struct taskqueue *darwin_reap_tq;
 
 /* the kernel's own credentials for the held files: the directory is root's */
@@ -417,6 +418,8 @@ darwin_prealloc_add(struct vnode *vp, off_t length, struct ucred *who)
 	free(sf, M_TEMP);
 	if (error != 0)
 		return (error);
+	if (atomic_cmpset_int(&darwin_purged_at_use, 0, 1))	/* a preloaded module does not see the root being made writable */
+		taskqueue_enqueue(darwin_reap_tq, &darwin_purge_task);
 	sx_xlock(&darwin_vstate_sx);
 	s = darwin_vstate_find(vp);
 	if (s != NULL && !darwin_vstate_check(s))
@@ -598,7 +601,8 @@ darwin_vstate_load(void *arg __unused)
 	darwin_mounted_tag = EVENTHANDLER_REGISTER(vfs_mounted, darwin_vstate_mounted, NULL, EVENTHANDLER_PRI_ANY);
 	taskqueue_enqueue(darwin_reap_tq, &darwin_purge_task);
 }
-SYSINIT(darwin_vstate_load, SI_SUB_KLD, SI_ORDER_ANY, darwin_vstate_load, NULL);
+/* after the kernel can start threads: a module preloaded by the loader runs the earlier stages before that */
+SYSINIT(darwin_vstate_load, SI_SUB_SMP, SI_ORDER_ANY, darwin_vstate_load, NULL);
 
 static void
 darwin_vstate_unload(void *arg __unused)
@@ -616,4 +620,4 @@ darwin_vstate_unload(void *arg __unused)
 	taskqueue_drain_timeout(darwin_reap_tq, &darwin_reap_task);
 	taskqueue_free(darwin_reap_tq);
 }
-SYSUNINIT(darwin_vstate_unload, SI_SUB_KLD, SI_ORDER_ANY, darwin_vstate_unload, NULL);
+SYSUNINIT(darwin_vstate_unload, SI_SUB_SMP, SI_ORDER_ANY, darwin_vstate_unload, NULL);
