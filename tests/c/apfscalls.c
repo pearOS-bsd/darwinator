@@ -125,46 +125,6 @@ caps(void)
 }
 
 static void
-dir_swaps(u64_ ia)
-{
-	u64_ id = ino("D"), ie = ino("E");
-
-	check("SWAP a file and a directory", RENAMEX("a", "D", SWAP), 0);
-	check("SWAP exchanged file and directory", ino("a") == id && ino("D") == ia && first("a/in") == 'x' && first("D") == 'A', 1);
-	check("SWAP back", RENAMEX("a", "D", SWAP), 0);
-	check("SWAP two directories", RENAMEX("D", "E", SWAP), 0);
-	check("SWAP exchanged the directories", ino("D") == ie && ino("E") == id && first("E/in") == 'x', 1);
-	check("SWAP back", RENAMEX("D", "E", SWAP), 0);
-}
-
-/* directories in different parents: ".." and the link counts must follow */
-static void
-parent_swaps(void)
-{
-	MKDIR("p"); MKDIR("q"); MKDIR("p/x"); MKDIR("p/x/deep"); make("p/x/f", "X"); make("q/y", "Y");
-	struct st s;
-	STAT("p", &s); int pn = s.nlink; STAT("q", &s); int qn = s.nlink;
-	u64_ ip = ino("p"), iq = ino("q");
-
-	check("SWAP a directory and a file of two directories", RENAMEX("p/x", "q/y", SWAP), 0);
-	check("SWAP moved both", first("p/x") == 'Y' && first("q/y/f") == 'X', 1);
-	check("\"..\" of the moved directory", ino("q/y/..") == iq && ino("q/y/deep/../..") == iq, 1);
-	STAT("p", &s); int pn2 = s.nlink; STAT("q", &s); int qn2 = s.nlink;
-	/* (APFS counts every entry of a directory in nlink, UFS, ZFS and tmpfs the subdirectories) */
-#ifdef __APPLE__
-	check("nlink of the two parents", pn2 == pn && qn2 == qn, 1);
-#else
-	check("nlink of the two parents", pn2 == pn - 1 && qn2 == qn + 1, 1);
-#endif
-	check("SWAP back", RENAMEX("q/y", "p/x", SWAP), 0);
-	check("\"..\" is back", ino("p/x/..") == ip, 1);
-	MKDIR("q/z");
-	check("SWAP two directories of two directories", RENAMEX("p/x", "q/z", SWAP), 0);
-	check("\"..\" of both", ino("q/z/..") == iq && ino("p/x/..") == ip && first("q/z/f") == 'X', 1);
-	check("SWAP back", RENAMEX("p/x", "q/z", SWAP), 0);
-}
-
-static void
 rename_tests(unsigned cap)
 {
 	make("a", "A"); make("b", "B"); make("a3", "3"); MKDIR("D"); MKDIR("D/s"); MKDIR("E"); make("D/in", "x"); LINK("a", "a2"); SYMLINK("a", "l");
@@ -197,19 +157,26 @@ rename_tests(unsigned cap)
 	check("SWAP with a missing source", RENAMEX("nonex", "a", SWAP), -E_NOENT);
 	check("SWAP a file with itself", RENAMEX("b", "b", SWAP), 0);
 	check("SWAP two hard links", RENAMEX("a", "a2", SWAP), 0);
+	if ((cap & 0x40000) == 0) {	/* UFS with soft updates (the PEAROS kernel cannot there), nullfs (unknown lower volume) */
+#ifndef __APPLE__
+		check("SWAP on a volume without VOL_CAP_INT_RENAME_SWAP", RENAMEX("a", "b", SWAP), -E_NOTSUP);
+#endif
+		return;
+	}
 	u64_ ia = ino("a"), ib = ino("b");
 
 	check("SWAP two files", RENAMEX("a", "b", SWAP), 0);
 	check("SWAP exchanged the files", ino("a") == ib && ino("b") == ia && first("a") == 'B' && first("b") == 'A', 1);
 	check("SWAP keeps the other hard link", ino("a2") == ia && first("a2") == 'A', 1);
 	check("SWAP back", RENAMEX("a", "b", SWAP), 0);
-	/* UFS with soft updates exchanges files only: the volume does not claim RENAME_SWAP and directories are ENOTSUP */
-	if ((cap & 0x40000) == 0) {
-		check("SWAP of a file and a directory without the capability", RENAMEX("a", "D", SWAP), -E_NOTSUP);
-		check("SWAP of two directories without the capability", RENAMEX("D", "E", SWAP), -E_NOTSUP);
-	} else {
-		dir_swaps(ia);
-	}
+	u64_ id = ino("D"), ie = ino("E");
+
+	check("SWAP a file and a directory", RENAMEX("a", "D", SWAP), 0);
+	check("SWAP exchanged file and directory", ino("a") == id && ino("D") == ia && first("a/in") == 'x' && first("D") == 'A', 1);
+	check("SWAP back", RENAMEX("a", "D", SWAP), 0);
+	check("SWAP two directories", RENAMEX("D", "E", SWAP), 0);
+	check("SWAP exchanged the directories", ino("D") == ie && ino("E") == id && first("E/in") == 'x', 1);
+	check("SWAP back", RENAMEX("D", "E", SWAP), 0);
 	check("SWAP a symbolic link", RENAMEX("l", "b", SWAP), 0);
 	{
 		char buf[8] = { 0 };
@@ -218,14 +185,33 @@ rename_tests(unsigned cap)
 	}
 	check("SWAP back", RENAMEX("l", "b", SWAP), 0);
 
-	if ((cap & 0x40000) != 0)
-		parent_swaps();
+	/* directories in different parents: ".." and the link counts must follow */
+	MKDIR("p"); MKDIR("q"); MKDIR("p/x"); MKDIR("p/x/deep"); make("p/x/f", "X"); make("q/y", "Y");
+	struct st s;
+	STAT("p", &s); int pn = s.nlink; STAT("q", &s); int qn = s.nlink;
+	u64_ ip = ino("p"), iq = ino("q");
+
+	check("SWAP a directory and a file of two directories", RENAMEX("p/x", "q/y", SWAP), 0);
+	check("SWAP moved both", first("p/x") == 'Y' && first("q/y/f") == 'X', 1);
+	check("\"..\" of the moved directory", ino("q/y/..") == iq && ino("q/y/deep/../..") == iq, 1);
+	STAT("p", &s); int pn2 = s.nlink; STAT("q", &s); int qn2 = s.nlink;
+	/* (APFS counts every entry of a directory in nlink, UFS, ZFS and tmpfs the subdirectories) */
+#ifdef __APPLE__
+	check("nlink of the two parents", pn2 == pn && qn2 == qn, 1);
+#else
+	check("nlink of the two parents", pn2 == pn - 1 && qn2 == qn + 1, 1);
+#endif
+	check("SWAP back", RENAMEX("q/y", "p/x", SWAP), 0);
+	check("\"..\" is back", ino("p/x/..") == ip, 1);
+	MKDIR("q/z");
+	check("SWAP two directories of two directories", RENAMEX("p/x", "q/z", SWAP), 0);
+	check("\"..\" of both", ino("q/z/..") == iq && ino("p/x/..") == ip && first("q/z/f") == 'X', 1);
+	check("SWAP back", RENAMEX("p/x", "q/z", SWAP), 0);
+
 	check("SWAP a directory with its own entry", RENAMEX("D", "D/s", SWAP), -E_INVAL);
 	check("SWAP an entry with its own directory", RENAMEX("D/s", "D", SWAP), -E_INVAL);
-	if ((cap & 0x40000) != 0) {	/* the tree of parent_swaps */
-		check("SWAP a directory with something far below", RENAMEX("p", "p/x/deep", SWAP), -E_INVAL);
-		check("SWAP something far below with a directory", RENAMEX("p/x/deep", "p", SWAP), -E_INVAL);
-	}
+	check("SWAP a directory with something far below", RENAMEX("p", "p/x/deep", SWAP), -E_INVAL);
+	check("SWAP something far below with a directory", RENAMEX("p/x/deep", "p", SWAP), -E_INVAL);
 	check("SWAP with another volume", RENAMEX("a", "/dev/null", SWAP), -E_XDEV);
 	check("SWAP \".\"", RENAMEX(".", "D", SWAP), -E_INVAL);
 

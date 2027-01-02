@@ -1777,7 +1777,7 @@ da_vol_caps(struct thread *td, const char *path, char *word)
 
 		zfs = strcmp(t, "zfs") == 0;
 		excl = darwin_has_rename_flags() && (zfs || strcmp(t, "ufs") == 0 || strcmp(t, "tmpfs") == 0 || strcmp(t, "nullfs") == 0);
-		/* UFS with soft updates (and so a nullfs, whose lower volume may be one) exchanges files but not directories: not the whole of RENAME_SWAP */
+		/* UFS with soft updates (and so a nullfs, whose lower volume may be one) does not exchange names */
 		swap = excl && strcmp(t, "nullfs") != 0 && !(strcmp(t, "ufs") == 0 && (fs->f_flags & MNT_SOFTDEP) != 0);
 	}
 	free(fs, M_DARWIN);
