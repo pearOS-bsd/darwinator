@@ -76,12 +76,6 @@ jobs:
           ./taskinfo
           sudo ./taskinfo
           ./machtraps
-      - name: The sandbox profile evaluator against Sandbox.kext
-        if: always()
-        run: |
-          set -e
-          cc -O1 -Wall -Werror -o sbdiff tests/sandbox/sbdiff.c src/sb_eval.c -lsandbox
-          ./sbdiff
       - name: Exception ports and ptrace as macOS
         if: always()
         run: |
@@ -122,3 +116,12 @@ jobs:
           curl -sSfLO "https://download.freebsd.org/releases/VM-IMAGES/14.5-RELEASE/amd64/Latest/$img.xz"
           xz -d "$img.xz"
           timeout 2400 python3 tests/preload.py "$img" darwinator.ko
+  sandbox-profiles:
+    # the operation table of the profiles is that of macOS 26
+    runs-on: macos-26-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: The sandbox profile evaluator against Sandbox.kext
+        run: |
+          cc -O1 -Wall -Werror -o sbdiff tests/sandbox/sbdiff.c src/sb_eval.c -lsandbox
+          ./sbdiff
