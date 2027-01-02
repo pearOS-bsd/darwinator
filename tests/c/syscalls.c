@@ -670,7 +670,7 @@ int cmain(void)
 	    for (k = 0; k < 24; k++) q[k] = 0; q[0] = 19 | (21 << 8); q[1] = 36; q[2] = (unsigned)task; q[3] = rpm; q[5] = 3201; q[8] = PT;
 	    kr4 = dmach7(31, (i64)q, 3, 36, 96, rpm, 2000, 0); check("mach_port_type (id 3201): receive and send rights (the bits 1<<17 and 1<<16)", kr4 == 0 && q[5] == 3301 && q[8] == 0 && q[9] == ((1u << 17) | (1u << 16)), q[9]);
 	    for (k = 0; k < 24; k++) q[k] = 0; q[0] = 19 | (21 << 8); q[1] = 44; q[2] = (unsigned)task; q[3] = rpm; q[5] = 3217; q[8] = PT; q[9] = 2; q[10] = 10;
-	    kr4 = dmach7(31, (i64)q, 3, 44, 96, rpm, 2000, 0); check("mach_port_get_attributes (id 3217, RECEIVE_STATUS): 10 ints, queue limit 5", kr4 == 0 && q[8] == 0 && q[9] == 10 && q[10 + 4] == 5, q[9]);
+	    kr4 = dmach7(31, (i64)q, 3, 44, 96, rpm, 2000, 0); check("mach_port_get_attributes (id 3217, RECEIVE_STATUS): 10 ints, queue limit 5", kr4 == 0 && q[8] == 0 && q[9] == 10 && q[10 + 3] == 5, q[9]);
 	    for (k = 0; k < 24; k++) q[k] = 0; q[0] = 19 | (21 << 8); q[1] = 40; q[2] = (unsigned)task; q[3] = rpm; q[5] = 3405; q[8] = 20; q[9] = 12;
 	    kr4 = dmach7(31, (i64)q, 3, 40, 96, rpm, 2000, 0); check("task_info (id 3405, MACH_TASK_BASIC_INFO): 12 ints, a virtual size", kr4 == 0 && q[8] == 0 && q[9] == 12 && (q[10] | q[11]) != 0, q[9]);
 	    for (k = 0; k < 24; k++) q[k] = 0; q[0] = 19 | (21 << 8); q[1] = 40; q[2] = 0x1d03; q[3] = rpm; q[5] = 200; q[8] = 1; q[9] = 12;
