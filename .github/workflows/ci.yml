@@ -59,6 +59,16 @@ jobs:
           cc -O1 -o iokit_pm tests/mac/iokit_pm.c -framework IOKit -framework CoreFoundation
           ./iokit_pm
 
+      - name: Process information, Mach traps and batched datagrams as macOS
+        run: |
+          set -e
+          for t in msgx procinfo taskinfo machtraps; do cc -O1 -o $t tests/mac/$t.c; done
+          ./msgx
+          ./procinfo
+          ./taskinfo
+          sudo ./taskinfo
+          ./machtraps
+
   # the module preloaded by the boot loader: needs a reboot and the serial console, so it runs in QEMU on the runner
   preload:
     needs: freebsd

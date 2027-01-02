@@ -28,3 +28,8 @@ exception handler inherited from launchd.
 no arm64 runtime to run it on darwinator yet: the arm64 thread states are only compiled there.
 
 `thrstate.c` skips `thread_suspend2` / `thread_resume2` where libSystem does not export them (macOS 15).
+
+`msgx.c` (`recvmsg_x` / `sendmsg_x`), `procinfo.c` (libproc: process lists, BSD and task information, open files, current
+directory, threads, memory regions, `proc_pid_rusage`), `taskinfo.c` (`task_info`, `thread_info`, `host_processor_info`,
+processor sets) and `machtraps.c` (`swtch_pri`, `swtch`, `semaphore_signal_thread`, `clock_sleep`, the voucher recipe):
+built and run the same way.  Run `taskinfo` as a normal user and as root.  macOS 26.7.2 and darwinator: 0 failures.
