@@ -47,6 +47,19 @@ if sh tests/build-c.sh $T/sysctlfcntl "" tests/c/sysctlfcntl.c; then
 	[ $st -eq 0 ] && echo "ok   sysctlfcntl (hw.*, machdep.*, vm.*, kern.*, F_PREALLOCATE, F_PUNCHHOLE ...)" || { echo "FAIL sysctlfcntl: $st failure(s)"; fail=1; }
 else echo "FAIL building sysctlfcntl"; fail=1; fi
 
+# the file calls of APFS, on the file system of /var/tmp and on a tmpfs (the same source runs on a Mac: tests/c/apfscalls.c).  Without the
+# rename flags of the PEAROS kernel the volume does not offer them and the calls answer ENOTSUP: the test expects that.
+if sh tests/build-c.sh $T/apfscalls "" tests/c/apfscalls.c; then
+	mkdir -p $T/tm && mount -t tmpfs tmpfs $T/tm
+	for d in /var/tmp $T/tm; do
+		out="$(cd $d && $T/apfscalls 2>&1)"; st=$?
+		echo "$out" | grep -v '^ok ' | sed 's/^/     | /'
+		echo "$out" | grep -c '^ok ' | sed 's/^/     | checks passed: /'
+		[ $st -eq 0 ] && echo "ok   apfscalls in $d (renameatx_np, clonefileat, copyfile, freadlink ...)" || { echo "FAIL apfscalls in $d: $st failure(s)"; fail=1; }
+	done
+	umount $T/tm
+else echo "FAIL building apfscalls"; fail=1; fi
+
 # posix_spawn (Darwin syscall 244) asked for by an application
 if sh tests/build-c.sh $T/spawn "" tests/c/spawn.c; then
 	out="$($T/spawn 2>&1)"; st=$?

@@ -58,6 +58,13 @@ jobs:
           ./iokit_uc
           cc -O1 -o iokit_pm tests/mac/iokit_pm.c -framework IOKit -framework CoreFoundation
           ./iokit_pm
+      # runs before nothing else may stop it: the same source as tests/run.sh runs on FreeBSD
+      - name: The file calls of APFS as macOS
+        if: always()
+        run: |
+          set -e
+          cc -O1 -w -o apfscalls tests/c/apfscalls.c
+          ./apfscalls
 
       - name: Process information, Mach traps and batched datagrams as macOS
         run: |

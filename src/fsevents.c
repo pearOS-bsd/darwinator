@@ -32,7 +32,7 @@
  * Files opened for writing by a Darwin process get a file operations table of their own that remembers the first write
  * (xnu's FWASWRITTEN) and sends FSE_CONTENT_MODIFIED when the last reference to the open file goes away.
  * Not covered: changes made by FreeBSD-native processes (no Darwin system call), FSE_DOCID_*, FSE_ACTIVITY, FSE_UNMOUNT_PENDING,
- * FSE_CLONE, FSE_EXCHANGE and FSE_FINDER_INFO_CHANGED (their system calls are not implemented in the module).
+ * FSE_CLONE (a clone reports FSE_CREATE_FILE of the new file only), FSE_EXCHANGE (exchangedata answers ENOTSUP) and FSE_FINDER_INFO_CHANGED.
  * See docs/development/FSEVENTS-KERNEL.md.
  */
 #include <sys/param.h>
@@ -1234,6 +1234,7 @@ enum fse_kind {
 	K_OPEN, K_OPENAT, K_UNLINK, K_UNLINKAT, K_RMDIR, K_MKDIR, K_MKDIRAT, K_CREATE, K_CREATEAT, K_SYMLINK, K_SYMLINKAT,
 	K_LINK, K_LINKAT, K_RENAME, K_RENAMEAT, K_CHMOD, K_FCHMOD, K_FCHMODAT, K_CHOWN, K_LCHOWN, K_FCHOWN, K_FCHOWNAT,
 	K_CHFLAGS, K_FCHFLAGS, K_TRUNCATE, K_FTRUNCATE, K_UTIMES, K_FUTIMES, K_SETXATTR, K_FSETXATTR, K_REMOVEXATTR, K_FREMOVEXATTR,
+	K_CLONE, K_FCLONE,
 };
 
 static const struct { int code; enum fse_kind kind; } fse_calls[] = {
@@ -1244,6 +1245,7 @@ static const struct { int code; enum fse_kind kind; } fse_calls[] = {
 	{ 57, K_SYMLINK }, { 474, K_SYMLINKAT },
 	{ 9, K_LINK }, { 471, K_LINKAT },
 	{ 128, K_RENAME }, { 465, K_RENAMEAT }, { 488, K_RENAMEAT },
+	{ 462, K_CLONE }, { 517, K_FCLONE },
 	{ 15, K_CHMOD }, { 282, K_CHMOD }, { 124, K_FCHMOD }, { 283, K_FCHMOD }, { 467, K_FCHMODAT },
 	{ 16, K_CHOWN }, { 364, K_LCHOWN }, { 123, K_FCHOWN }, { 468, K_FCHOWNAT },
 	{ 34, K_CHFLAGS }, { 35, K_FCHFLAGS },
@@ -1313,6 +1315,15 @@ fse_after(struct thread *td, enum fse_kind kind, struct darwin_args *uap, struct
 	case K_RENAME: case K_RENAMEAT:
 		if (pre->have && pre->path2 != NULL && !fse_in_dev(pre->path))
 			(void)fse_post(td, FSE_RENAME, pre->path, &pre->fi, pre->path2, pre->have2 ? &pre->fi2 : NULL);
+		/* RENAME_SWAP of renameatx_np: the other file moved too (xnu reports both) */
+		if (td->td_sa.code == 488 && (uap->a[4] & 0x2) != 0 && pre->have && pre->have2 && !fse_in_dev(pre->path))
+			(void)fse_post(td, FSE_RENAME, pre->path2, &pre->fi2, pre->path, &pre->fi);
+		break;
+	case K_CLONE:
+		fse_post_name(td, FSE_CREATE_FILE, fse_dfd(uap->a[2]), kp1, false);
+		break;
+	case K_FCLONE:
+		fse_post_name(td, FSE_CREATE_FILE, fse_dfd(uap->a[1]), kp1, false);
 		break;
 	case K_MKDIR:
 		fse_post_name(td, FSE_CREATE_DIR, AT_FDCWD, kp1, false);
@@ -1444,6 +1455,12 @@ fse_wrap(struct thread *td, struct darwin_args *uap)
 	case K_SYMLINK: case K_LINK: case K_RENAME:
 		kp1 = fse_copyin_path((void *)uap->a[0]);
 		kp2 = fse_copyin_path((void *)uap->a[1]);
+		break;
+	case K_CLONE:
+		kp1 = fse_copyin_path((void *)uap->a[3]);
+		break;
+	case K_FCLONE:
+		kp1 = fse_copyin_path((void *)uap->a[2]);
 		break;
 	case K_SYMLINKAT:
 		kp1 = fse_copyin_path((void *)uap->a[0]);

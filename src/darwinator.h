@@ -209,6 +209,9 @@ int	darwin_sys_ftruncate(struct thread *, struct ftruncate_args *);
 int	darwin_fcntl(struct thread *, struct darwin_args *);	/* syscalls_fcntl.c */
 int	darwin_sysctl_proc(struct thread *, int *, u_int, void *, void *, bool);
 int	darwin_sysctl_procargs2(struct thread *, int, void *, void *);
+void	darwin_apfs_syscalls_init(void);		/* syscalls_apfs.c */
+bool	darwin_has_rename_flags(void);			/* syscalls_apfs.c */
+int	darwin_path_of_id(struct thread *, uint32_t, uint64_t, char *, size_t);	/* syscalls_more.c: the path of a file id (fsgetpath) */
 void	darwin_compat_syscalls_init(void);		/* syscalls_compat.c */
 void	darwin_necp_syscalls_init(void);		/* syscalls_necp.c */
 void	necp_policy_syscalls_init(void);		/* syscalls_necp_policy.c */

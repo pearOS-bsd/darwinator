@@ -1761,6 +1761,33 @@ da_entry_count(struct thread *td, const char *path, const struct stat *sb)
 	return (n);
 }
 
+/*
+ * The interface capabilities (bsd/sys/attr.h) that depend on the file system: RENAME_SWAP and RENAME_EXCL in tmpfs, UFS and ZFS (the PEAROS
+ * kernel), CLONE in ZFS.  SEARCHFS and SNAPSHOT are not implemented anywhere.
+ */
+static void
+da_vol_caps(struct thread *td, const char *path, char *word)
+{
+	struct statfs *fs = malloc(sizeof(*fs), M_DARWIN, M_WAITOK);
+	uint32_t caps;
+	bool zfs = false, swap = false;
+
+	if (kern_statfs(td, path, UIO_SYSSPACE, fs) == 0) {
+		const char *t = fs->f_fstypename;
+
+		zfs = strcmp(t, "zfs") == 0;
+		swap = darwin_has_rename_flags() && (zfs || strcmp(t, "ufs") == 0 || strcmp(t, "tmpfs") == 0 || strcmp(t, "nullfs") == 0);
+	}
+	free(fs, M_DARWIN);
+	memcpy(&caps, word, 4);
+	caps &= ~(0x00000001u /* SEARCHFS */ | 0x00010000u /* CLONE */ | 0x00020000u /* SNAPSHOT */ | 0x00040000u /* RENAME_SWAP */ | 0x00080000u /* RENAME_EXCL */);
+	if (zfs)
+		caps |= 0x00010000u;
+	if (swap)
+		caps |= 0x000c0000u;
+	memcpy(word, &caps, 4);
+}
+
 static int
 attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, const char *path, size_t *outlen)	/* *outlen (if asked): the length of the whole record, for getattrlistbulk */
 {
@@ -1919,7 +1946,9 @@ attr_fill(struct thread *td, struct darwin_args *uap, const struct stat *sbp, co
 			if (al.volattr & DA_VOL_CAPABILITIES) {		/* vol_capabilities_attr_t of the APFS volumes of a Mac (taken from one): capabilities[4], valid[4] */
 				static const uint32_t cs[8] = { 0x039b6edf, 0x01ad6fc7, 0, 0, 0x07ffffff, 0x01ffffff, 0, 0 }, cd[8] = { 0x019b6edf, 0x01af6fc7, 0, 0, 0x07ffffff, 0x01ffffff, 0, 0 };
 
-				memcpy(p, sysv ? cs : cd, 32); p += 32;
+				memcpy(p, sysv ? cs : cd, 32);
+				da_vol_caps(td, path, p + 4);
+				p += 32;
 			}
 			if (al.volattr & DA_VOL_UUID)		{ if (fs != NULL) memset(p, 0, 16); else memcpy(p, da_vols[vi].uuid, 16); p += 16; }
 			if (al.volattr & DA_VOL_80000)		PUT32(vi == 2 ? 1 : 0);

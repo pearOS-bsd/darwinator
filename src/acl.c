@@ -28,7 +28,7 @@
 
 #include "darwinator_acl.h"
 
-#define	ACL_XATTR		"com.apple.system.Security"
+#define	ACL_XATTR		DARWIN_ACL_XATTR
 #define	FILESEC_MAGIC		0x012cc16d
 #define	FILESEC_HDR		44		/* magic, owner guid, group guid, entry count, flags */
 #define	FILESEC_ACE		24		/* guid, flags, rights */

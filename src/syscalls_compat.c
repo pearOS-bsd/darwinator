@@ -2,7 +2,7 @@
  * The BSD class, the rest that has a meaning on this system: the old 32 bit inode forms (stat, lstat, fstat, getdirentries), the *_extended calls
  * (ACLs are not kept: the extended security argument is dropped), System V IPC and POSIX shared memory, recvmsg/sendmsg, the calls that are the same
  * on FreeBSD (utimes, pathconf, mlockall ...), the guarded descriptors (the guard is ignored), and the answers for what a Mac has and this system
- * has not: ENOTSUP for the file system features of APFS and HFS+ (clonefile, exchangedata, searchfs ...: programs check for it and go
+ * has not: ENOTSUP for the file system features of APFS and HFS+ (getdirentriesattr, undelete ...; the calls of APFS such as clonefile and renameatx_np: syscalls_apfs.c: programs check for it and go
  * on without), success for the hints that change nothing (kdebug, iopolicy, process_policy), ENOSYS for the rest (audit, MAC, networking
  * extensions, the nexus and channel kernel networking, coalitions ...).  What is NOT here: posix_spawn, the aio_* calls, sem_open and the other named
  * semaphores, proc_info (and posix_spawn: a child that starts in the kernel needs the fork machinery of FreeBSD; machrun gives programs FreeBSD's posix_spawn).
@@ -859,19 +859,6 @@ darwin_esrch(struct thread *td __unused, struct darwin_args *uap __unused)
 }
 
 static int
-darwin_renameatx(struct thread *td, struct darwin_args *uap)		/* (fromfd, from, tofd, to, flags): the flags (swap, exclusive) are not supported */
-{
-	if ((uint32_t)uap->a[4] != 0)
-		return (ENOTSUP);
-	int to = (int)uap->a[2] == -2 ? AT_FDCWD : (int)uap->a[2];
-	int error = kern_renameat(td, (int)uap->a[0] == -2 ? AT_FDCWD : (int)uap->a[0], (const char *)uap->a[1], to, (const char *)uap->a[3], UIO_USERSPACE);
-
-	if (error == 0)
-		darwin_name_prime(td, to, (const char *)uap->a[3]);
-	return (error);
-}
-
-static int
 darwin_ptrace(struct thread *td, struct darwin_args *uap)	/* PT_DENY_ATTACH (31) is accepted: nobody may attach anyway; the rest is not supported */
 {
 	if ((int)uap->a[0] == 31 /* PT_DENY_ATTACH */ || (int)uap->a[0] == 0 /* PT_TRACE_ME */) {
@@ -1266,8 +1253,6 @@ static const struct {
 	E(486, 5, darwin_guarded_pwrite, "guarded_pwrite_np"),
 	E(487, 4, darwin_guarded_writev, "guarded_writev_np"),
 	E(26,  4, darwin_ptrace,	"ptrace"),
-	E(488, 5, darwin_renameatx,	"renameatx_np"),
-	E(551, 3, darwin_enotsup,	"freadlink"),
 	E(418, 4, sys_msgsnd,		"msgsnd_nocancel"),
 	E(419, 5, sys_msgrcv,		"msgrcv_nocancel"),
 	E(312, 3, darwin_ok,		"psynch_cvclrprepost"),
@@ -1294,19 +1279,12 @@ static const struct {
 	E(38,  3, darwin_enotsup,	"crossarch_trap"),
 	E(483, 3, darwin_csrctl,	"csrctl"),
 	E(381, 3, darwin_mac_syscall,	"__mac_syscall"),
-	/* what APFS and HFS+ have and this system has not: ENOTSUP, the answer that programs check for */
+	/* what APFS and HFS+ have and this system has not: ENOTSUP, the answer that programs check for (the other calls of APFS: syscalls_apfs.c) */
 	E(205, 2, darwin_enotsup,	"undelete"),
 	E(222, 7, darwin_enotsup,	"getdirentriesattr"),
-	E(223, 3, darwin_enotsup,	"exchangedata"),
-	E(225, 6, darwin_enotsup,	"searchfs"),
 	E(226, 1, darwin_enotsup,	"delete"),
-	E(227, 4, darwin_enotsup,	"copyfile"),
 	E(242, 4, darwin_fsctl,	"fsctl"),
 	E(245, 4, darwin_enotsup,	"ffsctl"),
-	E(462, 4, darwin_enotsup,	"clonefileat"),
-	E(479, 4, darwin_enotsup,	"openbyid_np"),
-	E(517, 4, darwin_enotsup,	"fclonefileat"),
-	E(518, 4, darwin_enotsup,	"fs_snapshot"),
 	E(549, 4, darwin_enotsup,	"graftdmg"),
 	E(555, 2, darwin_enotsup,	"ungraftdmg"),
 #undef E

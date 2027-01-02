@@ -484,52 +484,34 @@ darwin_path_of_open_file(struct thread *td, uint32_t fsid, uint64_t ino, char *b
 }
 
 /* ---- fsgetpath(buf, bufsize, *fsid, objid): the path of a file by its file id (the one that getattrlist and stat give); the root file system has them all ---- */
-static int
-darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
+int
+darwin_path_of_id(struct thread *td, uint32_t fsid0, uint64_t id, char *kp, size_t len)
 {
 	struct mount *mp = rootvnode->v_mount;
 	struct vnode *vp;
 	char *fullpath = NULL, *freepath = NULL;
-	size_t bufsize = (size_t)uap->a[1], l;
 	int error;
 
-	if (bufsize == 0)
-		return (EINVAL);
-	uint32_t fsid[2] = { 0, 0 };
-
-	{
-		char *kp = malloc(MAXPATHLEN, M_DARWIN, M_WAITOK);
-
-		if (uap->a[2] == 0 || copyin((void *)uap->a[2], fsid, sizeof(fsid)) != 0)
-			fsid[0] = 0;
-		error = darwin_idpath_lookup(td, fsid[0], (uint64_t)uap->a[3], kp, MAXPATHLEN);	/* an id that getattrlist handed out: its path, on any file system */
-		if (error == ENOENT)
-			error = darwin_path_of_open_file(td, fsid[0], (uint64_t)uap->a[3], kp, MAXPATHLEN);
-		if (error == 0) {
-			l = strlen(kp) + 1;
-			error = l > bufsize ? ERANGE : copyout(kp, (void *)uap->a[0], l);
-			if (error == 0)
-				td->td_retval[0] = l;
-		}
-		free(kp, M_DARWIN);
-		if (error != ENOENT)
-			return (error);
-	}
+	error = darwin_idpath_lookup(td, fsid0, id, kp, len);	/* an id that getattrlist handed out: its path, on any file system */
+	if (error == ENOENT)
+		error = darwin_path_of_open_file(td, fsid0, id, kp, len);
+	if (error != ENOENT)
+		return (error);
 	if (strcmp(mp->mnt_vfc->vfc_name, "cd9660") == 0)		/* the root of the ISO: its VGET takes the number as a block offset and hands back garbage vnodes whose path walk never ends (vn_fullpath spun in the kernel, the process could not be killed) */
 		return (ENOENT);
 	/* only the root volume is looked up by number: an id of another volume (the msdos cache disk, say) is not an inode here, and ffs_vget of a number that is not in use
 	 * hands back a vnode whose path walk never ends (dyldcheck on a UFS root hung the boot, unkillable) */
-	if (fsid[0] != 0 && fsid[0] != 16777225 && fsid[0] != 16777231)
+	if (fsid0 != 0 && fsid0 != 16777225 && fsid0 != 16777231)
 		return (ENOENT);
 	/* UFS hands a vnode out for any number: one past the file system reads wild and one that is free leaves a vnode of no type in the cache (a later allocation of the
 	 * number finds it).  Ask the cylinder group map first. */
 	if (strcmp(mp->mnt_vfc->vfc_name, "ufs") == 0) {
 		struct ufsmount *ump = VFSTOUFS(mp);
 
-		if ((uint64_t)uap->a[3] < UFS_ROOTINO || ffs_checkfreefile(ump->um_fs, ump->um_devvp, (ino_t)uap->a[3]) != 0)
+		if (id < UFS_ROOTINO || ffs_checkfreefile(ump->um_fs, ump->um_devvp, (ino_t)id) != 0)
 			return (ENOENT);
 	}
-	if ((error = VFS_VGET(mp, (ino_t)uap->a[3], LK_SHARED, &vp)) != 0)
+	if ((error = VFS_VGET(mp, (ino_t)id, LK_SHARED, &vp)) != 0)
 		return (error == EOPNOTSUPP ? ENOTSUP : (error == ENOENT || error == ESTALE ? ENOENT : error));
 	if (vp->v_type == VNON || vp->v_type == VBAD) {	/* not a file: the number was free */
 		vgone(vp);
@@ -539,17 +521,34 @@ darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
 	VOP_UNLOCK(vp);		/* vn_fullpath takes vnode locks itself: it must not be called with one held */
 	error = vn_fullpath(vp, &fullpath, &freepath);
 	vrele(vp);
+	if (error == 0 && strlcpy(kp, fullpath, len) >= len)
+		error = ERANGE;
+	if (freepath != NULL)
+		free(freepath, M_TEMP);
+	return (error);
+}
+
+static int
+darwin_fsgetpath(struct thread *td, struct darwin_args *uap)
+{
+	size_t bufsize = (size_t)uap->a[1], l;
+	uint32_t fsid[2] = { 0, 0 };
+	char *kp;
+	int error;
+
+	if (bufsize == 0)
+		return (EINVAL);
+	if (uap->a[2] == 0 || copyin((void *)uap->a[2], fsid, sizeof(fsid)) != 0)
+		fsid[0] = 0;
+	kp = malloc(MAXPATHLEN, M_DARWIN, M_WAITOK);
+	error = darwin_path_of_id(td, fsid[0], (uint64_t)uap->a[3], kp, MAXPATHLEN);
 	if (error == 0) {
-		l = strlen(fullpath) + 1;
-		if (l > bufsize)
-			error = ERANGE;
-		else
-			error = copyout(fullpath, (void *)uap->a[0], l);
+		l = strlen(kp) + 1;
+		error = l > bufsize ? ERANGE : copyout(kp, (void *)uap->a[0], l);
 		if (error == 0)
 			td->td_retval[0] = l;
 	}
-	if (freepath != NULL)
-		free(freepath, M_TEMP);
+	free(kp, M_DARWIN);
 	return (error);
 }
 
@@ -998,6 +997,7 @@ darwin_more_syscalls_init(void)
 	darwin_event_syscalls_init();		/* syscalls_event.c: replaces some of the above */
 	darwin_posix_syscalls_init();		/* syscalls_posix.c */
 	darwin_sync_syscalls_init();		/* syscalls_sync.c */
+	darwin_apfs_syscalls_init();		/* syscalls_apfs.c */
 	darwin_compat_syscalls_init();		/* syscalls_compat.c */
 	darwin_necp_syscalls_init();		/* syscalls_necp.c */
 	necp_policy_syscalls_init();		/* syscalls_necp_policy.c */
